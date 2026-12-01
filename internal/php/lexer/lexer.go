@@ -794,11 +794,11 @@ func isWhitespace(c byte) bool {
 }
 
 func isLetter(c byte) bool {
-	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c >= 0x80
 }
 
 func isLabelStart(c byte) bool {
-	return isLetter(c) || c == '_' || c >= 0x80
+	return isLetter(c) || c == '_'
 }
 
 func isLabelChar(c byte) bool {
