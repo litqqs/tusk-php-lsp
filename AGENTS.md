@@ -12,8 +12,8 @@ that package; read it before changing the package.
 ## What this is
 
 Tusk PHP is a PHP language server written in Go, with deep Laravel and Symfony
-awareness; WordPress and Magento 2 support are in progress (see the pinned
-[Roadmap](https://github.com/Tusk-PHP/lsp/issues/39)). One binary, `tusk-php`,
+awareness; WordPress and Magento 2 support are in progress (see the
+[1.0.0 milestone](https://github.com/Tusk-PHP/lsp/milestone/9)). One binary, `tusk-php`,
 serves:
 
 - the Language Server Protocol over stdio (the default),
@@ -39,8 +39,10 @@ make bench-install    # once: install the other servers for comparison
 make bench-self       # benchmark this server only
 make bench            # benchmark against the other servers
 make field-run ROOT=../framework PATHS=src   # diagnostics over a real project, as the server reports them
-make field-baseline   # Laravel, Symfony, WordPress, Magento 2 against testdata/field/*.baseline (NAME=laravel for one)
+make field-baseline   # frameworks and reference apps against testdata/field/*.baseline (NAME=laravel for one)
 make field-baseline-update   # rewrite those baselines after an intended change
+make reference-apps   # fetch the reference apps: Filament demo, Sylius, WooCommerce, Mage-OS
+make bench-reference  # benchmark this server on them against bench/passmarks.json
 
 go test -v -race -run TestHoverMethodChain ./internal/hover/   # one test
 TUSK_PHP_TOKENIZERS='php;docker run --rm -i -v /tmp:/tmp:ro php:7.4-cli php' go test ./internal/php/lexer/   # lexer against each PHP's token_get_all
@@ -62,7 +64,10 @@ detail; this is the map.
 Packages are layered. **A package may import only from its own layer or the ones
 above it in this list**, never from a later one:
 
-1. **Wire types and identifiers:** `protocol` (LSP types, no logic), `rule`
+1. **Wire types and identifiers:** `textpos` (the engine's positions and
+   ranges: byte columns, converted to UTF-16 at the LSP and MCP edge),
+   `protocol` (LSP types, no logic; its `Position` and `Range` are aliases of
+   `textpos`'s), `rule`
    (diagnostic codes, severities and sources: every code a finding carries is a
    `rule.Code` constant listed in `rule.All`), `strict` (whether a recovered
    panic is raised again: `-strict` or `TUSK_STRICT`).
@@ -84,7 +89,11 @@ above it in this list**, never from a later one:
 5. **Features:** `completion`, `hover`, `analyzer` (definition, references,
    symbols, rename, signature help), `inlayhint`, `checks` (native rules, testable
    without LSP types), `diagnostics` (runs `checks`, plus PHPStan and Pint),
-   `symquery`, `introspect`, `deps`, `unuseddeps`, `graph`, `composer/cardhover`.
+   `symquery`, `introspect`, `deps`, `unuseddeps`, `graph`, `composer/cardhover`,
+   `session` (wires diagnostics, completion, hover, inlay hints, the analyzer
+   and the Blade and framework resolvers they share over a workspace once, for
+   the LSP, MCP and CLI alike;
+   on the editor side of the engine boundary, since it builds editor features).
 6. **Transports:** `lsp`, `mcpserver`.
 7. **Tests across everything:** `conformance`.
 
@@ -121,8 +130,10 @@ What each piece owns once it exists:
 - **`session`** is the only place that constructs providers and wires resolvers
   between them. `lsp` and `mcpserver` ask it for providers and add only
   transport-specific parts (client commands, notifications, tool registration).
-  Until it exists, any wiring change must be made in both
-  `lsp/initialize.go` (`handleInitialize`) and `mcpserver/server.go` (`buildRuntime`).
+  Diagnostics, completion, hover, inlay hints and the analyzer come only from
+  it, and `tusk-php check` and `introspect` use it too, so a wiring change to
+  them goes in `session.New`, once. The Composer hover card and the coverage
+  store are built by the LSP alone, as only it serves them.
 - **`document`** owns the latest text of each open file and its version. Analysis
   runs on an immutable snapshot and its result is dropped if a newer version
   arrived meanwhile. It also converts columns between the byte offsets the core
@@ -133,9 +144,11 @@ What each piece owns once it exists:
   `$/cancelRequest`, interactive requests before background work).
 - **Framework knowledge** lives under `framework/<name>/`, never inside generic
   completion, hover or checks.
-- **Core packages** move to protocol-neutral positions and ranges over time,
-  converted at the transport edge. New core code should not add new uses of
-  `protocol` types.
+- **Core packages** use `textpos.Position` and `textpos.Range`, converted at
+  the transport edge, and never import `protocol` or the editor features. The
+  import boundary test in `conformance` fails when one does; client settings
+  reach the core as `config.ClientOptions`, and diagnostics leave it as
+  `diagnostics.Diagnostic`.
 
 ## Structure rules
 
@@ -228,7 +241,8 @@ cross-file answer on a 9,700-file Laravel app. Every change must keep it.
   reports, not only at the tests. `tusk-php check` (or `make field-run`) reports
   what the server would: run it before and after, or keep a `--write-baseline`
   from `main` and check against it with `--baseline`. CI holds Laravel,
-  Symfony, WordPress and Magento 2 at pinned commits to the baselines in
+  Symfony, WordPress and Magento 2, and a reference app for each (the Filament
+  demo, Sylius, WooCommerce, Mage-OS), at pinned versions to the baselines in
   `testdata/field/`: when a change adds or removes findings there, look at
   each one, then run `make field-baseline-update` and commit the result.
 - The parser must stay fault-tolerant: bail-out conditions, progress guards,
@@ -250,9 +264,11 @@ description instead, and the maintainers write the changelog from it when they r
 ## Opening an issue
 
 Follow [CONTRIBUTING.md › Issues, goals and milestones](CONTRIBUTING.md#issues-goals-and-milestones).
-An issue you open is a sub-issue of one goal on the
-[Roadmap](https://github.com/Tusk-PHP/lsp/issues/39) (the Roadmap's sub-issues are the
-goals), has a type (Bug, Feature or Task) and an `area:` label where one fits. Link it
+Every issue goes in this repository; one whose result is a diagnostic gets the
+`area: diagnostics` label
+([Where an issue goes](CONTRIBUTING.md#where-an-issue-goes)).
+An issue you open is a sub-issue of one goal (the open issues with the
+[`roadmap`](https://github.com/Tusk-PHP/lsp/issues?q=is%3Aissue%20state%3Aopen%20label%3Aroadmap) label), has a type (Bug, Feature or Task) and an `area:` label where one fits. Link it
 to its goal after creating it:
 
 ```bash

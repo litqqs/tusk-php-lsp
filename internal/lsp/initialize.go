@@ -5,29 +5,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Tusk-PHP/lsp/internal/analyzer"
-	"github.com/Tusk-PHP/lsp/internal/completion"
 	"github.com/Tusk-PHP/lsp/internal/composer/cardhover"
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/coverage"
-	"github.com/Tusk-PHP/lsp/internal/diagnostics"
 	"github.com/Tusk-PHP/lsp/internal/document"
 	"github.com/Tusk-PHP/lsp/internal/formatter"
-	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
-	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
-	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
-	"github.com/Tusk-PHP/lsp/internal/hover"
-	"github.com/Tusk-PHP/lsp/internal/inlayhint"
-	"github.com/Tusk-PHP/lsp/internal/models"
-	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
-	"github.com/Tusk-PHP/lsp/internal/resolve"
+	"github.com/Tusk-PHP/lsp/internal/session"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
 )
 
 func (s *Server) handleInitialize(msg *jsonRPCMessage) {
-	params, ok := s.decodeParams[protocol.InitializeParams](msg)
+	params, ok := s.decodeParams[initializeParams](msg)
 	if !ok {
 		return
 	}
@@ -36,33 +26,25 @@ func (s *Server) handleInitialize(msg *jsonRPCMessage) {
 		s.rootPath = params.RootPath
 	}
 	s.logger.Printf("Initializing for workspace: %s", s.rootPath)
-	s.initOptions = params.InitializationOptions
-	s.cfg = s.loadConfig()
+	s.initOptions = params.InitializationOptions.settings()
+	cfg := s.loadConfig()
 	s.encoding = document.Negotiate(params.Capabilities.General.PositionEncodings)
 	s.clientSupportsShowDocument = params.Capabilities.Window.ShowDocument.Support
 	s.clientWatchesFiles = params.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
 	if !s.clientSupportsShowDocument {
 		s.logger.Printf("PHP LSP: client does not advertise window/showDocument support; builtin Cmd+Click → manual will be disabled if enabled in config")
 	}
-	if s.cfg.PHPManualOpenOnDefinition && !s.clientSupportsShowDocument {
-		s.manualFlagWarnedOnce.Do(func() {
-			s.sendNotification("window/logMessage", map[string]interface{}{
-				"type":    protocol.MessageTypeWarning,
-				"message": "PHP LSP: php_manual_open_on_definition is enabled but the client does not advertise window/showDocument support; feature disabled",
-			})
-		})
-	}
-	if s.cfg.Framework == "auto" {
+	if cfg.Framework == "auto" {
 		s.framework = config.DetectFramework(s.rootPath)
 	} else {
-		s.framework = s.cfg.Framework
+		s.framework = cfg.Framework
 	}
 	s.logger.Printf("Detected framework: %s", s.framework)
-	profile := s.resolveBuiltinProfile(s.cfg)
+	profile := s.resolveBuiltinProfile(cfg)
 	s.workspace = workspace.New(workspace.Options{
 		RootPath:       s.rootPath,
 		Framework:      s.framework,
-		Config:         s.cfg,
+		Config:         cfg,
 		Logger:         s.logger,
 		BuiltinProfile: profile,
 	})
@@ -70,11 +52,9 @@ func (s *Server) handleInitialize(msg *jsonRPCMessage) {
 	s.container = s.workspace.Container
 	s.routeIndex = s.workspace.RouteIndex
 	s.schemaCache = s.workspace.SchemaCache
-	arrayResolver := models.NewFrameworkArrayResolver(s.index, s.rootPath, s.framework)
-	viewResolver := frameworklaravel.NewViews(s.rootPath)
-	translationResolver := frameworklaravel.NewTranslationResolver(s.rootPath)
-	symfonyTranslations := frameworksymfony.NewTranslationResolver(s.rootPath)
-	s.completion = completion.NewProvider(s.index, s.container, s.framework)
+	s.session = session.New(s.workspace, session.Options{Read: s.getDocumentReader(), Logger: s.logger})
+	s.analysis = s.session
+	s.completion = s.session.Completion()
 	// Clients that resolve documentation and detail later get member items
 	// without them, which keeps long member lists cheap to send.
 	lazyDoc, lazyDetail := false, false
@@ -87,87 +67,27 @@ func (s *Server) handleInitialize(msg *jsonRPCMessage) {
 		}
 	}
 	s.completion.SetLazyResolve(lazyDoc, lazyDetail)
-	if s.cfg != nil {
-		s.completion.SetAutoImportAliasStyle(s.cfg.AutoImport.AliasStyle)
-	}
-	s.completion.SetArrayResolver(arrayResolver)
-	if s.routeIndex != nil {
-		s.completion.SetLaravelRouteIndex(s.routeIndex)
-	}
-	s.completion.SetViewResolver(viewResolver)
-	s.completion.SetTranslationResolver(translationResolver)
-	s.completion.SetSymfonyTranslationResolver(symfonyTranslations)
-	s.completion.SetSymfonyCommands(s.workspace.SymfonyCommands)
-	s.inlayHint = inlayhint.NewProvider(s.index, s.container)
-	s.inlayHint.SetTypedChainResolver(func(expr, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-		return s.completion.ResolveExpressionTypeTyped(expr, source, pos, file)
-	})
+	s.inlayHint = s.session.InlayHints()
+	s.hover = s.session.Hover()
+	s.coverage = coverage.NewStore(s.rootPath, cfg.CoverageReportPath, s.logger)
 	s.formatter = formatter.NewProvider()
-	s.hover = hover.NewProvider(s.index, s.container, s.framework)
-	s.hover.SetArrayResolver(arrayResolver)
-	s.hover.SetConfig(s.cfg)
-	s.coverage = coverage.NewStore(s.rootPath, s.cfg.CoverageReportPath, s.logger)
 	s.hover.SetCoverage(s.coverage)
 	s.coverageNotifications = params.InitializationOptions != nil && params.InitializationOptions.CoverageNotifications
 	if s.coverageNotifications {
 		s.coverage.OnChange(func() { s.sendNotification("tusk/coverageChanged", nil) })
 	}
-	s.hover.SetTypedChainResolver(func(expr, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-		return s.completion.ResolveExpressionTypeTyped(expr, source, pos, file)
-	})
 	s.composerHover = cardhover.NewProvider(s.rootPath, func() string { return s.workspace.Profile().PHPVersion })
-	s.composerHover.SetEnabled(s.cfg.Composer.Hover.Enable)
-	s.composerHover.SetOpenOnDefinition(s.cfg.Composer.OpenOnDefinition)
-	if s.cfg.Composer.OpenOnDefinition && !s.clientSupportsShowDocument {
-		s.composerOpenFlagWarnedOnce.Do(func() {
-			s.sendNotification("window/logMessage", map[string]interface{}{
-				"type":    protocol.MessageTypeWarning,
-				"message": "PHP LSP: composer.openOnDefinition is enabled but the client does not advertise window/showDocument support; feature disabled",
-			})
-		})
-	}
-	s.diag = diagnostics.NewProvider(s.index, s.framework, s.rootPath, s.logger, s.cfg)
-	s.diag.TypeResolver = func(expr, source string, line, col int, file *parser.FileNode) string {
-		return s.completion.ResolveDiagnosticType(expr, source, protocol.Position{Line: line, Character: col}, file)
-	}
-	s.diag.BuilderModelResolver = s.completion.ResolveBuilderModel
-	s.diag.BuilderMemberChecker = diagnostics.NewIndexMemberChecker(s.index, s.workspace.SchemaIsLive)
-	s.diag.Profile = s.workspace.Profile
-	s.providers = frameworklaravel.NewProviders(s.rootPath, s.index)
-	viewResolver.SetProviders(s.providers)
-	s.components = frameworklaravel.NewComponents(s.rootPath, s.index, s.providers, s.getDocumentReader())
-	s.bladeFeatures = &blade.Features{Views: viewResolver, Components: s.components, Read: s.getDocumentReader(), Custom: s.providers.Custom}
-	s.diag.Blade = s.bladeFeatures
-	if s.workspace.ViewData != nil {
-		s.viewTypes = &frameworklaravel.ViewTypes{
-			Data:  s.workspace.ViewData,
-			Index: s.index,
-			Read:  s.getDocumentReader(),
-			Resolve: func(expr, source string, file *parser.FileNode, line, col int) string {
-				return s.completion.ResolveExpressionType(expr, source, protocol.Position{Line: line, Character: col}, file)
-			},
-		}
-		s.diag.ViewTypes = s.viewTypes
-	}
-	s.analyzer = analyzer.NewAnalyzer(s.index, s.container)
+	s.analyzer = s.session.Analyzer()
 	if opts := params.InitializationOptions; opts != nil {
 		s.analyzer.SetClientCommands(opts.ClientCommands)
 	}
-	s.analyzer.SetChainResolver(s.completion.ResolveExpressionType)
-	s.analyzer.SetTypedChainResolver(s.completion.ResolveExpressionTypeTyped)
-	if s.routeIndex != nil {
-		s.analyzer.SetLaravelRouteIndex(s.routeIndex)
-	}
-	s.analyzer.SetViewResolver(viewResolver)
-	s.analyzer.SetTranslationResolver(translationResolver)
-	s.analyzer.SetSymfonyTranslationResolver(symfonyTranslations)
-	s.analyzer.SetSymfonyCommands(s.workspace.SymfonyCommands)
+	s.applyConfig(cfg)
 	s.sendResponse(msg.ID, protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
 			PositionEncoding: s.encoding.String(),
 			TextDocumentSync: protocol.TextDocumentSyncOptions{
 				OpenClose: true,
-				Change:    1, // Full
+				Change:    protocol.TextDocumentSyncIncremental,
 				Save:      &protocol.SaveOptions{IncludeText: false},
 			},
 			CompletionProvider:        &protocol.CompletionOptions{TriggerCharacters: []string{".", ">", ":", "$", "\\", "|", "#", "[", "(", "'", "\"", "@"}, ResolveProvider: true},
@@ -201,6 +121,32 @@ func (s *Server) handleInitialize(msg *jsonRPCMessage) {
 	})
 }
 
+func (s *Server) applyConfig(cfg *config.Config) {
+	s.cfg.Store(cfg)
+	s.session.SetConfig(cfg)
+	s.composerHover.SetEnabled(cfg.Composer.Hover.Enable)
+	s.composerHover.SetOpenOnDefinition(cfg.Composer.OpenOnDefinition)
+	if s.clientSupportsShowDocument {
+		return
+	}
+	if cfg.PHPManualOpenOnDefinition {
+		s.manualFlagWarnedOnce.Do(func() {
+			s.sendNotification("window/logMessage", map[string]interface{}{
+				"type":    protocol.MessageTypeWarning,
+				"message": "PHP LSP: php_manual_open_on_definition is enabled but the client does not advertise window/showDocument support; feature disabled",
+			})
+		})
+	}
+	if cfg.Composer.OpenOnDefinition {
+		s.composerOpenFlagWarnedOnce.Do(func() {
+			s.sendNotification("window/logMessage", map[string]interface{}{
+				"type":    protocol.MessageTypeWarning,
+				"message": "PHP LSP: composer.openOnDefinition is enabled but the client does not advertise window/showDocument support; feature disabled",
+			})
+		})
+	}
+}
+
 func (s *Server) resolveBuiltinProfile(cfg *config.Config) symbols.BuiltinProfile {
 	timeout := time.Duration(cfg.PHPDetectTimeoutMs) * time.Millisecond
 	profile, _ := workspace.ResolveBuiltinProfileWithConfig(s.rootPath, cfg.PHPBinary, timeout, cfg, s.logInfo)
@@ -224,7 +170,7 @@ func (s *Server) handleInitialized(msg *jsonRPCMessage) {
 		s.workspace.AnalyzeModelClasses()
 		s.sendNotification("window/logMessage", map[string]interface{}{"type": protocol.MessageTypeInfo, "message": fmt.Sprintf("PHP LSP: Indexed %d files (%s framework)", indexed.Count, s.framework)})
 		if indexed.Truncated {
-			s.sendNotification("window/logMessage", map[string]interface{}{"type": protocol.MessageTypeWarning, "message": "PHP LSP: " + workspace.MaxIndexFilesWarning(s.cfg.MaxIndexFiles)})
+			s.sendNotification("window/logMessage", map[string]interface{}{"type": protocol.MessageTypeWarning, "message": "PHP LSP: " + workspace.MaxIndexFilesWarning(s.config().MaxIndexFiles)})
 		}
 	})
 	s.goSafe("indexComposerDeps", func() {
@@ -238,6 +184,7 @@ func (s *Server) handleInitialized(msg *jsonRPCMessage) {
 		indexWg.Wait()
 		s.index.MarkReady()
 		close(s.indexed)
+		s.logInfo("PHP LSP: Index ready")
 		s.republishOpenDocuments()
 	})
 	s.watchFiles()

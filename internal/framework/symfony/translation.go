@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 // TranslationEntry is a single discovered translation key with its location.
@@ -17,7 +17,7 @@ type TranslationEntry struct {
 	Locale string
 	File   string
 	URI    string
-	Range  protocol.Range
+	Range  textpos.Range
 }
 
 // TranslationContext holds the context detected at the cursor position inside
@@ -98,7 +98,7 @@ func translationCallStartsAt(line string, idx int, pattern string) bool {
 		return true
 	}
 	c := line[idx-1]
-	if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+	if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80 {
 		return false
 	}
 	if pattern == "t(" && (c == '>' || c == ':') {
@@ -207,65 +207,40 @@ func extractThirdStringArg(rest string) string {
 	return ""
 }
 
-// Complete returns completion items for keys matching ctx.Partial (and
-// optionally ctx.Domain).
-func (r *TranslationResolver) Complete(ctx *TranslationContext) []protocol.CompletionItem {
+// Matching returns the translation keys that start with ctx.Partial,
+// ignoring case, in ctx.Domain when it is set: completion offers them.
+func (r *TranslationResolver) Matching(ctx *TranslationContext) []TranslationEntry {
 	if r == nil || ctx == nil {
 		return nil
 	}
-
-	entries := r.uniqueEntries()
-	if len(entries) == 0 {
-		return nil
-	}
-
 	partial := strings.ToLower(ctx.Partial)
-	var items []protocol.CompletionItem
-	for _, entry := range entries {
+	var matches []TranslationEntry
+	for _, entry := range r.uniqueEntries() {
 		if ctx.Domain != "" && entry.Domain != ctx.Domain {
 			continue
 		}
 		if partial != "" && !strings.HasPrefix(strings.ToLower(entry.Key), partial) {
 			continue
 		}
-		insertText := entry.Key
-		if strings.HasPrefix(entry.Key, ctx.Partial) {
-			insertText = entry.Key[len(ctx.Partial):]
-		}
-		detail := entry.Domain + " (" + entry.Locale + ") - " + entry.File
-		items = append(items, protocol.CompletionItem{
-			Label:      entry.Key,
-			Kind:       protocol.CompletionItemKindValue,
-			Detail:     detail,
-			InsertText: insertText,
-			FilterText: entry.Key,
-			SortText:   "0" + entry.Key,
-		})
+		matches = append(matches, entry)
 	}
-	return items
+	return matches
 }
 
-// Definition returns the location of the definition for the given translation key.
-func (r *TranslationResolver) Definition(key string) *protocol.Location {
-	if r == nil || key == "" {
-		return nil
-	}
-	for _, entry := range r.uniqueEntries() {
-		if entry.Key == key {
-			return &protocol.Location{URI: entry.URI, Range: entry.Range}
-		}
-	}
-	return nil
+// Definition returns the entry that defines key, in any domain, or nil.
+func (r *TranslationResolver) Definition(key string) *TranslationEntry {
+	return r.DefinitionInDomain(key, "")
 }
 
-// DefinitionInDomain is like Definition but restricts to a specific domain.
-func (r *TranslationResolver) DefinitionInDomain(key, domain string) *protocol.Location {
+// DefinitionInDomain is like Definition but restricts to a specific domain
+// when domain isn't empty.
+func (r *TranslationResolver) DefinitionInDomain(key, domain string) *TranslationEntry {
 	if r == nil || key == "" {
 		return nil
 	}
 	for _, entry := range r.uniqueEntries() {
 		if entry.Key == key && (domain == "" || entry.Domain == domain) {
-			return &protocol.Location{URI: entry.URI, Range: entry.Range}
+			return &entry
 		}
 	}
 	return nil
@@ -452,9 +427,9 @@ func parseYAMLTranslationContent(src, domain, locale, file, uri string) []Transl
 		// It's a leaf: compute range and add entry
 		// Find the column of the key on this line
 		keyCol := indent
-		rng := protocol.Range{
-			Start: protocol.Position{Line: lineNo, Character: keyCol},
-			End:   protocol.Position{Line: lineNo, Character: keyCol + len(key)},
+		rng := textpos.Range{
+			Start: textpos.Position{Line: lineNo, Character: keyCol},
+			End:   textpos.Position{Line: lineNo, Character: keyCol + len(key)},
 		}
 		_ = starts // use offset-based if needed; line-number is simpler here
 
@@ -692,8 +667,8 @@ func (p *phpSymfonyTranslationParser) skipValue(idx int) int {
 	return idx
 }
 
-func (p *phpSymfonyTranslationParser) rangeForOffsets(start, end int) protocol.Range {
-	return protocol.Range{
+func (p *phpSymfonyTranslationParser) rangeForOffsets(start, end int) textpos.Range {
+	return textpos.Range{
 		Start: xliffOffsetPosition(p.lineStarts, start),
 		End:   xliffOffsetPosition(p.lineStarts, end),
 	}
@@ -814,28 +789,28 @@ func parseXLIFFContent(src, domain, locale, file, uri string) []TranslationEntry
 
 // findXLIFFKeyRange finds the source element text range within the XLIFF source,
 // searching for the id attribute value or the source element content.
-func findXLIFFKeyRange(src, id string) protocol.Range {
+func findXLIFFKeyRange(src, id string) textpos.Range {
 	if id == "" {
-		return protocol.Range{}
+		return textpos.Range{}
 	}
 	needle := `id="` + id + `"`
 	offset := strings.Index(src, needle)
 	if offset < 0 {
-		return protocol.Range{}
+		return textpos.Range{}
 	}
 	valueOffset := offset + 4 // after id="
 	starts := yamlLineStarts(src)
 	start := xliffOffsetPosition(starts, valueOffset)
 	end := xliffOffsetPosition(starts, valueOffset+len(id))
-	return protocol.Range{Start: start, End: end}
+	return textpos.Range{Start: start, End: end}
 }
 
-func xliffOffsetPosition(starts []int, offset int) protocol.Position {
+func xliffOffsetPosition(starts []int, offset int) textpos.Position {
 	line := sort.Search(len(starts), func(i int) bool { return starts[i] > offset }) - 1
 	if line < 0 {
 		line = 0
 	}
-	return protocol.Position{
+	return textpos.Position{
 		Line:      line,
 		Character: offset - starts[line],
 	}

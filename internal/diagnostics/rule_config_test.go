@@ -5,7 +5,7 @@ import (
 
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/rule"
 )
 
 // providerWithRules returns a test provider configured with the given
@@ -13,9 +13,11 @@ import (
 func providerWithRules(t *testing.T, rules string) *Provider {
 	t.Helper()
 	p := newTestProvider()
-	if err := p.cfg.SetDiagnosticRulesJSON(rules); err != nil {
+	cfg := *p.settings.Load().cfg
+	if err := cfg.SetDiagnosticRulesJSON(rules); err != nil {
 		t.Fatal(err)
 	}
+	p.SetConfig(&cfg)
 	return p
 }
 
@@ -28,7 +30,7 @@ func TestRedundantUnionMemberDefaultSeverity(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 redundant-union-member, got %d", len(got))
 	}
-	if got[0].Severity != protocol.DiagnosticSeverityInformation {
+	if got[0].Severity != rule.SeverityInfo {
 		t.Errorf("default severity: want information, got %d", got[0].Severity)
 	}
 }
@@ -39,11 +41,11 @@ func TestRedundantUnionMemberDefaultSeverity(t *testing.T) {
 func TestRuleSeverityConfigApplies(t *testing.T) {
 	for _, tc := range []struct {
 		value string
-		want  protocol.DiagnosticSeverity
+		want  rule.Severity
 	}{
-		{`"warning"`, protocol.DiagnosticSeverityWarning},
-		{`"error"`, protocol.DiagnosticSeverityError},
-		{`"hint"`, protocol.DiagnosticSeverityHint},
+		{`"warning"`, rule.SeverityWarning},
+		{`"error"`, rule.SeverityError},
+		{`"hint"`, rule.SeverityHint},
 	} {
 		p := providerWithRules(t, `{"redundant-union-member": `+tc.value+`}`)
 		got := filterByCode(p.Analyze("file:///t.php", redundantUnionSource), "redundant-union-member")
@@ -63,7 +65,7 @@ $name = "unterminated;
 	}
 	warn := providerWithRules(t, `{"syntax-error": "warning"}`)
 	got := filterByCode(warn.Analyze("file:///t.php", source), "syntax-error")
-	if len(got) != 1 || got[0].Severity != protocol.DiagnosticSeverityWarning {
+	if len(got) != 1 || got[0].Severity != rule.SeverityWarning {
 		t.Errorf("syntax-error as warning: got %#v", got)
 	}
 }
@@ -74,7 +76,7 @@ class Foo {
     abstract public function bar(): void;
 }
 `
-	if got := filterByCode(newTestProvider().Analyze("file:///t.php", source), "abstract-in-concrete"); len(got) != 1 || got[0].Severity != protocol.DiagnosticSeverityError {
+	if got := filterByCode(newTestProvider().Analyze("file:///t.php", source), "abstract-in-concrete"); len(got) != 1 || got[0].Severity != rule.SeverityError {
 		t.Fatalf("default: want one error, got %#v", got)
 	}
 	off := providerWithRules(t, `{"abstract-in-concrete": false}`)
@@ -82,7 +84,7 @@ class Foo {
 		t.Errorf("turned off: got %d diagnostics", len(got))
 	}
 	info := providerWithRules(t, `{"abstract-in-concrete": "info"}`)
-	if got := filterByCode(info.Analyze("file:///t.php", source), "abstract-in-concrete"); len(got) != 1 || got[0].Severity != protocol.DiagnosticSeverityInformation {
+	if got := filterByCode(info.Analyze("file:///t.php", source), "abstract-in-concrete"); len(got) != 1 || got[0].Severity != rule.SeverityInfo {
 		t.Errorf("as info: got %#v", got)
 	}
 }
@@ -113,7 +115,7 @@ func TestBuilderRulesAreConfigurable(t *testing.T) {
 	if len(cols) != 1 || len(rels) != 1 {
 		t.Fatalf("defaults: want one unknown-column and one unknown-relation, got %d and %d", len(cols), len(rels))
 	}
-	if cols[0].Severity != protocol.DiagnosticSeverityWarning || rels[0].Severity != protocol.DiagnosticSeverityWarning {
+	if cols[0].Severity != rule.SeverityWarning || rels[0].Severity != rule.SeverityWarning {
 		t.Errorf("defaults: want warnings, got %d and %d", cols[0].Severity, rels[0].Severity)
 	}
 
@@ -121,7 +123,7 @@ func TestBuilderRulesAreConfigurable(t *testing.T) {
 	p.AnalyzeOnSave(uri, builderSource)
 	diags = p.Analyze(uri, builderSource)
 	cols, rels = filterByCode(diags, "unknown-column"), filterByCode(diags, "unknown-relation")
-	if len(cols) != 1 || cols[0].Severity != protocol.DiagnosticSeverityError {
+	if len(cols) != 1 || cols[0].Severity != rule.SeverityError {
 		t.Errorf("unknown-column as error: got %#v", cols)
 	}
 	if len(rels) != 0 {
@@ -152,7 +154,7 @@ func TestUnknownNamedArgumentIsReported(t *testing.T) {
 	p.index.IndexFile("file:///lib.php", "<?php\nfunction greet(string $name) {}\n")
 	p.index.MarkReady()
 	got := filterByCode(p.Analyze("file:///t.php", "<?php\ngreet(nmae: 'x');\n"), "unknown-named-argument")
-	if len(got) != 1 || got[0].Severity != protocol.DiagnosticSeverityError || got[0].Range.Start.Line != 1 {
+	if len(got) != 1 || got[0].Severity != rule.SeverityError || got[0].Range.Start.Line != 1 {
 		t.Errorf("got %#v", got)
 	}
 	off := providerWithRules(t, `{"unknown-named-argument": false}`)
@@ -160,5 +162,100 @@ func TestUnknownNamedArgumentIsReported(t *testing.T) {
 	off.index.MarkReady()
 	if got := filterByCode(off.Analyze("file:///t.php", "<?php\ngreet(nmae: 'x');\n"), "unknown-named-argument"); len(got) != 0 {
 		t.Errorf("turned off: %#v", got)
+	}
+}
+
+func TestSetConfigAppliesToTheNextAnalysis(t *testing.T) {
+	p := newTestProvider()
+	if got := filterByCode(p.Analyze("file:///t.php", redundantUnionSource), "redundant-union-member"); len(got) != 1 {
+		t.Fatalf("the rule reports by default, got %v", got)
+	}
+	cfg := *p.settings.Load().cfg
+	if err := cfg.SetDiagnosticRulesJSON(`{"redundant-union-member": "off"}`); err != nil {
+		t.Fatal(err)
+	}
+	p.SetConfig(&cfg)
+	if got := filterByCode(p.Analyze("file:///t.php", redundantUnionSource), "redundant-union-member"); len(got) != 0 {
+		t.Errorf("a rule the new configuration turns off stops reporting, got %v", got)
+	}
+}
+
+func TestSetConfigDropsToolResultsWhenTheToolsChange(t *testing.T) {
+	p := newTestProvider()
+	tool := Diagnostic{Source: "phpstan", Message: "cached"}
+	p.toolResults["file:///t.php"] = []Diagnostic{tool}
+
+	same := *p.settings.Load().cfg
+	if err := same.SetDiagnosticRulesJSON(`{"redundant-union-member": "off"}`); err != nil {
+		t.Fatal(err)
+	}
+	p.SetConfig(&same)
+	if len(p.toolResults) != 1 {
+		t.Fatal("tool results stay while the tools' settings don't change")
+	}
+
+	other := same
+	other.PHPStanLevel = "max"
+	p.SetConfig(&other)
+	if len(p.toolResults) != 0 {
+		t.Error("tool results from other tool settings are dropped")
+	}
+}
+
+func TestReanalyzeSavedAppliesNewRulesToTheSavedSource(t *testing.T) {
+	const uri = "file:///t.php"
+	p := builderProvider(t, `{}`)
+	p.AnalyzeOnSave(uri, builderSource)
+	cfg := *p.settings.Load().cfg
+	if err := cfg.SetDiagnosticRulesJSON(`{"unknown-relation": "error"}`); err != nil {
+		t.Fatal(err)
+	}
+	p.SetConfig(&cfg)
+	p.ReanalyzeSaved()
+	rels := filterByCode(p.Analyze(uri, builderSource), "unknown-relation")
+	if len(rels) != 1 || rels[0].Severity != rule.SeverityError {
+		t.Errorf("the saved source's on-save findings follow the new rules: %#v", rels)
+	}
+}
+
+func TestReanalyzeSavedKeepsASaveStoredMeanwhile(t *testing.T) {
+	const uri = "file:///t.php"
+	const resaved = "<?php\n"
+	p := builderProvider(t, `{}`)
+	p.AnalyzeOnSave(uri, builderSource)
+	resolve := p.BuilderModelResolver
+	saved := false
+	p.BuilderModelResolver = func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
+		if !saved {
+			saved = true
+			p.AnalyzeOnSave(uri, resaved)
+		}
+		return resolve(prefix, method, source, line, file)
+	}
+	cfg := *p.settings.Load().cfg
+	p.SetConfig(&cfg)
+	p.ReanalyzeSaved()
+	if !saved {
+		t.Fatal("the reanalysis resolves the builder's model")
+	}
+	if cols := filterByCode(p.Analyze(uri, resaved), "unknown-column"); len(cols) != 0 {
+		t.Errorf("findings of the older source don't replace those of a save stored during the reanalysis: %#v", cols)
+	}
+}
+
+func TestSetConfigWithTheConfigurationInUseKeepsTheSavedFindings(t *testing.T) {
+	const uri = "file:///t.php"
+	p := builderProvider(t, `{}`)
+	p.AnalyzeOnSave(uri, builderSource)
+	resolve := p.BuilderModelResolver
+	reanalyzed := false
+	p.BuilderModelResolver = func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
+		reanalyzed = true
+		return resolve(prefix, method, source, line, file)
+	}
+	p.SetConfig(p.settings.Load().cfg)
+	p.ReanalyzeSaved()
+	if reanalyzed {
+		t.Error("the on-save findings stay when the configuration handed over is the one in use")
 	}
 }

@@ -1,4 +1,4 @@
-package diagnostics
+package diagnostics_test
 
 import (
 	"strings"
@@ -6,8 +6,10 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/analyzer"
 	"github.com/Tusk-PHP/lsp/internal/config"
+	"github.com/Tusk-PHP/lsp/internal/diagnostics"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/session"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
@@ -23,8 +25,13 @@ func applyInsertion(t *testing.T, source string, edit protocol.TextEdit) string 
 }
 
 func TestIgnoreQuickFixSilencesFindingsOnAttributeLines(t *testing.T) {
-	p := newTestProvider()
-	p.index.MarkReady()
+	idx := symbols.NewIndex()
+	idx.RegisterBuiltins()
+	idx.MarkReady()
+	cfg := config.DefaultConfig()
+	off := false
+	cfg.PHPStanEnabled, cfg.PintEnabled = &off, &off
+	p := diagnostics.NewProvider(idx, "none", "/tmp", nil, cfg)
 	uri := "file:///tmp/Shop.php"
 	source := `<?php
 class Shop
@@ -43,7 +50,7 @@ class Shop
 	for len(diags) > 0 {
 		actions := analyzer.IgnoreDiagnosticActions(uri, source, protocol.CodeActionParams{
 			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
-			Context:      protocol.CodeActionContext{Diagnostics: diags[:1]},
+			Context:      protocol.CodeActionContext{Diagnostics: session.LSPDiagnostics(diags[:1])},
 		})
 		if len(actions) == 0 {
 			t.Fatalf("no quick fix for %+v", diags[0])
@@ -64,7 +71,7 @@ func TestIgnoreQuickFixSilencesMultiLineBladeDirectives(t *testing.T) {
 	idx := symbols.NewIndex()
 	idx.RegisterBuiltins()
 	idx.MarkReady()
-	p := NewProvider(idx, "laravel", "/tmp", nil, config.DefaultConfig())
+	p := diagnostics.NewProvider(idx, "laravel", "/tmp", nil, config.DefaultConfig())
 	uri := "file:///tmp/resources/views/rows.blade.php"
 	source := "<table>\n    @include('row', [\n        'total' => missing(),\n    ])\n</table>\n"
 	diags := p.Analyze(uri, source)
@@ -73,7 +80,7 @@ func TestIgnoreQuickFixSilencesMultiLineBladeDirectives(t *testing.T) {
 	}
 	params := protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
-		Context:      protocol.CodeActionContext{Diagnostics: diags},
+		Context:      protocol.CodeActionContext{Diagnostics: session.LSPDiagnostics(diags)},
 	}
 	actions := analyzer.BladeIgnoreDiagnosticActions(uri, source, params, nil)
 	if len(actions) != 1 {
@@ -97,7 +104,7 @@ func TestIgnoreQuickFixSilencesMultiLineCustomBladeConditionals(t *testing.T) {
 	idx := symbols.NewIndex()
 	idx.RegisterBuiltins()
 	idx.MarkReady()
-	p := NewProvider(idx, "laravel", "/tmp", nil, config.DefaultConfig())
+	p := diagnostics.NewProvider(idx, "laravel", "/tmp", nil, config.DefaultConfig())
 	custom := &blade.Custom{Conditionals: map[string]bool{"admin": true}}
 	p.Blade = &blade.Features{Custom: func() *blade.Custom { return custom }}
 	uri := "file:///tmp/resources/views/panel.blade.php"
@@ -108,7 +115,7 @@ func TestIgnoreQuickFixSilencesMultiLineCustomBladeConditionals(t *testing.T) {
 	}
 	params := protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
-		Context:      protocol.CodeActionContext{Diagnostics: diags},
+		Context:      protocol.CodeActionContext{Diagnostics: session.LSPDiagnostics(diags)},
 	}
 	actions := analyzer.BladeIgnoreDiagnosticActions(uri, source, params, custom)
 	if len(actions) != 1 {

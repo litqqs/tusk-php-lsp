@@ -13,22 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/Tusk-PHP/lsp/internal/analyzer"
 	"github.com/Tusk-PHP/lsp/internal/completion"
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/coverage"
-	"github.com/Tusk-PHP/lsp/internal/diagnostics"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
-	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
-	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/hover"
 	"github.com/Tusk-PHP/lsp/internal/inlayhint"
 	"github.com/Tusk-PHP/lsp/internal/models"
-	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
-	"github.com/Tusk-PHP/lsp/internal/resolve"
+	"github.com/Tusk-PHP/lsp/internal/session"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/symquery"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
@@ -49,19 +44,19 @@ const reindexTool = "tusk_reindex"
 type Service struct {
 	RootPath      string
 	Framework     string
-	Config        *config.Config
 	logger        *slog.Logger
 	profileSource atomic.Pointer[string]
 	disk          diskState
 
 	// Workspace is kept for tests and compatibility, but serving reads go
 	// through runtime() so reindex can atomically swap the full immutable state.
-	Workspace    *workspace.Bootstrapped
-	Analyzer     *analyzer.Analyzer
-	Completion   *completion.Provider
-	Hover        *hover.Provider
-	InlayHint    *inlayhint.Provider
-	Diagnostics  *diagnostics.Provider
+	Workspace  *workspace.Bootstrapped
+	Analyzer   *analyzer.Analyzer
+	Completion *completion.Provider
+	Hover      *hover.Provider
+	InlayHint  *inlayhint.Provider
+	// Session is the project's analysis; diagnostics come through it.
+	Session      *session.Session
 	Server       *mcp.Server
 	runtimeState atomic.Pointer[serviceRuntime]
 	coverage     *coverage.Store
@@ -75,12 +70,12 @@ type Service struct {
 }
 
 type serviceRuntime struct {
-	Workspace   *workspace.Bootstrapped
-	Analyzer    *analyzer.Analyzer
-	Completion  *completion.Provider
-	Hover       *hover.Provider
-	InlayHint   *inlayhint.Provider
-	Diagnostics *diagnostics.Provider
+	Workspace  *workspace.Bootstrapped
+	Analyzer   *analyzer.Analyzer
+	Completion *completion.Provider
+	Hover      *hover.Provider
+	InlayHint  *inlayhint.Provider
+	Session    *session.Session
 }
 
 type ReindexOutput struct {
@@ -355,7 +350,6 @@ func New(ctx context.Context, rootPath string, logger *slog.Logger) (*Service, e
 	svc := &Service{
 		RootPath:          rootPath,
 		Framework:         framework,
-		Config:            cfg,
 		logger:            logger,
 		Workspace:         ws,
 		projectSummaryURI: "tusk://project/summary",
@@ -710,71 +704,12 @@ func (s *Service) projectSummaryMarkdown() string {
 
 func (s *Service) buildRuntime(ws *workspace.Bootstrapped) *serviceRuntime {
 	rt := &serviceRuntime{Workspace: ws}
+	rt.Session = session.New(ws, session.Options{Read: readFile, Logger: newStdLogger(nil)})
 
-	arrayResolver := models.NewFrameworkArrayResolver(ws.Index, s.RootPath, s.Framework)
-	viewResolver := frameworklaravel.NewViews(s.RootPath)
-	translationResolver := frameworklaravel.NewTranslationResolver(s.RootPath)
-	symfonyTranslations := frameworksymfony.NewTranslationResolver(s.RootPath)
-
-	rt.Completion = completion.NewProvider(ws.Index, ws.Container, s.Framework)
-	rt.Completion.SetArrayResolver(arrayResolver)
-	rt.Completion.SetAutoImportAliasStyle(ws.Config.AutoImport.AliasStyle)
-	if ws.RouteIndex != nil {
-		rt.Completion.SetLaravelRouteIndex(ws.RouteIndex)
-	}
-	rt.Completion.SetViewResolver(viewResolver)
-	rt.Completion.SetTranslationResolver(translationResolver)
-	rt.Completion.SetSymfonyTranslationResolver(symfonyTranslations)
-	rt.Completion.SetSymfonyCommands(ws.SymfonyCommands)
-
-	rt.InlayHint = inlayhint.NewProvider(ws.Index, ws.Container)
-	rt.InlayHint.SetTypedChainResolver(func(expr, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-		return rt.Completion.ResolveExpressionTypeTyped(expr, source, pos, file)
-	})
-
-	rt.Hover = hover.NewProvider(ws.Index, ws.Container, s.Framework)
-	rt.Hover.SetArrayResolver(arrayResolver)
-	rt.Hover.SetConfig(ws.Config)
-	rt.Hover.SetTypedChainResolver(func(expr, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-		return rt.Completion.ResolveExpressionTypeTyped(expr, source, pos, file)
-	})
-
-	rt.Analyzer = analyzer.NewAnalyzer(ws.Index, ws.Container)
-	if ws.RouteIndex != nil {
-		rt.Analyzer.SetLaravelRouteIndex(ws.RouteIndex)
-	}
-	rt.Analyzer.SetChainResolver(rt.Completion.ResolveExpressionType)
-	rt.Analyzer.SetTypedChainResolver(rt.Completion.ResolveExpressionTypeTyped)
-	rt.Analyzer.SetViewResolver(viewResolver)
-	rt.Analyzer.SetTranslationResolver(translationResolver)
-	rt.Analyzer.SetSymfonyTranslationResolver(symfonyTranslations)
-	rt.Analyzer.SetSymfonyCommands(ws.SymfonyCommands)
-
-	rt.Diagnostics = diagnostics.NewProvider(ws.Index, s.Framework, s.RootPath, newStdLogger(nil), ws.Config)
-	rt.Diagnostics.TypeResolver = func(expr, source string, line, col int, file *parser.FileNode) string {
-		return rt.Completion.ResolveDiagnosticType(expr, source, protocol.Position{Line: line, Character: col}, file)
-	}
-	rt.Diagnostics.BuilderModelResolver = rt.Completion.ResolveBuilderModel
-	rt.Diagnostics.BuilderMemberChecker = diagnostics.NewIndexMemberChecker(ws.Index, ws.SchemaIsLive)
-	rt.Diagnostics.Profile = ws.Profile
-	if ws.ViewData != nil {
-		rt.Diagnostics.ViewTypes = &frameworklaravel.ViewTypes{
-			Data:  ws.ViewData,
-			Index: ws.Index,
-			Read:  readFile,
-			Resolve: func(expr, source string, file *parser.FileNode, line, col int) string {
-				return rt.Completion.ResolveExpressionType(expr, source, protocol.Position{Line: line, Character: col}, file)
-			},
-		}
-	}
-	providers := frameworklaravel.NewProviders(s.RootPath, ws.Index)
-	viewResolver.SetProviders(providers)
-	rt.Diagnostics.Blade = &blade.Features{
-		Views:      viewResolver,
-		Components: frameworklaravel.NewComponents(s.RootPath, ws.Index, providers, readFile),
-		Read:       readFile,
-		Custom:     providers.Custom,
-	}
+	rt.Completion = rt.Session.Completion()
+	rt.Hover = rt.Session.Hover()
+	rt.InlayHint = rt.Session.InlayHints()
+	rt.Analyzer = rt.Session.Analyzer()
 	return rt
 }
 
@@ -784,7 +719,7 @@ func (s *Service) installRuntime(rt *serviceRuntime) {
 	s.Completion = rt.Completion
 	s.Hover = rt.Hover
 	s.InlayHint = rt.InlayHint
-	s.Diagnostics = rt.Diagnostics
+	s.Session = rt.Session
 	s.runtimeState.Store(rt)
 }
 
@@ -950,7 +885,7 @@ func (s *Service) findReferences(fqn string) ([]ReferenceLocation, error) {
 
 func (s *Service) projectDiagnostics(path string) (DiagnosticsOutput, error) {
 	rt := s.runtime()
-	if rt.Diagnostics == nil {
+	if rt.Session == nil {
 		return DiagnosticsOutput{}, nil
 	}
 
@@ -972,10 +907,10 @@ func (s *Service) projectDiagnostics(path string) (DiagnosticsOutput, error) {
 			continue
 		}
 		uri := "file://" + absPath
-		diags := rt.Diagnostics.AnalyzeAll(uri, string(data))
+		diags := rt.Session.AnalyzeAll(uri, string(data))
 		out.Files = append(out.Files, FileDiagnostics{
 			Path:        normalizedRelativePath(s.RootPath, absPath),
-			Diagnostics: diags,
+			Diagnostics: session.LSPDiagnostics(diags),
 		})
 	}
 	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].Path < out.Files[j].Path })
@@ -1240,22 +1175,14 @@ func loadConfig(rootPath string, logger *slog.Logger) (*config.Config, error) {
 }
 
 func loadProjectMetadata(rootPath string, logger *slog.Logger) (*config.Config, string, symbols.BuiltinProfile, string, error) {
-	cfg, err := loadConfig(rootPath, logger)
+	project, err := workspace.LoadProject(rootPath, func(msg string) { logger.Info(msg) })
 	if err != nil {
 		return nil, "", symbols.BuiltinProfile{}, "", err
 	}
-
-	framework := cfg.Framework
-	if framework == "" || framework == "auto" {
-		framework = config.DetectFramework(rootPath)
+	for _, problem := range project.Config.Problems() {
+		logger.Warn("skipped part of the configuration", "problem", problem)
 	}
-
-	timeout := time.Duration(cfg.PHPDetectTimeoutMs) * time.Millisecond
-	profile, source := workspace.ResolveBuiltinProfileWithConfig(rootPath, cfg.PHPBinary, timeout, cfg, func(msg string) {
-		logger.Info(msg)
-	})
-
-	return cfg, framework, profile, source, nil
+	return project.Config, project.Framework, project.Profile, project.ProfileSource, nil
 }
 
 func jsonResource(uri string, value any) (*mcp.ReadResourceResult, error) {
@@ -1439,13 +1366,14 @@ func (s *Service) isPathReadable(absPath string) bool {
 	if rel == "." {
 		return true
 	}
-	for _, deny := range s.Config.AIDenyPaths() {
+	cfg := s.runtime().Workspace.Config()
+	for _, deny := range cfg.AIDenyPaths() {
 		deny = filepath.ToSlash(filepath.Clean(deny))
 		if rel == deny || strings.HasPrefix(rel, deny+"/") {
 			return false
 		}
 	}
-	allowed := s.Config.AIRoots()
+	allowed := cfg.AIRoots()
 	if len(allowed) == 0 {
 		return true
 	}

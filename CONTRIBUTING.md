@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing! This document is the source of truth for how changes get into Tusk PHP: setup, the pull request checklist, review and releases. [AGENTS.md](AGENTS.md) holds the code's principles (structure, performance, correctness) and points AI agents back here for the process.
 
-Questions and ideas go to [Discussions](https://github.com/Tusk-PHP/lsp/discussions); bugs and agreed work go to [issues](https://github.com/Tusk-PHP/lsp/issues).
+Questions and ideas go to [Discussions](https://github.com/Tusk-PHP/lsp/discussions); bugs and agreed work go to [issues](https://github.com/Tusk-PHP/lsp/issues). Issues about diagnostics go here too: see [Where an issue goes](#where-an-issue-goes).
 
 ## Code of Conduct
 
@@ -168,6 +168,7 @@ Contributions written with AI tools are welcome, and so are those written by han
 ### Review
 
 - Pull requests are merged with **Rebase and merge**, so each commit lands on `main` as written.
+- **What CI runs.** Every pull request runs the tests, except one that changes only Markdown outside `docs/`, images, `LICENSE` or `CODEOWNERS`. The conformance corpus, the field baselines and the reference-app benchmark are heavy, so they run only when a maintainer adds the `conformance` label: for changes to the parser, index, providers, diagnostics, typing, the benchmark or its workspaces. Once labelled, they run again on every push. They can also be started by hand from the Actions tab (**Conformance › Run workflow**, on any branch), and they run on `main` every night, with the full corpus and fuzzing.
 - Changes to the paths in [`.github/CODEOWNERS`](.github/CODEOWNERS) need the core maintainer's review: the project principles and ARCHITECTURE.md, CI and release workflows, dependencies, build scripts and the field baselines.
 - Architecture decisions are the core maintainer's. Expect questions on a pull request that adds packages or changes core code without an issue that agreed the approach.
 
@@ -187,14 +188,30 @@ Tests use `testdata/project/` which contains a mock PHP project with `composer.j
 
 Issues are organised two ways, and each answers a different question:
 
-- **Goals say why.** The [Roadmap](https://github.com/Tusk-PHP/lsp/issues/39) lists the project's goals as its sub-issues, such as #116 Fewer false warnings or #378 Laravel awareness, and every other issue is a sub-issue of one goal. A goal is open-ended and has no end date. When you open an issue, say which goal it belongs to if you know; the maintainers link it.
-- **Milestones say when.** There is one milestone per version, named like its tag (`x.y.z`). An issue or pull request in a milestone is planned for, or has shipped in, that release, and one without a milestone is in the backlog. Only maintainers set milestones, and a theme never gets one: it becomes a goal.
+- **Goals say why.** The project's goals are the open issues with the [`roadmap`](https://github.com/Tusk-PHP/lsp/issues?q=is%3Aissue%20state%3Aopen%20label%3Aroadmap) label, such as #378 Laravel awareness or #379 Right answers in every editor feature, and every other issue is a sub-issue of one goal. A goal is open-ended. When you open an issue, say which goal it belongs to if you know; the maintainers link it.
+- **Milestones say when.** There is one milestone per version, named like its tag (`x.y.z`). An issue or pull request in a milestone is planned for, or has shipped in, that release, and one without a milestone is in the backlog. Only maintainers set milestones. A goal has no milestone unless a release depends on it: the goals the first stable release needs are in the [1.0.0](https://github.com/Tusk-PHP/lsp/milestone/9) milestone, whose description says what that release has to pass.
 
-Each issue also gets a type (**Bug**, **Feature** or **Task**) and, where one fits, an `area:` label (`area: diagnostics`, `area: navigation`, `area: parser`, `area: indexing`, `area: tooling`).
+Each issue also gets a type (**Bug**, **Feature** or **Task**); the type says whether it's a bug or a feature, so there are no `bug` or `enhancement` labels. Where one fits, it gets an `area:` label too, or more than one:
+
+- `area: types`: variable and expression types, PHPDoc, generics, narrowing, builtin signatures.
+- `area: completion`: completion, hover, signature help and inlay hints.
+- `area: navigation`: definition, declaration, references, rename, hierarchy, highlights and links.
+- `area: code actions`: quick fixes and refactorings, such as imports, inline variable and implement methods.
+- `area: diagnostics`: native rules, suppression, PHPStan and Pint (see [Where an issue goes](#where-an-issue-goes)).
+- `area: parser`: the lexer, parser and AST.
+- `area: indexing`: workspace indexing, Composer and the symbol index.
+- `area: server`: document sync, settings and configuration, the LSP and MCP transports.
+- `area: tooling`: the Go toolchain, CI, build and release.
+
+Other labels: `performance` (speed or memory), `security` (leaks data or weakens an access rule; report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says), and `refactor` (internal cleanup with no change in behaviour).
+
+### Where an issue goes
+
+Every issue goes here, diagnostics included. One whose result is a diagnostic (a new rule, a wrong or missing warning, rule configuration and suppression, PHPStan and Pint runs, `tusk-php check` and its output) gets the `area: diagnostics` label and usually belongs to one of the diagnostics goals, such as [Fewer false warnings](https://github.com/Tusk-PHP/lsp/issues/530) or [New rules](https://github.com/Tusk-PHP/lsp/issues/555).
 
 ## Reporting Bugs
 
-- Use the [GitHub issue tracker](https://github.com/Tusk-PHP/lsp/issues)
+- Use the [GitHub issue tracker](https://github.com/Tusk-PHP/lsp/issues), for a wrong or missing warning too
 - Include your editor, OS, PHP version, and steps to reproduce
 - Attach the server log (`--log /tmp/tusk-php.log`) if relevant
 - Security vulnerabilities don't go in public issues: see [SECURITY.md](SECURITY.md)
@@ -219,7 +236,7 @@ This section is for internals, the team behind Tusk PHP who review, merge and re
 
 **Who the internals are.** Anyone can become one. The core maintainer (@d8vjork) decides, weighing the work a contributor has done on the project, community demand (issues, discussions) and the project's own workload (internal tasks, milestones and their scope).
 
-**One milestone per release.** The next release always has an open milestone named after its version (`x.y.z`), holding the issues and PRs it ships. Create the same milestone in [`Tusk-PHP/vscode`](https://github.com/Tusk-PHP/vscode/milestones) and [`Tusk-PHP/zed`](https://github.com/Tusk-PHP/zed/milestones) for their release that pins it. There is no separate tracking issue: the milestone is the release plan.
+**One milestone per release.** The next release always has an open milestone named after its version (`x.y.z`), holding the issues and PRs it ships. Milestones live only in this repo: the [`Tusk-PHP/vscode`](https://github.com/Tusk-PHP/vscode) and [`Tusk-PHP/zed`](https://github.com/Tusk-PHP/zed) extensions release each version by pinning it, without milestones of their own. There is no separate tracking issue: the milestone is the release plan.
 
 - **Description:** why this release exists and what it's about, in a sentence or two, plus anything that decides its scope (a PR waiting on a decision, a stack that must ship together).
 - **Closed PRs:** what has merged for it.
@@ -240,7 +257,7 @@ Choose the version from the changes, following [SemVer](https://semver.org/) whi
 1. Write the release's `CHANGELOG.md` section ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)) from the release notes of the milestone's merged PRs, in one commit, under the version and date. Only maintainers edit `CHANGELOG.md`, and only at this step. Commit it before pushing the tag: the release workflow reads that version's section of `CHANGELOG.md` for the GitHub Release notes.
 2. Check that CI, conformance and the field baselines are green on `main`.
 3. Push the tag (see [Release Process](#release-process)).
-4. Close the milestone, in this repo and the extensions' repos once they have released, after moving any of its PRs and issues still open to the next milestone (open it if it doesn't exist yet).
+4. Close the milestone, after moving any of its PRs and issues still open to the next milestone (open it if it doesn't exist yet).
 
 ## License
 

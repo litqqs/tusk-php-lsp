@@ -457,7 +457,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 					line++
 					col = 0
 				} else {
+					//if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
 					col++
+					//}
 				}
 				offset++
 			}
@@ -512,9 +514,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 					line++
 					col = 0
 				} else {
-					if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
-						col++
-					}
+					//if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
+					col++
+					//}
 				}
 				offset++
 			}
@@ -541,9 +543,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 					line++
 					col = 0
 				} else {
-					if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
-						col++
-					}
+					//if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
+					col++
+					//}
 				}
 				offset++
 			}
@@ -620,9 +622,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 					col = 0
 				} else {
 					//utf8 first byte
-					if source[offset] < 0x80 || source[offset] >= 0xC0 {
-						col++
-					}
+					//if source[offset] < 0x80 || source[offset] >= 0xC0 {
+					col++
+					//}
 				}
 				offset++
 			}
@@ -643,9 +645,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 			for offset < len(source) && isIdentChar(source[offset]) {
 				offset++
 				//utf8 first byte
-				if source[offset] < 0x80 || source[offset] >= 0xC0 {
-					col++
-				}
+				//if offset < len(source) && (source[offset] < 0x80 || source[offset] >= 0xC0) {
+				col++
+				//}
 			}
 			tokens = append(tokens, Token{TokenVariable, source[start:offset], line, startCol, start})
 			continue
@@ -669,9 +671,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 			startCol := col
 			for offset < len(source) && IsIdentByte(source[offset]) {
 				offset++
-				if source[offset] < 0x80 || source[offset] >= 0xC0 { //utf8 first byte
-					col++
-				}
+				//if offset < len(source) && (source[offset] < 0x80 || source[offset] >= 0xC0) { //utf8 first byte
+				col++
+				//}
 			}
 			word := source[start:offset]
 			kind := identifierToKind(word)
@@ -752,9 +754,9 @@ func tokenize(source string) ([]Token, []ParseError) {
 		tokens = append(tokens, Token{kind, string(ch), line, col, offset})
 		offset++
 		//utf8 first byte
-		if ch < 0x80 || ch >= 0xC0 {
-			col++
-		}
+		//if ch < 0x80 || ch >= 0xC0 {
+		col++
+		//}
 
 	}
 

@@ -146,7 +146,7 @@ func (p *Provider) collectVarTypeHints(
 		}
 
 		// Hint goes at end of the variable token (after the last character).
-		endChar := tok.Column + len(tok.Value)
+		endChar := tok.Column + len([]rune(tok.Value))
 		hints = append(hints, protocol.InlayHint{
 			Position:    protocol.Position{Line: tok.Line, Character: endChar},
 			Label:       ": " + typStr,

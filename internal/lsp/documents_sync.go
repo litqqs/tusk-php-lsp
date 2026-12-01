@@ -4,7 +4,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Tusk-PHP/lsp/internal/document"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/session"
 )
 
 // Background work on open documents has to keep up with edits: a result
@@ -46,7 +48,7 @@ func (s *Server) indexDocumentMaybeAsync(uri, source string) {
 func (s *Server) reindexOpenDocument(uri string) {
 	q := &s.docIndex
 	q.mu.Lock()
-	source, open := s.openDocument(uri)
+	source, open := s.docs.Text(uri)
 	start := open && q.queueLocked(uri, source)
 	q.mu.Unlock()
 	if start {
@@ -127,30 +129,22 @@ func (s *Server) docIndexIdle(uri string) bool {
 	return !q.running[uri]
 }
 
-// publishDiagnostics analyzes source and sends its diagnostics, unless the
-// document has changed or closed meanwhile. Analysis can run in the
-// background (after indexing settles, after PHPStan and Pint on save), and
-// the message loop publishes for every edit; publishMu makes the check and
-// the send one step, so an older version's diagnostics never arrive after a
-// newer version's.
-func (s *Server) publishDiagnostics(uri, source string) {
-	diagnostics := s.diag.Analyze(uri, source)
-	if diagnostics == nil {
-		diagnostics = []protocol.Diagnostic{}
+// publishDiagnostics analyzes a snapshot of a document and sends its
+// diagnostics, unless the document has changed or closed since the snapshot
+// was taken. Analysis can run in the background (after indexing settles,
+// after PHPStan and Pint on save), and the message loop publishes for every
+// edit; publishMu makes the check and the send one step, so an older
+// version's diagnostics never arrive after a newer version's.
+func (s *Server) publishDiagnostics(doc document.Snapshot) {
+	diagnostics := []protocol.Diagnostic{}
+	if s.config().DiagnosticsEnabled {
+		diagnostics = session.LSPDiagnostics(s.analysis.Analyze(doc.URI, doc.Text))
 	}
-	diagnostics = s.positionsOf(uri, source).diagnosticsOut(uri, diagnostics)
+	diagnostics = s.positionsOf(doc.URI, doc.Text).diagnosticsOut(doc.URI, diagnostics)
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	if !s.isCurrentDocument(uri, source) {
+	if !s.docs.Current(doc) {
 		return
 	}
-	s.sendNotification("textDocument/publishDiagnostics", map[string]interface{}{"uri": uri, "diagnostics": diagnostics})
-}
-
-// isCurrentDocument reports whether uri is open with exactly this source.
-func (s *Server) isCurrentDocument(uri, source string) bool {
-	s.docMu.RLock()
-	current, open := s.documents[uri]
-	s.docMu.RUnlock()
-	return open && current == source
+	s.sendNotification("textDocument/publishDiagnostics", map[string]interface{}{"uri": doc.URI, "diagnostics": diagnostics})
 }

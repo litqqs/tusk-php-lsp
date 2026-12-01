@@ -3,8 +3,26 @@ name: Test
 on:
   push:
     branches: [main]
+    # Changes only to prose, images or repository metadata skip the tests.
+    # docs/ still counts: tests check docs/diagnostics.md against the rules.
+    paths:
+      - '**'
+      - '!**.md'
+      - 'docs/**'
+      - '!art/**'
+      - '!LICENSE'
+      - '!.github/CODEOWNERS'
   pull_request:
     branches: [main]
+    # Changes only to prose, images or repository metadata skip the tests.
+    # docs/ still counts: tests check docs/diagnostics.md against the rules.
+    paths:
+      - '**'
+      - '!**.md'
+      - 'docs/**'
+      - '!art/**'
+      - '!LICENSE'
+      - '!.github/CODEOWNERS'
   workflow_call:
     secrets:
       CODECOV_TOKEN:
@@ -14,6 +32,30 @@ permissions:
   contents: read
 
 jobs:
+  wasm:
+    # Compile only: the web build is never run in CI, since running it has
+    # exhausted a machine's memory before.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build every package for wasip1
+        env:
+          GOOS: wasip1
+          GOARCH: wasm
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Build the WASM binary
+        run: make wasm
+
   test:
     runs-on: ubuntu-latest
 

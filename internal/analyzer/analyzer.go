@@ -322,7 +322,7 @@ func (a *Analyzer) definitionForTranslationKey(line string, character int) *prot
 	if ctx == nil {
 		return nil
 	}
-	return a.translations.Definition(ctx.Key)
+	return translationLocation(a.translations.Definition(ctx.Key))
 }
 
 func (a *Analyzer) definitionForRouteName(line string, character int) *protocol.Location {
@@ -408,9 +408,9 @@ func (a *Analyzer) definitionForSymfonyTranslationKey(source string, pos protoco
 		return nil
 	}
 	if ctx.Domain != "" {
-		return a.symfonyTranslations.DefinitionInDomain(ctx.Key, ctx.Domain)
+		return symfonyTranslationLocation(a.symfonyTranslations.DefinitionInDomain(ctx.Key, ctx.Domain))
 	}
-	return a.symfonyTranslations.Definition(ctx.Key)
+	return symfonyTranslationLocation(a.symfonyTranslations.Definition(ctx.Key))
 }
 
 // definitionForVariable resolves a $variable to its type's definition.
@@ -519,6 +519,23 @@ func (a *Analyzer) resolveContainerCallType(r *resolve.Resolver, expr string, so
 		return arg
 	}
 	return ""
+}
+
+// translationLocation is where a Laravel translation entry is defined, or nil.
+func translationLocation(entry *frameworklaravel.TranslationEntry) *protocol.Location {
+	if entry == nil {
+		return nil
+	}
+	return &protocol.Location{URI: entry.URI, Range: entry.Range}
+}
+
+// symfonyTranslationLocation is where a Symfony translation entry is
+// defined, or nil.
+func symfonyTranslationLocation(entry *frameworksymfony.TranslationEntry) *protocol.Location {
+	if entry == nil {
+		return nil
+	}
+	return &protocol.Location{URI: entry.URI, Range: entry.Range}
 }
 
 func symbolLocation(sym *symbols.Symbol) *protocol.Location {
@@ -1076,9 +1093,10 @@ func (a *Analyzer) GetWorkspaceSymbols(query string) []protocol.SymbolInformatio
 }
 
 func (a *Analyzer) GetSignatureHelp(uri, source string, pos protocol.Position) *protocol.SignatureHelp {
-	callee, activeParam, ok := sourcectx.CallAt(uri, source, pos)
+	doc := sourcectx.NewDocument(uri, source)
+	callee, activeParam, ok := doc.CallAt(pos)
 	if !ok {
-		return nil
+		return a.closureSignatureHelp(doc, pos)
 	}
 	sym := a.symbolTarget(a.engine.Resolver(), uri, source, callee).sym
 	if sym == nil {
@@ -1101,6 +1119,47 @@ func (a *Analyzer) GetSignatureHelp(uri, source string, pos protocol.Position) *
 		activeParam = maxParam
 	}
 	return &protocol.SignatureHelp{Signatures: []protocol.SignatureInformation{sig}, ActiveParameter: activeParam}
+}
+
+// closureSignatureHelp is the signature of a closure held in a variable
+// being called, `$fn(…)`, such as the Closure a partial application makes:
+// `$greet = greet(?, 'Hi'); $greet(` shows greet's open parameters.
+func (a *Analyzer) closureSignatureHelp(doc *sourcectx.Document, pos protocol.Position) *protocol.SignatureHelp {
+	name, at, activeParam, ok := doc.CalledVariableAt(pos)
+	if !ok {
+		return nil
+	}
+	r := a.engine.Resolver()
+	rt := r.CallableOf(r.ResolveVariableTypeTyped(name, doc.Lines(), at, doc.File()))
+	if rt.Callable == nil {
+		return nil
+	}
+	sig := rt.Callable
+	params := make([]string, len(sig.Params))
+	info := protocol.SignatureInformation{}
+	for i, p := range sig.Params {
+		label := p.FullString()
+		if i < len(sig.Names) && sig.Names[i] != "" {
+			if label == "" || label == "mixed" {
+				label = sig.Names[i]
+			} else {
+				label += " " + sig.Names[i]
+			}
+		}
+		params[i] = label
+		info.Parameters = append(info.Parameters, protocol.ParameterInformation{Label: label})
+	}
+	ret := "mixed"
+	if sig.Return != nil && sig.Return.FullString() != "" {
+		ret = sig.Return.FullString()
+	}
+	info.Label = name + "(" + strings.Join(params, ", ") + "): " + ret
+	if len(params) == 0 {
+		activeParam = 0
+	} else if activeParam > len(params)-1 {
+		activeParam = len(params) - 1
+	}
+	return &protocol.SignatureHelp{Signatures: []protocol.SignatureInformation{info}, ActiveParameter: activeParam}
 }
 
 // formatParams returns the parenthesized parameter list for a symbol, e.g.

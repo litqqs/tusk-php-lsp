@@ -147,7 +147,7 @@ func (s *Server) handleCodeAction(msg *jsonRPCMessage) {
 	params.Range = p.rangeIn(uri, params.Range)
 	params.Context.Diagnostics = p.diagnosticsIn(uri, params.Context.Diagnostics)
 	if workspace.IsBlade(uri) {
-		s.sendResponse(msg.ID, p.codeActionsOut(uri, analyzer.BladeIgnoreDiagnosticActions(uri, source, params, s.providers.Custom())))
+		s.sendResponse(msg.ID, p.codeActionsOut(uri, analyzer.BladeIgnoreDiagnosticActions(uri, source, params, s.bladeCustom())))
 		return
 	}
 	result := s.analyzer.GetCodeActions(uri, source, params)
@@ -170,7 +170,7 @@ func (s *Server) handleInlayHint(msg *jsonRPCMessage) {
 	}
 	uri := params.TextDocument.URI
 	req := s.phpDocument(uri)
-	hints := s.positionsOf(uri, s.getDocument(uri)).inlayHintsOut(uri, req.inlayHints(s.inlayHint.GetInlayHints(req.uri, req.source, &s.cfg.InlayHints)))
+	hints := s.positionsOf(uri, s.getDocument(uri)).inlayHintsOut(uri, req.inlayHints(s.inlayHint.GetInlayHints(req.uri, req.source, &s.config().InlayHints)))
 	// Filter to the requested line range.
 	filtered := hints[:0]
 	for _, h := range hints {

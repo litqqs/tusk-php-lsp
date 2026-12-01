@@ -100,6 +100,12 @@ func (d *Document) Tokens() []parser.Token {
 	return d.result.Tokens
 }
 
+// Lines returns the document's source split into lines. Read them, don't
+// change them.
+func (d *Document) Lines() []string {
+	return d.lines
+}
+
 func (d *Document) File() *parser.FileNode {
 	return d.file
 }
@@ -182,26 +188,16 @@ func wordAtLine(lineByte string, pos protocol.Position) (string, protocol.Range)
 	}
 
 	start := pos.Character
-	// charStart := start
 	for start > 0 && resolve.IsWordCharRune(line[start-1]) {
 		start--
-		// if line[start-1] < 0x80 || line[start-1] >= 0xC0 { //utf8 first byte
-		// 	charStart--
-		// }
 	}
-	//start = charStart
 	if start > 0 && line[start-1] == '$' {
 		start--
 	}
 	end := pos.Character
-	// charEnd := end
 	for end < len(line) && resolve.IsWordCharRune(line[end]) {
 		end++
-		// if line[end] < 0x80 || line[end] >= 0xC0 { //utf8 first byte
-		// 	charEnd++
-		// }
 	}
-	//end = charEnd
 	if start >= end {
 		return "", protocol.Range{}
 	}

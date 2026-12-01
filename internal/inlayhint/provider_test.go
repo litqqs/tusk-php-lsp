@@ -945,9 +945,7 @@ cnFunc('中文内容', '更多内容 more content', 3);
 			}
 		}
 	}
-
 }
-
 
 func TestSetTypedChainResolverKeepsThePlainChainResolverInStep(t *testing.T) {
 	idx := symbols.NewIndex()
@@ -967,10 +965,3 @@ func TestSetTypedChainResolverKeepsThePlainChainResolverInStep(t *testing.T) {
 		t.Errorf("a chain the typed resolver can't follow has no plain type either, got %q", got)
 	}
 }
-
-
-
-
-
-
-

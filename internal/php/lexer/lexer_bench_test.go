@@ -1,4 +1,4 @@
-package lexer
+package lexer_test
 
 import (
 	"os"
@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 )
 
@@ -38,7 +39,7 @@ func BenchmarkLex(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			for _, src := range sources {
-				Lex(src, token.Latest)
+				lexer.Lex(src, token.Latest)
 			}
 		}
 	})
@@ -51,4 +52,40 @@ func BenchmarkLex(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkLexFile(b *testing.B) {
+	for _, bc := range []struct{ name, path string }{
+		{"eloquent-builder", "laravel/framework/src/Illuminate/Database/Eloquent/Builder.php"},
+		{"unicode-string", "symfony/string/AbstractUnicodeString.php"},
+		{"php-parser-tables", "nikic/php-parser/lib/PhpParser/Parser/Php8.php"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			data, err := os.ReadFile(filepath.Join("../../../testdata/laravel/vendor", bc.path))
+			if err != nil {
+				b.Skip("the Laravel fixture's vendor tree isn't installed")
+			}
+			src := string(data)
+			b.SetBytes(int64(len(src)))
+			b.ReportAllocs()
+			for b.Loop() {
+				lexer.Lex(src, token.Latest)
+			}
+		})
+	}
+}
+
+func BenchmarkLexSynthetic(b *testing.B) {
+	for _, bc := range []struct{ name, src string }{
+		{"echo", "<?php echo 1;"},
+		{"dense-then-html", "<?php " + strings.Repeat(";", 400000) + "?>" + strings.Repeat("<p>html</p>\n", 133000)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(bc.src)))
+			b.ReportAllocs()
+			for b.Loop() {
+				lexer.Lex(bc.src, token.Latest)
+			}
+		})
+	}
 }

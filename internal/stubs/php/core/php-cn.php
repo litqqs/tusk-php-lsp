@@ -22718,8 +22718,8 @@ namespace Dom {
 
    enum AdjacentPosition: string
    {
-      case BeforeBegin;
-      case AfterBegin;
+      case BeforeBegin ;
+      case AfterBegin ;
       case BeforeEnd;
       case AfterEnd;
       public readonly string $name;

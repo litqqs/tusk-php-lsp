@@ -5,11 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tusk-PHP/lsp/internal/completion"
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 // A parameter given a new value has the new value's type from then on, as in
@@ -90,9 +89,9 @@ class Cases
 	idx.IndexFile("file:///Cases.php", src)
 	idx.MarkReady()
 	p := NewProvider(idx, "none", "/tmp", nil, config.DefaultConfig())
-	comp := completion.NewProvider(idx, nil, "none")
+	engine := TypeEngine(idx, nil)
 	p.TypeResolver = func(expr, source string, line, col int, file *parser.FileNode) string {
-		return comp.ResolveExpressionType(expr, source, protocol.Position{Line: line}, file)
+		return engine.Resolver().ExpressionClass(expr, source, textpos.Position{Line: line}, file)
 	}
 	var got []string
 	for _, d := range p.Analyze("file:///Cases.php", src) {

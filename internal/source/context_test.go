@@ -259,8 +259,8 @@ use App\Later\Thing;
 }
 func TestWordAt(t *testing.T) {
 	source := `<?php
-$jjk中文 ="枯在";
-$jjk中文 ="枯在4324".$jjk中文;
+$jjk涓枃 ="鏋湪";
+$jjk涓枃 ="鏋湪4324".$jjk涓枃;
 
 `
 
@@ -271,8 +271,8 @@ $jjk中文 ="枯在4324".$jjk中文;
 	if ctx.End.Character != 23 {
 		t.Errorf("position start should 6. but %d", ctx.End.Character)
 	}
-	if s != "$jjk中文" {
-		t.Errorf("position word  $jjk中文. but %s", s)
+	if s != "$jjk涓枃" {
+		t.Errorf("position word  $jjk涓枃. but %s", s)
 	}
 
 	s, ctx = WordAt(source, protocol.Position{Line: 2, Character: 12})
@@ -282,8 +282,8 @@ $jjk中文 ="枯在4324".$jjk中文;
 	if ctx.End.Character != 15 {
 		t.Errorf("position start should 6. but %d", ctx.End.Character)
 	}
-	if s != "枯在4324" {
-		t.Errorf("position word  枯在4324. but %s", s)
+	if s != "鏋湪4324" {
+		t.Errorf("position word  鏋湪4324. but %s", s)
 	}
 
 }
