@@ -10,11 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/phparray"
-	"github.com/Tusk-PHP/lsp/internal/scope"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 	"github.com/Tusk-PHP/lsp/internal/types"
@@ -46,19 +44,9 @@ type Engine struct {
 	// that gives a value rather than an object, or "" when it isn't one.
 	ContainerCall func(r *Resolver, callExpr, source string, file *parser.FileNode) string
 
-	// The last source's scopes, since one request asks about many variables.
-	scopeMu     sync.Mutex
-	scopeSource string
-	cachedLines []string
-	scopeDoc    *scope.Document
-	// closureMemos remembers what each closure of scopeDoc is passed to.
-	closureMemos   map[*scope.Scope]closureMemo
-	closureMemoDoc *scope.Document
-	// varMemos remembers variable types per write while scopeDoc and the
-	// index generation stay the same.
-	varMemos   map[varMemoKey]ResolvedType
-	varMemoDoc *scope.Document
-	varMemoGen uint64
+	// files holds the recently used files' lines, scopes and remembered
+	// answers, since one request asks about many variables of a file.
+	files fileCache
 
 	// parsed caches docblocks and PHPDoc types by their text.
 	parsed parseCache
@@ -73,6 +61,8 @@ type Resolver struct {
 	depth  int
 	active map[string]bool
 	cuts   int
+	file   *fileState
+	lines  []string
 }
 
 // NewEngine returns an Engine over index with no hooks set.
@@ -508,11 +498,9 @@ func (r *Resolver) resolveResolvedType(rt ResolvedType, file *parser.FileNode) R
 // (PHP 8.6), else the function's `@param` for it.
 func paramDocType(param parser.ParamNode, fnDoc *parser.DocBlock, varName string) string {
 	if param.DocComment != "" {
-		if doc := parser.ParseDocBlock(param.DocComment); doc != nil {
-			for _, v := range doc.Vars {
-				if v.Type != "" && (v.Name == "" || v.Name == varName) {
-					return v.Type
-				}
+		for _, v := range parser.ParseDocBlock(param.DocComment).Vars {
+			if v.Type != "" && (v.Name == "" || v.Name == varName) {
+				return v.Type
 			}
 		}
 	}
@@ -520,9 +508,6 @@ func paramDocType(param parser.ParamNode, fnDoc *parser.DocBlock, varName string
 }
 
 func resolveDocParam(doc *parser.DocBlock, varName string) string {
-	if doc == nil {
-		return ""
-	}
 	for _, param := range doc.Params {
 		if param.Name == varName {
 			return param.Type
@@ -699,10 +684,8 @@ func (r *Resolver) MemberType(member *symbols.Symbol, file *parser.FileNode) str
 	case symbols.KindProperty:
 		typeName = member.Type
 		if typeName == "" && member.DocComment != "" {
-			if doc := parser.ParseDocBlock(member.DocComment); doc != nil {
-				if vars, ok := doc.Tags["var"]; ok && len(vars) > 0 {
-					typeName = strings.Fields(vars[0])[0]
-				}
+			if vars := parser.ParseDocBlock(member.DocComment).Tags["var"]; len(vars) > 0 {
+				typeName = strings.Fields(vars[0])[0]
 			}
 		}
 	case symbols.KindConstant:
@@ -712,7 +695,7 @@ func (r *Resolver) MemberType(member *symbols.Symbol, file *parser.FileNode) str
 	case symbols.KindMethod:
 		typeName = member.ReturnType
 		if typeName == "" && member.DocComment != "" {
-			if doc := parser.ParseDocBlock(member.DocComment); doc != nil && doc.Return.Type != "" {
+			if doc := parser.ParseDocBlock(member.DocComment); doc.Return.Type != "" {
 				typeName = doc.Return.Type
 			}
 		}
@@ -764,7 +747,7 @@ func (r *Resolver) ResolveVariableTypeTyped(varName string, lines []string, pos 
 	// by other requests at the same time only cost a missed cache entry.
 	cutsBefore := r.cuts
 	if memo {
-		if rt, ok := r.varMemoGet(key); ok {
+		if rt, ok := r.varMemoGet(lines, key); ok {
 			return rt
 		}
 	}
@@ -773,7 +756,7 @@ func (r *Resolver) ResolveVariableTypeTyped(varName string, lines []string, pos 
 	// assignment say about it.
 	rt = r.narrowVariable(varName, rt, lines, pos, file)
 	if memo && r.cuts == cutsBefore {
-		r.varMemoPut(key, rt)
+		r.varMemoPut(lines, key, rt)
 	}
 	return rt
 }
@@ -1157,7 +1140,7 @@ func (r *Resolver) resolveVariableTypePlain(varName string, lines []string, pos 
 			if IsFirstClassCallable(rhs) || isPartialApplicationCall(rhs) {
 				return "Closure" // strlen(...) and f(?, 1) make a Closure, they don't call
 			}
-			if fn := r.CalledFunction(funcName, file); fn != nil && fn.ReturnType != "" {
+			if fn := r.CalledFunction(funcName, file.NamespaceAt(pos.Line, pos.Character)); fn != nil && fn.ReturnType != "" {
 				return fn.ReturnType
 			}
 		}
@@ -1283,7 +1266,7 @@ func BuildFQN(namespace, name string) string {
 // IsWordChar returns true if the byte is a valid PHP identifier character
 // (letters, digits, underscore, bytes 0x80-0xff, backslash).
 func IsWordChar(ch byte) bool {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '\\' || ch >= 0x80
+	return parser.IsIdentByte(ch) || ch == '\\'
 }
 func IsWordCharRune(ch rune) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '\\' || (ch >= 0x80 && ch < 0x2000 || ch > 0x2CFF && ch < 0x3000 || ch > 0x303F && ch < 0xFF00)
@@ -1487,7 +1470,7 @@ func ParamDocSummary(file *parser.FileNode, pos textpos.Position, varName string
 		if p.Name != varName || p.DocComment == "" {
 			continue
 		}
-		if doc := parser.ParseDocBlock(p.DocComment); doc != nil && doc.Summary != "" {
+		if doc := parser.ParseDocBlock(p.DocComment); doc.Summary != "" {
 			return doc.Summary
 		}
 	}

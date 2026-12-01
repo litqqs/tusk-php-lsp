@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"context"
 	"log"
 	"slices"
 	"sync"
@@ -47,8 +48,14 @@ type Provider struct {
 
 	mu          sync.RWMutex
 	toolResults map[string][]Diagnostic
+	toolRuns    map[string]*toolRun
 	saveResults map[string]savedFindings
 	saveGen     uint64
+}
+
+type toolRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type savedFindings struct {
@@ -65,6 +72,7 @@ func NewProvider(index *symbols.Index, framework, rootPath string, logger *log.L
 		rootPath:    rootPath,
 		logger:      logger,
 		toolResults: make(map[string][]Diagnostic),
+		toolRuns:    make(map[string]*toolRun),
 		saveResults: make(map[string]savedFindings),
 	}
 	p.SetConfig(cfg)
@@ -92,6 +100,7 @@ func (p *Provider) SetConfig(cfg *config.Config) {
 	}
 	p.mu.Lock()
 	clear(p.toolResults)
+	p.stopToolRunsLocked()
 	p.mu.Unlock()
 }
 
@@ -118,10 +127,10 @@ func (p *Provider) analyze(uri, source string, withSaveRules bool) []Diagnostic 
 		// is found in that PHP is reported, at its place in the view.
 		in := p.ViewTypes.For(uri)
 		doc := blade.CompileWith(source, blade.CompileOptions{Vars: in.BladeVars(), Defined: in.Complete, Custom: p.bladeCustom()})
-		diags = toTemplate(doc, p.analyzeNative(cfg, doc.PHP, shared, true, !in.Complete))
+		diags = toTemplate(doc, p.analyzeNative(cfg, uri, doc.PHP, shared, true, !in.Complete))
 		diags = append(diags, p.analyzeBlade(cfg, source)...)
 	} else {
-		diags = p.analyzeNative(cfg, source, shared, false, workspace.IsTemplate(uri))
+		diags = p.analyzeNative(cfg, uri, source, shared, false, workspace.IsTemplate(uri))
 	}
 	p.mu.RLock()
 	if cached, ok := p.toolResults[uri]; ok {
@@ -146,9 +155,9 @@ func (p *Provider) analyze(uri, source string, withSaveRules bool) []Diagnostic 
 	return p.dropSuppressed(cfg, uri, source, shared, diags)
 }
 
-func (p *Provider) analyzeNative(cfg *config.Config, source string, shared *checks.Shared, bladePHP, includedFile bool) []Diagnostic {
+func (p *Provider) analyzeNative(cfg *config.Config, uri, source string, shared *checks.Shared, bladePHP, includedFile bool) []Diagnostic {
 	rules := EditRules(p.ruleOptions(bladePHP, includedFile), shared)
-	return toDiagnostics(cfg, p.runRules(cfg, rules, parser.ParseFile(source), source))
+	return toDiagnostics(cfg, p.runRules(cfg, rules, shared.ParseFile(source, p.index.GrammarOf(uri)), source))
 }
 
 func (p *Provider) ruleOptions(bladePHP, includedFile bool) NativeRulesOptions {
@@ -271,29 +280,67 @@ func (p *Provider) saveDiagnostics(cfg *config.Config, uri, source string) []Dia
 		doc = blade.CompileWith(source, blade.CompileOptions{Vars: p.ViewTypes.For(uri).BladeVars(), Custom: p.bladeCustom()})
 		source = doc.PHP
 	}
-	diags := toDiagnostics(cfg, p.runRules(cfg, SaveRules(p.ruleOptions(doc != nil, false)), parser.ParseFile(source), source))
+	diags := toDiagnostics(cfg, p.runRules(cfg, SaveRules(p.ruleOptions(doc != nil, false)), parser.ParseFileIn(source, p.index.GrammarOf(uri)), source))
 	if doc != nil {
 		diags = toTemplate(doc, diags)
 	}
 	return diags
 }
 
-// RunTools executes external analysis tools (PHPStan, Pint) on a file.
-// Results are cached and included in subsequent Analyze calls, unless the
-// tools' settings changed while they ran.
-func (p *Provider) RunTools(uri, filePath string) {
+// RunTools runs the external analysis tools (PHPStan, Pint) on a saved
+// file and caches their findings for later Analyze calls. A file has at most
+// one run at a time: a new run stops the one in progress and waits for it to
+// end. Tool findings describe the file on disk, so the newest run keeps its
+// findings when it ends even if the editor's text changed meanwhile; a run
+// stopped by ClearCache, StopTools or new tool settings keeps none.
+// RunTools reports false only when a newer run for the file took over, which
+// then sees the save through.
+func (p *Provider) RunTools(uri, filePath string) bool {
 	tools := p.settings.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := &toolRun{cancel: cancel, done: make(chan struct{})}
+	defer close(run.done)
+	p.mu.Lock()
+	prev := p.toolRuns[uri]
+	p.toolRuns[uri] = run
+	p.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+		<-prev.done
+	}
+
 	var toolDiags []Diagnostic
-	if tools.phpstan.available() {
-		toolDiags = append(toolDiags, tools.phpstan.analyze(filePath)...)
+	if tools.phpstan.available() && ctx.Err() == nil {
+		toolDiags = append(toolDiags, tools.phpstan.analyze(ctx, filePath)...)
 	}
-	if tools.pint.available() {
-		toolDiags = append(toolDiags, tools.pint.analyze(filePath)...)
+	if tools.pint.available() && ctx.Err() == nil {
+		toolDiags = append(toolDiags, tools.pint.analyze(ctx, filePath)...)
 	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.settings.Load().sameTools(tools) {
+	if p.toolRuns[uri] != run {
+		return false
+	}
+	delete(p.toolRuns, uri)
+	if ctx.Err() == nil && p.settings.Load().sameTools(tools) {
 		p.toolResults[uri] = toolDiags
+	}
+	return true
+}
+
+// StopTools stops every external tool run in progress; their findings are
+// dropped.
+func (p *Provider) StopTools() {
+	p.mu.Lock()
+	p.stopToolRunsLocked()
+	p.mu.Unlock()
+}
+
+func (p *Provider) stopToolRunsLocked() {
+	for _, run := range p.toolRuns {
+		run.cancel()
 	}
 }
 
@@ -332,9 +379,12 @@ func (p *Provider) reanalyzeStale() bool {
 	return len(stale) > 0
 }
 
-// ClearCache removes cached tool results for a URI.
+// ClearCache removes cached tool results for a URI and stops its tool run.
 func (p *Provider) ClearCache(uri string) {
 	p.mu.Lock()
+	if run := p.toolRuns[uri]; run != nil {
+		run.cancel()
+	}
 	delete(p.toolResults, uri)
 	delete(p.saveResults, uri)
 	p.mu.Unlock()
@@ -379,7 +429,8 @@ func findingToDiagnostic(f checks.Finding) Diagnostic {
 // NativeFindings returns what every native rule finds in a PHP file's
 // source, with nothing filtered by the configuration or suppressed: the raw
 // findings introspection shows.
-func (p *Provider) NativeFindings(source string) []checks.Finding {
-	rules := NativeRules(p.ruleOptions(false, false))
-	return checks.CheckFile(parser.ParseFile(source), source, p.index, rules)
+func (p *Provider) NativeFindings(uri, source string) []checks.Finding {
+	shared := &checks.Shared{}
+	rules := NativeRules(p.ruleOptions(false, false), shared)
+	return checks.CheckFile(shared.ParseFile(source, p.index.GrammarOf(uri)), source, p.index, rules)
 }

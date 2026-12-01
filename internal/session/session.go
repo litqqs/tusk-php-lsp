@@ -197,9 +197,16 @@ func (s *Session) Saved(uri, source string) {
 }
 
 // RunTools runs the configured external tools (PHPStan, Pint) over a saved
-// file in the background and keeps their findings for Analyze to report.
-func (s *Session) RunTools(uri, filePath string) {
-	s.diag.RunTools(uri, filePath)
+// file and keeps their findings for Analyze to report. A newer run for the
+// file, Closed, StopTools or new tool settings stop it, and its findings are
+// dropped. It reports false only when a newer run for the file took over.
+func (s *Session) RunTools(uri, filePath string) bool {
+	return s.diag.RunTools(uri, filePath)
+}
+
+// StopTools stops every external tool run in progress.
+func (s *Session) StopTools() {
+	s.diag.StopTools()
 }
 
 // Closed forgets what was kept for a file.
@@ -210,8 +217,8 @@ func (s *Session) Closed(uri string) {
 // NativeFindings returns what every native rule finds in a PHP file's
 // source, with nothing filtered or suppressed: the raw findings introspection
 // shows.
-func (s *Session) NativeFindings(source string) []checks.Finding {
-	return s.diag.NativeFindings(source)
+func (s *Session) NativeFindings(uri, source string) []checks.Finding {
+	return s.diag.NativeFindings(uri, source)
 }
 
 // SourceFiles lists the project's own files that are checked: its indexed

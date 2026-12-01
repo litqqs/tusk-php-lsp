@@ -201,7 +201,7 @@ func (a *Analyzer) resolveDefinitionSymbol(r *resolve.Resolver, uri, source stri
 			}
 		}
 	}
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
 	if ctx == nil {
 		return definitionTarget{}
 	}
@@ -257,6 +257,14 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 		return definitionTarget{}
 	}
 
+	if ctx.Callback != nil {
+		owner, method := callbackMethod(r, &ctx.NameContext, source)
+		if method == nil {
+			return definitionTarget{}
+		}
+		return definitionTarget{sym: method, owner: a.index.Lookup(method.ParentFQN), receiver: owner.BaseFQN(), loc: symbolLocation(method)}
+	}
+
 	// Check for -> or :: access (method/property on a class)
 	if ctx.AccessKind != sourcectx.AccessNone {
 		owner := r.AccessOwnerType(ctx.JoinedLine, ctx.JoinedWordStart, source, pos, file)
@@ -284,7 +292,7 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 		return definitionTarget{sym: member, owner: a.index.Lookup(member.ParentFQN), receiver: member.ParentFQN, loc: symbolLocation(member)}
 	}
 	if ctx.FunctionCall {
-		fn := r.CalledFunction(word, file)
+		fn := r.CalledFunction(word, file.NamespaceAt(pos.Line, pos.Character))
 		return definitionTarget{sym: fn, loc: symbolLocation(fn)}
 	}
 
@@ -372,7 +380,7 @@ func (a *Analyzer) definitionForSymfonyCommand(r *resolve.Resolver, uri, source 
 	if cmd == nil {
 		return nil
 	}
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
 	if !frameworksymfony.IsConsoleApplication(a.index, a.engine.ChainResolver(r, receiver, source, pos, file)) {
 		return nil
 	}
@@ -554,7 +562,7 @@ func singleLocation(loc *protocol.Location) []protocol.Location {
 
 func (a *Analyzer) FindTypeDefinition(uri, source string, pos protocol.Position) []protocol.Location {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
 	if ctx == nil {
 		return nil
 	}
@@ -608,7 +616,7 @@ func (a *Analyzer) FindImplementation(uri, source string, pos protocol.Position)
 		return nil
 	}
 
-	sym := a.resolveSymbolAt(r, sourcectx.Analyze(uri, source, pos).Name(), source)
+	sym := a.resolveSymbolAt(r, sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri)).Name(), source)
 	if sym == nil {
 		return nil
 	}
@@ -705,46 +713,26 @@ func (a *Analyzer) FindReferences(uri, source string, pos protocol.Position) []p
 // the workspace. readDocument is used to read file contents; if nil, falls back
 // to reading from the index's stored file URIs via disk.
 func (a *Analyzer) FindAllReferences(uri, source string, pos protocol.Position, readDocument func(string) string) []protocol.Location {
+	return a.References(uri, source, pos, readDocument).Locations
+}
+
+// References is FindAllReferences with the sources the locations were found in.
+func (a *Analyzer) References(uri, source string, pos protocol.Position, readDocument func(string) string) References {
 	r := a.engine.Resolver()
-	word, _ := sourcectx.WordAt(source, pos)
-	if word == "" {
-		return nil
+	ctx := sourcectx.NewDocument(uri, source, a.index.GrammarOf(uri)).NameAt(pos)
+	if ctx == nil || ctx.SymbolText == "" {
+		return References{}
 	}
-
-	file := parser.ParseFile(source)
-
-	// Try to resolve as a symbol first — this handles properties ($name in declarations)
-	// and member access contexts before falling back to variable scope
-	ctx := sourcectx.Analyze(uri, source, pos)
-	sym := a.resolveSymbolAt(r, ctx.Name(), source)
-
-	// Built-in symbols are opaque to navigation: do not scan the workspace for refs.
-	if symbols.IsBuiltin(sym) {
-		return nil
-	}
-
-	// W1 guard: if we were in a member access chain and the receiver/member couldn't
-	// be resolved, do not fall through to name-based lookups.
-	if sym == nil && ctx != nil && (ctx.AccessKind != sourcectx.AccessNone || ctx.FunctionCall) {
-		return nil
-	}
-
-	// Variable references — local scope only (if not resolved as a property/symbol)
-	if sym == nil && strings.HasPrefix(word, "$") && word != "$this" {
-		return a.findVariableReferences(uri, source, pos, word, file)
-	}
-	if sym == nil {
-		// Fallback: definition-only lookup by name (original behavior)
-		var locs []protocol.Location
-		for _, s := range a.index.LookupByName(word) {
-			if !symbols.IsBuiltin(s) && s.URI != "" {
-				locs = append(locs, protocol.Location{URI: s.URI, Range: s.Range})
-			}
+	if a.mayBeLocalVariable(ctx) {
+		if locs := a.findVariableReferences(uri, source, pos, ctx.SymbolText); locs != nil {
+			return References{Locations: locs}
 		}
-		return locs
 	}
-
-	return a.findSymbolOccurrences(sym, readDocument, uri, source)
+	sym := a.resolveSymbolAt(r, ctx, source)
+	if sym == nil || symbols.IsBuiltin(sym) {
+		return References{}
+	}
+	return a.findSymbolOccurrences(r, sym, readDocument, uri, source)
 }
 
 // resolveSymbolAtCursor resolves the word at cursor to a Symbol, handling
@@ -753,7 +741,19 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	if ctx == nil || ctx.SymbolText == "" {
 		return nil
 	}
+	if ctx.Callback != nil {
+		_, method := callbackMethod(r, ctx, source)
+		return method
+	}
 	word, file, pos := ctx.SymbolText, ctx.File, ctx.Position
+	if file != nil {
+		if owner, trait, method, ok := file.TraitRuleMethodAt(pos.Line, pos.Character); ok {
+			if trait != "" {
+				trait = r.ResolveClassName(trait, file)
+			}
+			return a.index.TraitRuleMethod(owner, trait, method)
+		}
+	}
 
 	// Check for member access context (->method or ::method).
 	// W1 guard: if we're in an access chain but can't resolve the receiver or
@@ -767,7 +767,11 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 		return r.AccessedMemberOn(owner, word, ctx.MemberAccess())
 	}
 	if ctx.FunctionCall {
-		return r.CalledFunction(word, file)
+		return r.CalledFunction(word, file.NamespaceAt(pos.Line, pos.Character))
+	}
+
+	if member := a.index.MemberDeclaredAt(ctx.URI, pos, word); member != nil {
+		return member
 	}
 
 	// Check if it's a class property declaration ($name on a property line)
@@ -793,6 +797,8 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 			if sym := a.index.Lookup(ctx.EnclosingFQN + "::" + strings.TrimPrefix(word, "$")); sym != nil {
 				return sym
 			}
+		} else if alias := a.traitAliasIn(ctx.EnclosingFQN, word); alias != nil {
+			return alias
 		}
 	}
 
@@ -815,9 +821,17 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	return a.index.LookupStandalone(word, ctx.EnclosingFQN)
 }
 
+func (a *Analyzer) traitAliasIn(classFQN, name string) *symbols.Symbol {
+	for _, member := range a.index.TraitMembers(classFQN) {
+		if member.AliasOf != nil && strings.EqualFold(member.Name, name) {
+			return member
+		}
+	}
+	return nil
+}
+
 // findVariableReferences finds all occurrences of a variable within its enclosing function scope.
-func (a *Analyzer) findVariableReferences(uri, source string, pos protocol.Position, varName string, file *parser.FileNode) []protocol.Location {
-	_ = file
+func (a *Analyzer) findVariableReferences(uri, source string, pos protocol.Position, varName string) []protocol.Location {
 	doc := scope.Collect(source)
 	binding := doc.BindingAt(pos)
 	if binding == nil || binding.Name != varName {
@@ -944,7 +958,7 @@ func sameRange(a, b protocol.Range) bool {
 }
 
 func (a *Analyzer) GetDocumentSymbols(uri, source string) []protocol.DocumentSymbol {
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
 	if file == nil {
 		return nil
 	}
@@ -1093,7 +1107,7 @@ func (a *Analyzer) GetWorkspaceSymbols(query string) []protocol.SymbolInformatio
 }
 
 func (a *Analyzer) GetSignatureHelp(uri, source string, pos protocol.Position) *protocol.SignatureHelp {
-	doc := sourcectx.NewDocument(uri, source)
+	doc := sourcectx.NewDocument(uri, source, a.index.GrammarOf(uri))
 	callee, activeParam, ok := doc.CallAt(pos)
 	if !ok {
 		return a.closureSignatureHelp(doc, pos)
@@ -1198,7 +1212,7 @@ type ReferenceVariant struct {
 // resolvable named symbol.
 func (a *Analyzer) CopyReference(uri, source string, pos protocol.Position) []ReferenceVariant {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
 	sym := a.resolveSymbolAt(r, ctx.Name(), source)
 	if sym == nil {
 		return nil
@@ -1295,7 +1309,7 @@ func getWordRangeAt(source string, pos protocol.Position) (string, protocol.Rang
 // the range and current name as a placeholder.
 func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *protocol.PrepareRenameResult {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
 	if ctx == nil {
 		return nil
 	}
@@ -1306,21 +1320,13 @@ func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *pro
 
 	file := ctx.File
 
-	// Try resolving as a symbol (class, method, property, function, etc.)
+	if a.mayBeLocalVariable(ctx.Name()) && isPrepareRenameVariableBindingSupported(scope.Collect(source).BindingAt(pos), word) {
+		return &protocol.PrepareRenameResult{Range: wordRange, Placeholder: word}
+	}
+
 	sym := a.resolveSymbolAt(r, ctx.Name(), source)
 
-	// Reject built-ins
-	if sym != nil && symbols.IsBuiltin(sym) {
-		return nil
-	}
-
-	// Reject vendor and generated symbols (renaming dependencies is not
-	// useful, and generated classes have no file to edit)
-	if sym != nil && (sym.Source == symbols.SourceVendor || sym.Source == symbols.SourceGenerated) {
-		return nil
-	}
-
-	if sym != nil && sym.AliasOf != nil {
+	if sym != nil && !a.referenceTargetOf(sym).renamable() {
 		return nil
 	}
 
@@ -1335,13 +1341,8 @@ func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *pro
 		return &protocol.PrepareRenameResult{Range: wordRange, Placeholder: placeholder}
 	}
 
-	// Variables are always renameable (local scope)
 	if strings.HasPrefix(word, "$") {
-		binding := scope.Collect(source).BindingAt(pos)
-		if !isPrepareRenameVariableBindingSupported(binding, word) {
-			return nil
-		}
-		return &protocol.PrepareRenameResult{Range: wordRange, Placeholder: word}
+		return nil
 	}
 
 	// Check for member access context (method/property on -> or ::).
@@ -1405,7 +1406,7 @@ func isPrepareRenameVariableBindingSupported(binding *scope.Binding, word string
 // readDocument is used to read file contents for files not open in the editor.
 func (a *Analyzer) Rename(uri, source string, pos protocol.Position, newName string, readDocument func(string) string) *protocol.WorkspaceEdit {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
 	if ctx == nil {
 		return nil
 	}
@@ -1414,33 +1415,28 @@ func (a *Analyzer) Rename(uri, source string, pos protocol.Position, newName str
 		return nil
 	}
 
-	file := ctx.File
-
-	// Try resolving as a symbol first (handles properties, methods, classes, etc.)
-	sym := a.resolveSymbolAt(r, ctx.Name(), source)
-
-	// If it's a known symbol, rename it across the workspace
-	if sym != nil {
-		if symbols.IsBuiltin(sym) || sym.Source == symbols.SourceVendor || sym.Source == symbols.SourceGenerated || sym.AliasOf != nil {
-			return nil
+	if a.mayBeLocalVariable(ctx.Name()) {
+		if edit := a.renameVariable(uri, source, pos, word, newName); edit != nil {
+			return edit
 		}
-		return a.renameSymbol(sym, newName, readDocument, uri, source)
 	}
 
-	// Fall back to variable rename (local scope)
-	if strings.HasPrefix(word, "$") {
-		return a.renameVariable(uri, source, pos, word, newName, file)
+	sym := a.resolveSymbolAt(r, ctx.Name(), source)
+	if sym != nil {
+		if !a.referenceTargetOf(sym).renamable() {
+			return nil
+		}
+		return a.renameSymbol(r, sym, newName, readDocument, uri, source)
 	}
 
 	return nil
 }
 
 // renameVariable renames a variable within its enclosing function scope.
-func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, oldName, newName string, file *parser.FileNode) *protocol.WorkspaceEdit {
+func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, oldName, newName string) *protocol.WorkspaceEdit {
 	if !strings.HasPrefix(newName, "$") {
 		newName = "$" + newName
 	}
-	_ = file
 	doc := scope.Collect(source)
 	binding := doc.BindingAt(pos)
 	if binding == nil || binding.Name != oldName {
@@ -1462,8 +1458,8 @@ func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, old
 
 // renameSymbol renames a class, method, property, function, interface, enum, or trait
 // across the entire workspace by finding all occurrences and generating TextEdits.
-func (a *Analyzer) renameSymbol(sym *symbols.Symbol, newName string, readDocument func(string) string, uri, source string) *protocol.WorkspaceEdit {
-	locs := a.findSymbolOccurrences(sym, readDocument, uri, source)
+func (a *Analyzer) renameSymbol(r *resolve.Resolver, sym *symbols.Symbol, newName string, readDocument func(string) string, uri, source string) *protocol.WorkspaceEdit {
+	locs := a.findSymbolOccurrences(r, sym, readDocument, uri, source).Locations
 	if len(locs) == 0 {
 		return nil
 	}
@@ -1543,7 +1539,7 @@ func (a *Analyzer) GetCodeActions(uri, source string, params protocol.CodeAction
 		return actions
 	}
 
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
 	if file == nil {
 		return actions
 	}
@@ -1685,7 +1681,7 @@ func (a *Analyzer) GetCodeActions(uri, source string, params protocol.CodeAction
 // GetFileNamespace returns the FQN of the primary class/interface/enum in a file,
 // or the namespace if no named type exists.
 func (a *Analyzer) GetFileNamespace(uri, source string) string {
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
 	if file == nil {
 		return ""
 	}
@@ -1715,7 +1711,7 @@ func (a *Analyzer) GetFileNamespace(uri, source string) string {
 // the namespace declaration, all use imports across the workspace, FQN references,
 // and computing the new file path per PSR-4 autoload mappings.
 func (a *Analyzer) MoveToNamespace(uri, source, targetNS string, autoloadEntries []composer.AutoloadEntry, readDocument func(string) string) *protocol.WorkspaceEdit {
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
 	if file == nil {
 		return nil
 	}
@@ -1810,7 +1806,7 @@ func (a *Analyzer) MoveToNamespace(uri, source, targetNS string, autoloadEntries
 			continue
 		}
 
-		fileFile := parser.ParseFile(fileSource)
+		fileFile := parser.ParseFileIn(fileSource, a.index.GrammarOf(fileURI))
 		fileLines := strings.Split(fileSource, "\n")
 		var fileEdits []protocol.TextEdit
 

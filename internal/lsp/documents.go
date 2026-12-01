@@ -27,7 +27,7 @@ func (s *Server) handleDidOpen(msg *jsonRPCMessage) {
 	s.docIndex.reopened(uri)
 	s.indexDocumentMaybeAsync(uri, text)
 	if s.config().DiagnosticsEnabled {
-		s.publishDiagnostics(doc)
+		s.publishDiagnosticsInBackground(doc)
 	}
 }
 
@@ -110,10 +110,11 @@ func (s *Server) handleDidClose(msg *jsonRPCMessage) {
 		return
 	}
 	s.docIndex.afterClose(uri, func() {
-		if symbols.PathToURI(path) != uri {
+		indexed := symbols.PathToURI(path)
+		if indexed != uri {
 			s.workspace.RemoveFile(uri)
 		}
-		if unsaved {
+		if unsaved || s.workspace.IsVendorFile(indexed) {
 			s.queueRefresh([]string{path}, false)
 		}
 	})
@@ -144,11 +145,10 @@ func (s *Server) handleDidSave(msg *jsonRPCMessage) {
 	s.goSafe("container.Analyze", s.container.Analyze)
 	if s.config().DiagnosticsEnabled {
 		s.goSafe("diagnostics.RunTools", func() {
-			filePath := symbols.URIToPath(uri)
 			// PHPStan and Pint run on .php files only: Pint would reformat a
 			// template, and PHPStan doesn't analyse .phtml unless configured to.
-			if !workspace.IsTemplate(uri) {
-				s.analysis.RunTools(uri, filePath)
+			if !workspace.IsTemplate(uri) && !s.analysis.RunTools(uri, symbols.URIToPath(uri)) {
+				return
 			}
 			doc, open := s.docs.Get(uri)
 			if !open {

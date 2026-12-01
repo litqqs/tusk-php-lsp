@@ -254,6 +254,9 @@ func scanNewExpressions(
 	r := resolve.NewResolver(idx)
 
 	for _, uri := range idx.GetAllFileURIs() {
+		if !idx.MayMention(uri, "new") {
+			continue
+		}
 		src := idx.GetFileSource(uri)
 		if src == "" {
 			continue
@@ -266,7 +269,7 @@ func scanNewExpressions(
 		}
 
 		// Build a FileNode for use-statement resolution.
-		file := parser.ParseFile(src)
+		file := parser.ParseFileIn(src, idx.GrammarOf(uri))
 		if file == nil {
 			continue
 		}

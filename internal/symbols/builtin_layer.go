@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/stubs"
 )
 
@@ -16,21 +17,25 @@ func isBuiltinURI(uri string) bool {
 
 func (p BuiltinProfile) Equal(other BuiltinProfile) bool {
 	a, b := normalizeBuiltinProfile(p), normalizeBuiltinProfile(other)
-	return a.PHPVersion == b.PHPVersion && slices.Equal(a.Extensions, b.Extensions)
+	return a.PHPVersion == b.PHPVersion && slices.Equal(a.Extensions, b.Extensions) && a.Grammars == b.Grammars
 }
 
-func (idx *Index) ReplaceBuiltins(profile BuiltinProfile) error {
+func (idx *Index) ReplaceBuiltins(profile BuiltinProfile) {
 	profile = normalizeBuiltinProfile(profile)
-	entries, err := stubs.BuiltinPHPForProfile(stubs.Profile{PHPVersion: profile.PHPVersion, Extensions: profile.Extensions})
-	if err != nil {
-		return err
-	}
-	files := make([]*parser.FileNode, len(entries))
+	entries := stubs.BuiltinPHPForProfile(stubs.Profile{PHPVersion: profile.PHPVersion, Extensions: profile.Extensions})
+	uris := make([]string, len(entries))
+	decls := make([][]*Symbol, len(entries))
+	grammars := make([]token.Version, len(entries))
 	for i, entry := range entries {
-		files[i] = parser.ParseFile(entry.Content)
+		uris[i] = "builtin://" + entry.Path
+		if file := parser.ParseFileIn(entry.Content, builtinGrammars); file != nil {
+			decls[i] = fileDeclarations(uris[i], file)
+			grammars[i] = file.Grammar
+		}
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.grammars = profile.Grammars
 	for uri := range idx.fileSymbols {
 		if isBuiltinURI(uri) {
 			idx.removeFileSymbols(uri)
@@ -38,14 +43,12 @@ func (idx *Index) ReplaceBuiltins(profile BuiltinProfile) error {
 	}
 	//idx.registerBuiltinRegistryLocked(profile)
 	for i, entry := range entries {
-		if files[i] == nil {
+		if decls[i] == nil {
 			continue
 		}
-		uri := "builtin://" + entry.Path
-		idx.fileSource[uri] = indexedText{text: entry.Content, from: SourceBuiltin}
-		idx.indexParsedLocked(uri, files[i], SourceBuiltin)
+		idx.fileSource[uris[i]] = indexedText{text: entry.Content, from: SourceBuiltin, grammar: grammars[i]}
+		idx.addDeclarationsLocked(uris[i], decls[i], SourceBuiltin)
 	}
-	return nil
 }
 
 func (idx *Index) declaredOverBuiltinLocked(sym *Symbol) bool {

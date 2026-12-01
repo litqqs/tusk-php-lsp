@@ -13,9 +13,9 @@ func New() *PHPParser {
 
 // ParseResult holds the structured output of parsing a PHP file.
 type ParseResult struct {
-	Namespace string
-	Uses      []UseStatement
-	Classes   []ClassDef
+	Namespace  string
+	Namespaces []*NamespaceNode
+	Classes    []ClassDef
 	// AnonymousClasses are the `new class { ... }` expressions in the file,
 	// kept apart from Classes, whose entries are declarations.
 	AnonymousClasses []ClassDef
@@ -40,16 +40,10 @@ type ParseResult struct {
 	Calls callList
 }
 
-type UseStatement struct {
-	FullName string
-	Alias    string
-	Kind     string // "class", "function", "const"
-	Line     int
-}
-
 type ClassDef struct {
 	Name        string
 	FullName    string
+	Namespace   *NamespaceNode
 	Extends     string
 	Implements  []string
 	Traits      []string
@@ -76,6 +70,7 @@ type ClassDef struct {
 type InterfaceDef struct {
 	Name       string
 	FullName   string
+	Namespace  *NamespaceNode
 	Extends    []string
 	Methods    []MethodDef
 	Properties []PropertyDef
@@ -89,6 +84,7 @@ type InterfaceDef struct {
 type TraitDef struct {
 	Name        string
 	FullName    string
+	Namespace   *NamespaceNode
 	Properties  []PropertyDef
 	Methods     []MethodDef
 	Traits      []string
@@ -104,6 +100,7 @@ type TraitDef struct {
 type EnumDef struct {
 	Name        string
 	FullName    string
+	Namespace   *NamespaceNode
 	BackedType  string
 	Cases       []EnumCase
 	Methods     []MethodDef
@@ -131,6 +128,7 @@ type FunctionDef struct {
 	Attributes []AttributeDef
 	Name       string
 	FullName   string
+	Namespace  *NamespaceNode
 	Params     []ParamDef
 	ReturnType string
 	IsVariadic bool
@@ -198,6 +196,7 @@ type ConstantDef struct {
 	Attributes []AttributeDef
 	DocComment string
 	Line       int
+	Namespace  *NamespaceNode
 }
 
 type VariableDef struct {
@@ -314,85 +313,6 @@ func (pr *ParseResult) GetTokenAtPosition(line, character int) *Token {
 	return nil
 }
 
-// GetWordAtPosition extracts the word/identifier at a given position.
-func (pr *ParseResult) GetWordAtPosition(line, character int) string {
-	if line >= len(pr.Lines) {
-		return ""
-	}
-	ln := pr.Lines[line]
-	if character >= len(ln) {
-		return ""
-	}
-	start := character
-	for start > 0 && isIdentChar(ln[start-1]) {
-		start--
-	}
-	if start > 0 && ln[start-1] == '$' {
-		start--
-	}
-	end := character
-	for end < len(ln) && isIdentChar(ln[end]) {
-		end++
-	}
-	return ln[start:end]
-}
-
-// GetContextAtPosition returns contextual info about -> or :: access.
-func (pr *ParseResult) GetContextAtPosition(line, character int) (contextType string, receiver string) {
-	if line >= len(pr.Lines) {
-		return "", ""
-	}
-	ln := pr.Lines[line]
-	if character < 2 {
-		return "", ""
-	}
-
-	pos := character - 1
-	for pos >= 0 && pos < len(ln) && ln[pos] == ' ' {
-		pos--
-	}
-
-	if pos >= 1 && pos < len(ln) && ln[pos-1] == '-' && ln[pos] == '>' {
-		rEnd := pos - 1
-		rStart := rEnd - 1
-		for rStart >= 0 && (isIdentChar(ln[rStart]) || ln[rStart] == '$') {
-			rStart--
-		}
-		rStart++
-		if rStart <= rEnd {
-			return "member", ln[rStart : rEnd+1]
-		}
-	}
-
-	if pos >= 1 && pos < len(ln) && ln[pos-1] == ':' && ln[pos] == ':' {
-		rEnd := pos - 1
-		rStart := rEnd - 1
-		for rStart >= 0 && (isIdentChar(ln[rStart]) || ln[rStart] == '\\') {
-			rStart--
-		}
-		rStart++
-		if rStart <= rEnd {
-			return "static", ln[rStart : rEnd+1]
-		}
-	}
-
-	if pos >= 0 && pos < len(ln) && ln[pos] == '\\' {
-		rStart := pos - 1
-		for rStart >= 0 && (isIdentChar(ln[rStart]) || ln[rStart] == '\\') {
-			rStart--
-		}
-		rStart++
-		return "namespace", ln[rStart : pos+1]
-	}
-
-	return "", ""
-}
-
-func isIdentChar(r byte) bool {
-	//return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r >= 0x80
-}
-
 // --- Tokenizer ---
 
 // OpenTagLen returns the length of the PHP open tag at s[i:] (`<?php`, `<?=`,
@@ -442,14 +362,32 @@ func IsIdentByte(b byte) bool {
 }
 
 func tokenize(source string) ([]Token, []ParseError) {
-	var errors []ParseError
 	tokens := make([]Token, 0, len(source)/4)
+	errors := lex(source, func(tok Token) bool {
+		tokens = append(tokens, tok)
+		return true
+	})
+	return tokens, errors
+}
+
+// ScanTokens calls visit with each token of source, in order, until visit
+// returns false. It keeps no tokens, for a reader that looks at each once.
+func ScanTokens(source string, visit func(Token) bool) {
+	lex(source, visit)
+}
+
+func lex(source string, emit func(Token) bool) []ParseError {
+	var errors []ParseError
+	stopped := false
+	push := func(tok Token) {
+		stopped = !emit(tok)
+	}
 	line, col, offset := 0, 0, 0
 	// Text outside <?php … ?> is inline HTML and produces no tokens. A source
 	// with no open tag at all (a snippet) is read as PHP throughout.
 	inHTML := HasOpenTag(source)
 
-	for offset < len(source) {
+	for offset < len(source) && !stopped {
 		if inHTML {
 			next, tagLen := nextOpenTag(source, offset)
 			for offset < next {
@@ -466,7 +404,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 			if tagLen == 0 {
 				break
 			}
-			tokens = append(tokens, Token{TokenPHP, source[offset : offset+tagLen], line, col, offset})
+			push(Token{TokenPHP, source[offset : offset+tagLen], line, col, offset})
 			offset += tagLen
 			col += tagLen
 			inHTML = false
@@ -477,7 +415,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 
 		// Close tag: ends the statement and switches back to inline HTML.
 		if ch == '?' && offset+1 < len(source) && source[offset+1] == '>' {
-			tokens = append(tokens, Token{TokenSemicolon, "?>", line, col, offset})
+			push(Token{TokenSemicolon, "?>", line, col, offset})
 			offset += 2
 			col += 2
 			inHTML = true
@@ -520,7 +458,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 				}
 				offset++
 			}
-			tokens = append(tokens, Token{TokenDocComment, source[start:offset], startLine, startCol, start})
+			push(Token{TokenDocComment, source[start:offset], startLine, startCol, start})
 			if !strings.HasSuffix(source[start:offset], "*/") {
 				errors = append(errors, ParseError{Message: "unterminated doc comment", Line: startLine, Column: startCol})
 			}
@@ -549,7 +487,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 				}
 				offset++
 			}
-			tokens = append(tokens, Token{TokenComment, source[start:offset], startLine, startCol, start})
+			push(Token{TokenComment, source[start:offset], startLine, startCol, start})
 			if !strings.HasSuffix(source[start:offset], "*/") {
 				errors = append(errors, ParseError{Message: "unterminated comment", Line: startLine, Column: startCol})
 			}
@@ -566,13 +504,13 @@ func tokenize(source string) ([]Token, []ParseError) {
 				offset++
 				col++
 			}
-			tokens = append(tokens, Token{TokenComment, source[start:offset], line, startCol, start})
+			push(Token{TokenComment, source[start:offset], line, startCol, start})
 			continue
 		}
 
 		// Attribute #[
 		if ch == '#' && offset+1 < len(source) && source[offset+1] == '[' {
-			tokens = append(tokens, Token{TokenHash, "#", line, col, offset})
+			push(Token{TokenHash, "#", line, col, offset})
 			offset++
 			col++
 			continue
@@ -594,7 +532,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 					}
 					offset++
 				}
-				tokens = append(tokens, Token{TokenStringLiteral, source[start:end], startLine, startCol, start})
+				push(Token{TokenStringLiteral, source[start:end], startLine, startCol, start})
 				continue
 			}
 		}
@@ -629,7 +567,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 				offset++
 			}
 			val := source[start:offset]
-			tokens = append(tokens, Token{TokenStringLiteral, val, startLine, startCol, start})
+			push(Token{TokenStringLiteral, val, startLine, startCol, start})
 			if len(val) < 2 || val[len(val)-1] != byte(quote) {
 				errors = append(errors, ParseError{Message: "unterminated string", Line: startLine, Column: startCol})
 			}
@@ -637,19 +575,19 @@ func tokenize(source string) ([]Token, []ParseError) {
 		}
 
 		// Variable $name
-		if ch == '$' && offset+1 < len(source) && isIdentChar(source[offset+1]) {
+		if ch == '$' && offset+1 < len(source) && IsIdentByte(source[offset+1]) {
 			start := offset
 			startCol := col
 			offset++
 			col++
-			for offset < len(source) && isIdentChar(source[offset]) {
+			for offset < len(source) && IsIdentByte(source[offset]) {
 				offset++
 				//utf8 first byte
 				//if offset < len(source) && (source[offset] < 0x80 || source[offset] >= 0xC0) {
 				col++
 				//}
 			}
-			tokens = append(tokens, Token{TokenVariable, source[start:offset], line, startCol, start})
+			push(Token{TokenVariable, source[start:offset], line, startCol, start})
 			continue
 		}
 
@@ -661,7 +599,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 				offset++
 				col++
 			}
-			tokens = append(tokens, Token{TokenNumber, source[start:offset], line, startCol, start})
+			push(Token{TokenNumber, source[start:offset], line, startCol, start})
 			continue
 		}
 
@@ -677,13 +615,13 @@ func tokenize(source string) ([]Token, []ParseError) {
 			}
 			word := source[start:offset]
 			kind := identifierToKind(word)
-			tokens = append(tokens, Token{kind, word, line, startCol, start})
+			push(Token{kind, word, line, startCol, start})
 			continue
 		}
 
 		// Comparison operators, so that their '=' can't be read as an assignment
 		if op := comparisonOperatorAt(source, offset); op != "" {
-			tokens = append(tokens, Token{TokenUnknown, op, line, col, offset})
+			push(Token{TokenUnknown, op, line, col, offset})
 			offset += len(op)
 			col += len(op)
 			continue
@@ -694,23 +632,23 @@ func tokenize(source string) ([]Token, []ParseError) {
 			two := source[offset : offset+2]
 			switch two {
 			case "->":
-				tokens = append(tokens, Token{TokenArrow, "->", line, col, offset})
+				push(Token{TokenArrow, "->", line, col, offset})
 				offset += 2
 				col += 2
 				continue
 			case "=>":
-				tokens = append(tokens, Token{TokenDoubleArrow, "=>", line, col, offset})
+				push(Token{TokenDoubleArrow, "=>", line, col, offset})
 				offset += 2
 				col += 2
 				continue
 			case "::":
-				tokens = append(tokens, Token{TokenDoubleColon, "::", line, col, offset})
+				push(Token{TokenDoubleColon, "::", line, col, offset})
 				offset += 2
 				col += 2
 				continue
 			case "|>":
 				// PHP 8.5 pipe operator — must be checked before the single-char '|' case
-				tokens = append(tokens, Token{TokenPipeArrow, "|>", line, col, offset})
+				push(Token{TokenPipeArrow, "|>", line, col, offset})
 				offset += 2
 				col += 2
 				continue
@@ -751,7 +689,7 @@ func tokenize(source string) ([]Token, []ParseError) {
 		case '\\':
 			kind = TokenBackslash
 		}
-		tokens = append(tokens, Token{kind, string(ch), line, col, offset})
+		push(Token{kind, source[offset : offset+1], line, col, offset})
 		offset++
 		//utf8 first byte
 		//if ch < 0x80 || ch >= 0xC0 {
@@ -760,8 +698,10 @@ func tokenize(source string) ([]Token, []ParseError) {
 
 	}
 
-	tokens = append(tokens, Token{TokenEOF, "", line, col, offset})
-	return tokens, errors
+	if !stopped {
+		emit(Token{TokenEOF, "", line, col, offset})
+	}
+	return errors
 }
 
 // comparisonOperatorAt returns the comparison operator starting at offset, or "".
@@ -780,7 +720,7 @@ func heredocEnd(source string, start int) (int, bool) {
 		i++
 	}
 	labelStart := i
-	for i < len(source) && isIdentChar(source[i]) {
+	for i < len(source) && IsIdentByte(source[i]) {
 		i++
 	}
 	label := source[labelStart:i]
@@ -813,7 +753,7 @@ func heredocEnd(source string, start int) (int, bool) {
 		}
 		if strings.HasPrefix(source[j:lineEnd], label) {
 			after := j + len(label)
-			if after >= len(source) || !isIdentChar(source[after]) {
+			if after >= len(source) || !IsIdentByte(source[after]) {
 				return after, true
 			}
 		}
@@ -826,6 +766,11 @@ func heredocEnd(source string, start int) (int, bool) {
 }
 
 func comparisonOperatorAt(source string, offset int) string {
+	switch source[offset] {
+	case '=', '!', '<', '>':
+	default:
+		return ""
+	}
 	for _, op := range []string{"===", "!==", "<=>", "==", "!=", "<=", ">="} {
 		if strings.HasPrefix(source[offset:], op) {
 			return op
@@ -885,6 +830,7 @@ func identifierToKind(word string) TokenKind {
 // the expression scanner to collect match expressions and call sites.
 func parseStructure(tokens []Token, result *ParseResult) {
 	p := &structParser{tokens: tokens, pos: 0, result: result}
+	p.enterNamespace(&NamespaceNode{})
 	p.parse()
 	p.parseAnonymousClasses()
 	// Expression scanner is a separate single-pass over the token stream.
@@ -907,7 +853,8 @@ type structParser struct {
 	traitRules        TraitAdaptations
 	// blocks holds the braces open at the top level: true for a braced
 	// namespace, false for any other block (if, else, try, …).
-	blocks []bool
+	blocks    []bool
+	namespace *NamespaceNode
 }
 
 // inBlock reports whether the parser is inside a top-level block other than
@@ -1043,6 +990,10 @@ func (p *structParser) parse() {
 			p.attributes = append(p.attributes, p.parseAttributeGroup()...)
 			continue
 		case TokenNamespace:
+			if !IsNamespaceDeclaration(p.tokens, p.pos) {
+				p.advance()
+				break
+			}
 			p.parseNamespace()
 			if p.peek().Kind == TokenOpenBrace {
 				p.blocks = append(p.blocks, true)
@@ -1174,7 +1125,7 @@ func tokensText(tokens []Token) string {
 	var b strings.Builder
 	prevWord := false
 	for _, t := range tokens {
-		isWord := t.Value != "" && (isIdentChar(t.Value[0]) || t.Value[0] == '$' || t.Value[0] == '\'')
+		isWord := t.Value != "" && (IsIdentByte(t.Value[0]) || t.Value[0] == '$' || t.Value[0] == '\'')
 		if prevWord && isWord {
 			b.WriteByte(' ')
 		}
@@ -1190,8 +1141,20 @@ func (p *structParser) takeAttributes() []AttributeDef {
 	return attrs
 }
 
+func (p *structParser) enterNamespace(ns *NamespaceNode) {
+	p.namespace = ns
+	p.result.Namespaces = append(p.result.Namespaces, ns)
+}
+
+func (p *structParser) qualify(name string) string {
+	if p.namespace.Name == "" {
+		return name
+	}
+	return p.namespace.Name + "\\" + name
+}
+
 func (p *structParser) parseNamespace() {
-	p.advance()
+	keyword := p.advance()
 	var parts []string
 	for {
 		t := p.peek()
@@ -1205,6 +1168,7 @@ func (p *structParser) parseNamespace() {
 		}
 	}
 	p.result.Namespace = strings.Join(parts, "\\")
+	p.enterNamespace(&NamespaceNode{Name: p.result.Namespace, StartLine: keyword.Line, StartCol: keyword.Column})
 	//p.expect(TokenSemicolon)
 	_, p.isGlobalNamespace = p.expect(TokenSemicolon)
 
@@ -1217,19 +1181,19 @@ func (p *structParser) parseUse() {
 	// One statement can import several names: `use A\B, C\D as E;` or a
 	// group, `use A\{B, C as D, function f};`, whose prefix every item shares.
 	for {
-		line := p.peek().Line
+		start := p.peek()
 		name := p.readUseName()
 		if p.peek().Kind == TokenOpenBrace {
 			p.advance()
 			prefix := strings.TrimPrefix(name, "\\")
 			for p.peek().Kind != TokenCloseBrace && p.peek().Kind != TokenEOF && p.peek().Kind != TokenSemicolon {
 				itemKind := p.useKind(kind)
-				itemLine := p.peek().Line
+				itemStart := p.peek()
 				item := p.readUseName()
 				if item == "" {
 					break // not a name: leave the rest to the recovery below
 				}
-				p.addUse(prefix+strings.TrimPrefix(item, "\\"), p.readUseAlias(), itemKind, itemLine)
+				p.addUse(prefix+strings.TrimPrefix(item, "\\"), p.readUseAlias(), itemKind, itemStart)
 				if p.peek().Kind != TokenComma {
 					break
 				}
@@ -1237,7 +1201,7 @@ func (p *structParser) parseUse() {
 			}
 			p.expect(TokenCloseBrace)
 		} else if name != "" {
-			p.addUse(name, p.readUseAlias(), kind, line)
+			p.addUse(name, p.readUseAlias(), kind, start)
 		}
 		if p.peek().Kind != TokenComma {
 			break
@@ -1290,7 +1254,7 @@ func (p *structParser) readUseAlias() string {
 // addUse records one imported name. An imported name is always fully
 // qualified, so a leading backslash (`use \App\Thing;`) means the same as
 // none.
-func (p *structParser) addUse(fullName, alias, kind string, line int) {
+func (p *structParser) addUse(fullName, alias, kind string, start Token) {
 	fullName = strings.TrimPrefix(fullName, "\\")
 	if fullName == "" || strings.HasSuffix(fullName, "\\") {
 		return
@@ -1298,13 +1262,13 @@ func (p *structParser) addUse(fullName, alias, kind string, line int) {
 	if alias == "" {
 		alias = fullName[strings.LastIndex(fullName, "\\")+1:]
 	}
-	p.result.Uses = append(p.result.Uses, UseStatement{
-		FullName: fullName, Alias: alias, Kind: kind, Line: line,
+	p.namespace.Uses = append(p.namespace.Uses, UseNode{
+		FullName: fullName, Alias: alias, Kind: kind, StartLine: start.Line, StartCol: start.Column,
 	})
 }
 
 func (p *structParser) parseClass(docComment string) {
-	cls := ClassDef{DocComment: docComment, Attributes: p.takeAttributes()}
+	cls := ClassDef{Namespace: p.namespace, DocComment: docComment, Attributes: p.takeAttributes()}
 	for {
 		switch p.peek().Kind {
 		case TokenAbstract:
@@ -1327,11 +1291,7 @@ afterMod:
 	if t, ok := p.expect(TokenIdentifier); ok {
 		cls.Name = t.Value
 		cls.Line = t.Line
-		if p.result.Namespace != "" {
-			cls.FullName = p.result.Namespace + "\\" + cls.Name
-		} else {
-			cls.FullName = cls.Name
-		}
+		cls.FullName = p.qualify(cls.Name)
 	}
 	if p.peek().Kind == TokenExtends {
 		p.advance()
@@ -1368,15 +1328,11 @@ afterMod:
 
 func (p *structParser) parseInterface(docComment string) {
 	p.advance()
-	iface := InterfaceDef{Attributes: p.takeAttributes(), DocComment: docComment}
+	iface := InterfaceDef{Namespace: p.namespace, Attributes: p.takeAttributes(), DocComment: docComment}
 	if t, ok := p.expect(TokenIdentifier); ok {
 		iface.Name = t.Value
 		iface.Line = t.Line
-		if p.result.Namespace != "" {
-			iface.FullName = p.result.Namespace + "\\" + iface.Name
-		} else {
-			iface.FullName = iface.Name
-		}
+		iface.FullName = p.qualify(iface.Name)
 	}
 	if p.peek().Kind == TokenExtends {
 		p.advance()
@@ -1403,15 +1359,11 @@ func (p *structParser) parseInterface(docComment string) {
 
 func (p *structParser) parseTrait(docComment string) {
 	p.advance()
-	trait := TraitDef{Attributes: p.takeAttributes(), DocComment: docComment}
+	trait := TraitDef{Namespace: p.namespace, Attributes: p.takeAttributes(), DocComment: docComment}
 	if t, ok := p.expect(TokenIdentifier); ok {
 		trait.Name = t.Value
 		trait.Line = t.Line
-		if p.result.Namespace != "" {
-			trait.FullName = p.result.Namespace + "\\" + trait.Name
-		} else {
-			trait.FullName = trait.Name
-		}
+		trait.FullName = p.qualify(trait.Name)
 	}
 	if _, ok := p.expect(TokenOpenBrace); !ok {
 		return
@@ -1423,15 +1375,11 @@ func (p *structParser) parseTrait(docComment string) {
 
 func (p *structParser) parseEnum(docComment string) {
 	p.advance()
-	e := EnumDef{DocComment: docComment, Attributes: p.takeAttributes()}
+	e := EnumDef{Namespace: p.namespace, DocComment: docComment, Attributes: p.takeAttributes()}
 	if t, ok := p.expect(TokenIdentifier); ok {
 		e.Name = t.Value
 		e.Line = t.Line
-		if p.result.Namespace != "" {
-			e.FullName = p.result.Namespace + "\\" + e.Name
-		} else {
-			e.FullName = e.Name
-		}
+		e.FullName = p.qualify(e.Name)
 	}
 	if p.peek().Kind == TokenColon {
 		p.advance()
@@ -1464,7 +1412,7 @@ func (p *structParser) parseEnum(docComment string) {
 
 func (p *structParser) parseFunction(docComment string) {
 	p.advance()
-	fn := FunctionDef{DocComment: docComment, Attributes: p.takeAttributes()}
+	fn := FunctionDef{Namespace: p.namespace, DocComment: docComment, Attributes: p.takeAttributes()}
 	// By-reference function: function &get()
 	if p.peek().Kind == TokenAmpersand {
 		p.advance()
@@ -1472,11 +1420,7 @@ func (p *structParser) parseFunction(docComment string) {
 	if t, ok := p.expect(TokenIdentifier); ok {
 		fn.Name = t.Value
 		fn.Line = t.Line
-		if p.result.Namespace != "" {
-			fn.FullName = p.result.Namespace + "\\" + fn.Name
-		} else {
-			fn.FullName = fn.Name
-		}
+		fn.FullName = p.qualify(fn.Name)
 	}
 	fn.Params = p.parseParams()
 	if p.peek().Kind == TokenColon {
@@ -1542,7 +1486,7 @@ func (p *structParser) collectNestedFunctions(start, end int) {
 
 func (p *structParser) parseConst(docComment string) {
 	p.advance()
-	c := ConstantDef{DocComment: docComment, Line: p.peek().Line}
+	c := ConstantDef{Namespace: p.namespace, DocComment: docComment, Line: p.peek().Line}
 	if t, ok := p.expect(TokenIdentifier); ok {
 		c.Name = t.Value
 	}
@@ -1832,7 +1776,7 @@ func (p *structParser) parseClassConstants(visibility string, attributes []Attri
 	}
 	var consts []ConstantDef
 	for isNameToken(p.peek()) {
-		c := ConstantDef{Name: p.peek().Value, Type: typeName, Visibility: visibility, Attributes: attributes, DocComment: docComment, Line: p.peek().Line}
+		c := ConstantDef{Namespace: p.namespace, Name: p.peek().Value, Type: typeName, Visibility: visibility, Attributes: attributes, DocComment: docComment, Line: p.peek().Line}
 		p.advance()
 		if p.peek().Kind == TokenEquals {
 			p.advance()

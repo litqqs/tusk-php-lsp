@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
@@ -39,7 +40,7 @@ foreach (orphans() as $stray) {
     echo $stray;
 }
 `
-	file := parser.ParseFile(src)
+	file := parser.ParseFile(src, token.Latest)
 	lines := SplitLines(src)
 	r := NewResolver(idx)
 	for variable, want := range map[string]string{
@@ -95,7 +96,7 @@ foreach (unknown() ?: [] as $unknown) {
     echo $unknown;
 }
 `
-	file := parser.ParseFile(src)
+	file := parser.ParseFile(src, token.Latest)
 	lines := SplitLines(src)
 	r := NewResolver(idx)
 	for variable, want := range map[string]string{
@@ -138,7 +139,7 @@ function run($checked, $unchecked): void {
     });
 }
 `
-	file := parser.ParseFile(src)
+	file := parser.ParseFile(src, token.Latest)
 	lines := SplitLines(src)
 	r := NewResolver(idx)
 	for _, c := range []struct{ variable, line, want string }{
@@ -174,13 +175,53 @@ foreach (items() ?: [] as $fallback) {
     echo $fallback;
 }
 `
-	file := parser.ParseFile(src)
+	file := parser.ParseFile(src, token.Latest)
 	lines := SplitLines(src)
 	r := NewResolver(idx)
 	for _, variable := range []string{"$item", "$fallback"} {
 		pos := textpos.Position{Line: lineContaining(t, lines, "echo "+variable)}
 		if got := r.ResolveVariableTypeTyped(variable, lines, pos, file).FullString(); got != `App\Models\Item` {
 			t.Errorf("foreach %s = %q, want App\\Models\\Item", variable, got)
+		}
+	}
+}
+
+func TestFunctionCallTypeUsesTheNamespaceBlockOfTheCall(t *testing.T) {
+	src := `<?php
+namespace A;
+class Ra {}
+function make(): Ra {}
+$a = make();
+
+namespace B;
+class Rb {}
+function make(): Rb {}
+$b = make();
+
+namespace C;
+use function A\make as build;
+$c = build();
+
+namespace D;
+$d = build();
+`
+	idx := symbols.NewIndex()
+	idx.IndexFile("file:///blocks.php", src)
+	file := parser.ParseFile(src, token.Latest)
+	lines := SplitLines(src)
+	r := NewResolver(idx)
+	for variable, want := range map[string]string{
+		"$a": `A\Ra`,
+		"$b": `B\Rb`,
+		"$c": `A\Ra`,
+		"$d": "",
+	} {
+		pos := textpos.Position{Line: lineContaining(t, lines, variable+" =") + 1}
+		if got := r.ResolveVariableTypeTyped(variable, lines, pos, file).FullString(); got != want {
+			t.Errorf("%s = %q, want %q", variable, got, want)
+		}
+		if got := r.ResolveVariableType(variable, lines, pos, file); got != want {
+			t.Errorf("untyped %s = %q, want %q", variable, got, want)
 		}
 	}
 }

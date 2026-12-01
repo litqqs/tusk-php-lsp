@@ -158,7 +158,7 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 		}
 	}
 
-	ctx := sourcectx.Analyze(uri, source, pos)
+	ctx := sourcectx.Analyze(uri, source, pos, p.index.GrammarOf(uri))
 	if ctx == nil {
 		return nil
 	}
@@ -621,10 +621,6 @@ func (p *Provider) resolveChainType(r *resolve.Resolver, source, prefix, op stri
 	return r.AccessChainClass(prefix, idx+len(op), source, pos, file)
 }
 
-func isWordByte(b byte) bool {
-	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80
-}
-
 func (p *Provider) completeNew(prefix, source string, rk nameRanker, file *parser.FileNode) []protocol.CompletionItem {
 	var items []protocol.CompletionItem
 	words := strings.Fields(prefix)
@@ -1043,7 +1039,7 @@ func resolveReturnType(sym *symbols.Symbol) string {
 		return types.RenderTypeExpr(sym.ReturnType)
 	}
 	if sym.DocComment != "" {
-		if doc := parser.ParseDocBlock(sym.DocComment); doc != nil && doc.Return.Type != "" {
+		if doc := parser.ParseDocBlock(sym.DocComment); doc.Return.Type != "" {
 			return types.RenderTypeExpr(doc.Return.Type)
 		}
 	}
@@ -1056,9 +1052,6 @@ func docblockVarType(sym *symbols.Symbol) string {
 		return ""
 	}
 	doc := parser.ParseDocBlock(sym.DocComment)
-	if doc == nil {
-		return ""
-	}
 	if vars, ok := doc.Tags["var"]; ok && len(vars) > 0 {
 		typ, _ := types.ExtractDocTypeString(vars[0])
 		return types.RenderTypeExpr(typ)
@@ -1070,11 +1063,7 @@ func formatDocumentation(sym *symbols.Symbol) string {
 	if sym.DocComment == "" {
 		return ""
 	}
-	doc := parser.ParseDocBlock(sym.DocComment)
-	if doc == nil || doc.Summary == "" {
-		return ""
-	}
-	return doc.Summary
+	return parser.ParseDocBlock(sym.DocComment).Summary
 }
 
 // scopeItem is the completion item for a model's local scope, called by its

@@ -146,7 +146,7 @@ func (p *Provider) collectVarTypeHints(
 		}
 
 		// Hint goes at end of the variable token (after the last character).
-		endChar := tok.Column + len([]rune(tok.Value))
+		endChar := tok.Column + len(tok.Value)
 		hints = append(hints, protocol.InlayHint{
 			Position:    protocol.Position{Line: tok.Line, Character: endChar},
 			Label:       ": " + typStr,
@@ -532,7 +532,7 @@ func (p *Provider) collectMethodReturnHints(result *parser.ParseResult, file *pa
 				continue
 			}
 			doc := parser.ParseDocBlock(m.DocComment)
-			if doc == nil || doc.Return.Type == "" {
+			if doc.Return.Type == "" {
 				continue
 			}
 			retType := shortenFQNs(doc.Return.Type)
@@ -810,7 +810,7 @@ func (p *Provider) resolveCalleeParams(
 		}
 		return p.membersToParams(cls, callee)
 	default:
-		fn := r.CalledFunction(callee, file)
+		fn := r.CalledFunction(callee, file.NamespaceAt(tokens[openParen].Line, tokens[openParen].Column))
 		if fn == nil {
 			return nil
 		}

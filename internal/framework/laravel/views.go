@@ -274,10 +274,6 @@ func findViewCall(prefix string) (viewCall, bool) {
 	return viewCall{}, false
 }
 
-func isWordChar(ch byte) bool {
-	return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch >= 0x80
-}
-
 // ViewURI returns the file of a view by name. A view created since the views
 // were listed is found on disk and added.
 func (v *Views) ViewURI(name string) (string, bool) {

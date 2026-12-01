@@ -1,6 +1,8 @@
 package symbols
 
 import (
+	"hash/maphash"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -8,6 +10,8 @@ import (
 	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
@@ -138,6 +142,7 @@ type ParamInfo struct {
 }
 
 type Index struct {
+	grammars          phpparser.GrammarRange
 	attributedSymbols atomic.Bool
 	// generation counts changes to the index, so caches built from it can
 	// tell when they're out of date.
@@ -163,9 +168,12 @@ type Index struct {
 	reverseImplementsMap map[string][]string // interface → classes that implement it
 	subInterfaceMap      map[string][]string // interface → interfaces that extend it
 	traitMap             map[string][]string
-	sortedNames          sortedKeys // nameIndex's keys, for prefix search by name
-	sortedFQNs           sortedKeys // FQNs of named class-likes, functions and constants, for prefix search by FQN
+	traitUsersMap        map[string][]string // lowercase trait FQN → class-likes that use it, the reverse of traitMap
+	sortedNames          sortedKeys          // nameIndex's keys, for prefix search by name
+	sortedFQNs           sortedKeys          // FQNs of named class-likes, functions and constants, for prefix search by FQN
 	fileSource           map[string]indexedText
+	diskSources          map[string]diskSource
+	textSeed             maphash.Seed
 	ready                atomic.Bool // true once project + vendor indexing has completed at least once
 	generator            atomic.Pointer[classGeneratorHolder]
 	loader               atomic.Pointer[classLoaderHolder]
@@ -206,7 +214,12 @@ func (idx *Index) MayNarrow(name string) bool {
 }
 
 func NewIndex() *Index {
+	return NewIndexFor(phpparser.AnyGrammar())
+}
+
+func NewIndexFor(grammars phpparser.GrammarRange) *Index {
 	return &Index{
+		grammars:             grammars,
 		symbols:              make(map[string]*Symbol),
 		nameIndex:            make(map[string][]string),
 		foldIndex:            make(map[string][]string),
@@ -218,11 +231,41 @@ func NewIndex() *Index {
 		reverseImplementsMap: make(map[string][]string),
 		subInterfaceMap:      make(map[string][]string),
 		traitMap:             make(map[string][]string),
+		traitUsersMap:        make(map[string][]string),
 		fileSource:           make(map[string]indexedText),
+		diskSources:          make(map[string]diskSource),
+		textSeed:             maphash.MakeSeed(),
 		generatedURIs:        make(map[string]bool),
 		generatedFrom:        make(map[string][]string),
 		files:                fileTree{windows: hostWindows},
 	}
+}
+
+var builtinGrammars = phpparser.OnlyGrammar(token.Latest)
+
+func (idx *Index) Grammars() phpparser.GrammarRange {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.grammars
+}
+
+func (idx *Index) GrammarOf(uri string) phpparser.GrammarRange {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if indexed, ok := idx.fileSource[uri]; ok {
+		return idx.grammarsForLocked(indexed.from).After(indexed.grammar)
+	}
+	if disk, ok := idx.diskSources[uri]; ok {
+		return idx.grammarsForLocked(SourceVendor).After(disk.grammar)
+	}
+	return idx.grammars
+}
+
+func (idx *Index) grammarsForLocked(src SymbolSource) phpparser.GrammarRange {
+	if src == SourceBuiltin {
+		return builtinGrammars
+	}
+	return idx.grammars
 }
 
 func (idx *Index) IndexFile(uri string, source string) {
@@ -233,7 +276,7 @@ func (idx *Index) IndexFile(uri string, source string) {
 // merging virtual members from @property/@method docblocks into existing class symbols.
 // Classes that don't already exist in the index are indexed normally.
 func (idx *Index) IndexIDEHelperFile(uri string, source string) {
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, idx.GrammarOf(uri))
 	if file == nil {
 		return
 	}
@@ -242,97 +285,89 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 
 	// Remove any previously indexed symbols from this URI (for re-indexing)
 	idx.removeFileSymbols(uri)
-	idx.fileSource[uri] = indexedText{text: source, ideHelper: true}
+	idx.fileSource[uri] = indexedText{text: source, ideHelper: true, grammar: file.Grammar}
 	if _, ok := idx.fileSymbols[uri]; !ok {
 		idx.fileSymbols[uri] = nil
 		idx.files.add(uri)
 	}
 
-	ns := file.Namespace
-	resolve := func(name string) string {
-		return resolveTypeName(name, ns, file.Uses)
-	}
-
 	for _, c := range file.Classes {
-		fqn := buildFQN(ns, c.FullName)
+		fqn := c.FullName
+		resolve, uses := namespaceResolver(c.Namespace), c.Namespace.Uses
 		existing := idx.symbols[fqn]
 		if existing != nil {
 			// Class already exists — only inject virtual members from this file's docblock
 			if c.DocComment != "" {
 				doc := parser.ParseDocBlock(c.DocComment)
-				if doc != nil {
-					indexTypeAliases(existing, doc, resolve)
-					for _, prop := range doc.Properties {
-						if prop.Name == "" {
-							continue
-						}
-						propName := "$" + prop.Name
-						if idx.symbols[fqn+"::"+propName] != nil {
-							continue
-						}
-						ps := &Symbol{
-							Name:       propName,
-							FQN:        fqn + "::" + propName,
-							Kind:       KindProperty,
-							URI:        uri,
-							Visibility: "public",
-							Type:       resolve(prop.Type),
-							ParentFQN:  fqn,
-							IsVirtual:  true,
-							DocComment: prop.Description,
-						}
-						existing.Children = append(existing.Children, ps)
-						idx.addSymbolWithSource(uri, ps, SourceProject)
+				indexTypeAliases(existing, doc, resolve)
+				for _, prop := range doc.Properties {
+					if prop.Name == "" {
+						continue
 					}
-					for _, method := range doc.Methods {
-						if method.Name == "" {
-							continue
-						}
-						if idx.symbols[fqn+"::"+method.Name] != nil {
-							continue
-						}
-						ms := &Symbol{
-							Name:       method.Name,
-							FQN:        fqn + "::" + method.Name,
-							Kind:       KindMethod,
-							URI:        uri,
-							Visibility: "public",
-							ReturnType: resolve(method.ReturnType),
-							ParentFQN:  fqn,
-							IsVirtual:  true,
-							DocComment: method.Description,
-						}
-						if method.Params != "" {
-							ms.Params = parseDocMethodParams(method.Params, resolve)
-						}
-						existing.Children = append(existing.Children, ms)
-						idx.addSymbolWithSource(uri, ms, SourceProject)
+					propName := "$" + prop.Name
+					if idx.symbols[fqn+"::"+propName] != nil {
+						continue
 					}
+					ps := &Symbol{
+						Name:       propName,
+						FQN:        fqn + "::" + propName,
+						Kind:       KindProperty,
+						URI:        uri,
+						Visibility: "public",
+						Type:       resolve(prop.Type),
+						ParentFQN:  fqn,
+						IsVirtual:  true,
+						DocComment: prop.Description,
+					}
+					existing.Children = append(existing.Children, ps)
+					idx.addSymbolWithSource(uri, ps, SourceProject)
+				}
+				for _, method := range doc.Methods {
+					if method.Name == "" {
+						continue
+					}
+					if idx.symbols[fqn+"::"+method.Name] != nil {
+						continue
+					}
+					ms := &Symbol{
+						Name:       method.Name,
+						FQN:        fqn + "::" + method.Name,
+						Kind:       KindMethod,
+						URI:        uri,
+						Visibility: "public",
+						ReturnType: resolve(method.ReturnType),
+						ParentFQN:  fqn,
+						IsVirtual:  true,
+						DocComment: method.Description,
+					}
+					if method.Params != "" {
+						ms.Params = parseDocMethodParams(method.Params, resolve)
+					}
+					existing.Children = append(existing.Children, ms)
+					idx.addSymbolWithSource(uri, ms, SourceProject)
 				}
 			}
 		} else {
 			// Class doesn't exist yet — index it normally
-			sym := &Symbol{Name: c.Name, FQN: fqn, Kind: KindClass, URI: uri, DocComment: qualifyDocTypes(c.DocComment, file.Uses),
+			sym := &Symbol{Name: c.Name, FQN: fqn, Kind: KindClass, URI: uri, DocComment: qualifyDocTypes(c.DocComment, uses),
 				IsAbstract: c.IsAbstract, IsFinal: c.IsFinal, IsReadonly: c.IsReadonly, IsConditional: c.Conditional,
 				Implements: resolveNames(c.Implements, resolve), Traits: resolveNames(c.Traits, resolve), traitRules: newTraitRules(fqn, c.TraitRules, resolve),
 				Range: symRange(c.StartLine, c.StartCol, len(c.Name))}
 			if c.Extends != "" {
 				sym.Extends = resolve(c.Extends)
 			}
-			idx.addSymbolWithSource(uri, sym, SourceProject)
-			idx.linkTypeLocked(sym)
 			for _, prop := range c.Properties {
 				ps := &Symbol{Name: prop.Name, FQN: fqn + "::" + prop.Name, Kind: KindProperty, URI: uri,
 					Visibility: prop.Visibility, SetVisibility: prop.SetVisibility,
 					IsStatic: prop.IsStatic, Type: resolve(prop.Type.Name),
-					DocComment: qualifyDocTypes(prop.DocComment, file.Uses), ParentFQN: fqn,
+					DocComment: qualifyDocTypes(prop.DocComment, uses), ParentFQN: fqn,
 					Hooks: append([]parser.PropertyHook(nil), prop.Hooks...),
 					Range: symRange(prop.StartLine, prop.StartCol, len(prop.Name))}
 				sym.Children = append(sym.Children, ps)
-				idx.addSymbolWithSource(uri, ps, SourceProject)
 			}
-			idx.indexMethods(uri, sym, fqn, c.Methods, SourceProject, resolve, file.Uses)
-			idx.indexVirtualMembers(uri, sym, SourceProject, resolve)
+			addMethods(uri, sym, c.Methods, resolve, uses)
+			addVirtualMembers(uri, sym, resolve)
+			idx.addDeclarationLocked(uri, sym, SourceProject)
 		}
 	}
 }
@@ -341,27 +376,77 @@ type indexedText struct {
 	text      string
 	from      SymbolSource
 	ideHelper bool
+	grammar   token.Version
+}
+
+type diskSource struct {
+	size    int
+	digest  uint64
+	words   wordFilter
+	grammar token.Version
+}
+
+func (d diskSource) sameText(other diskSource) bool {
+	return d.size == other.size && d.digest == other.digest
 }
 
 func (idx *Index) IndexFileWithSource(uri string, source string, src SymbolSource) {
 	indexed := indexedText{text: source, from: src}
-	idx.mu.RLock()
-	previous, indexedBefore := idx.fileSource[uri]
-	idx.mu.RUnlock()
-	if indexedBefore && previous == indexed {
+	var disk diskSource
+	if src == SourceVendor {
+		disk = diskSource{size: len(source), digest: maphash.String(idx.textSeed, source)}
+	}
+	grammars, already := idx.indexedAlready(uri, indexed, disk)
+	if already {
 		return
 	}
-	file := parser.ParseFile(source)
+	file := parser.ParseFileIn(source, grammars)
 	if file == nil {
 		return
 	}
+	indexed.grammar, disk.grammar = file.Grammar, file.Grammar
+	if src == SourceVendor {
+		file.Detach()
+		disk.words = newWordFilter(source)
+	}
+	decls := fileDeclarations(uri, file)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.replaceFileLocked(uri, indexed, disk, decls)
+}
+
+func (idx *Index) replaceFileLocked(uri string, indexed indexedText, disk diskSource, decls []*Symbol) {
 	foreign := idx.foreignMembersLocked(uri)
 	idx.removeFileSymbols(uri)
-	idx.fileSource[uri] = indexed
-	idx.indexParsedLocked(uri, file, src)
+	if indexed.from == SourceVendor {
+		idx.diskSources[uri] = disk
+	} else {
+		idx.fileSource[uri] = indexed
+	}
+	idx.addDeclarationsLocked(uri, decls, indexed.from)
 	idx.reattachForeignMembersLocked(foreign)
+}
+
+// indexedAlready reports whether uri is indexed with this text already, and
+// otherwise the grammars to parse it with: the project's range, after the
+// grammar the file was read with before.
+func (idx *Index) indexedAlready(uri string, indexed indexedText, disk diskSource) (phpparser.GrammarRange, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	grammars := idx.grammarsForLocked(indexed.from)
+	if indexed.from == SourceVendor {
+		previous, ok := idx.diskSources[uri]
+		if !ok {
+			return grammars, false
+		}
+		return grammars.After(previous.grammar), previous.sameText(disk)
+	}
+	previous, ok := idx.fileSource[uri]
+	if !ok {
+		return grammars, false
+	}
+	same := previous.text == indexed.text && previous.from == indexed.from && !previous.ideHelper
+	return grammars.After(previous.grammar), same
 }
 
 // foreignMembersLocked returns, by class, the members other files added to
@@ -412,129 +497,38 @@ func (idx *Index) reattachForeignMembersLocked(foreign map[string][]*Symbol) {
 	}
 }
 
-// indexParsedLocked adds the symbols a parsed file declares. The caller holds
-// the write lock and has removed the file's previous symbols.
-func (idx *Index) indexParsedLocked(uri string, file *parser.FileNode, src SymbolSource) {
-	// Ensure the file is tracked even if it has no symbol declarations
+// addDeclarationsLocked adds the symbols fileDeclarations built for uri. The
+// caller holds the write lock and has removed the file's previous symbols.
+func (idx *Index) addDeclarationsLocked(uri string, decls []*Symbol, src SymbolSource) {
 	if _, ok := idx.fileSymbols[uri]; !ok {
 		idx.fileSymbols[uri] = nil
 		idx.files.add(uri)
 	}
-	ns := file.Namespace
-
-	resolve := func(name string) string {
-		return resolveTypeName(name, ns, file.Uses)
-	}
-
-	// Anonymous classes are indexed like declared ones, under their file-unique
-	// FullName, so their members and parents resolve; addSymbol keeps them out
-	// of name search.
-	classes := file.Classes
-	if len(file.AnonymousClasses) > 0 {
-		classes = append(append(make([]parser.ClassNode, 0, len(file.Classes)+len(file.AnonymousClasses)), file.Classes...), file.AnonymousClasses...)
-	}
-	for _, c := range classes {
-		fqn := buildFQN(ns, c.FullName)
-		if c.Name == parser.AnonymousClassName {
-			fqn = c.FullName
-		}
-		sym := &Symbol{Name: c.Name, FQN: fqn, Kind: KindClass, URI: uri, DocComment: qualifyDocTypes(c.DocComment, file.Uses),
-			IsAbstract: c.IsAbstract, IsFinal: c.IsFinal, IsReadonly: c.IsReadonly, IsConditional: c.Conditional,
-			Implements: resolveNames(c.Implements, resolve), Traits: resolveNames(c.Traits, resolve), traitRules: newTraitRules(fqn, c.TraitRules, resolve),
-			Attributes: indexAttributes(c.Attributes, resolve),
-			Range:      symRange(c.StartLine, c.StartCol, len(c.Name))}
-		var previous *Symbol
-		if src == SourceBuiltin {
-			previous = idx.builtinLocked(fqn)
-		}
-		if c.Extends != "" {
-			sym.Extends = resolve(c.Extends)
-		}
-		idx.addSymbolWithSource(uri, sym, src)
-		idx.indexProperties(uri, sym, fqn, c.Properties, src, resolve, file.Uses)
-		idx.indexMethods(uri, sym, fqn, c.Methods, src, resolve, file.Uses)
-		idx.indexConstants(uri, sym, fqn, c.Constants, file.Uses, src, resolve)
-		idx.indexVirtualMembers(uri, sym, src, resolve)
-		sym.Supertypes = append(sym.Supertypes, traitUseSupertypes(c.TraitUseDoc, file.Uses, resolve)...)
-		if src == SourceBuiltin {
-			mergeEarlierLayer(sym, previous)
-		}
-		idx.linkTypeLocked(sym)
-	}
-
-	for _, iface := range file.Interfaces {
-		fqn := buildFQN(ns, iface.FullName)
-		sym := &Symbol{Name: iface.Name, FQN: fqn, Kind: KindInterface, URI: uri, DocComment: qualifyDocTypes(iface.DocComment, file.Uses),
-			Implements: resolveNames(iface.Extends, resolve), Attributes: indexAttributes(iface.Attributes, resolve),
-			Range: symRange(iface.StartLine, iface.StartCol, len(iface.Name))}
-		idx.addSymbolWithSource(uri, sym, src)
-		idx.linkTypeLocked(sym)
-		idx.indexProperties(uri, sym, fqn, iface.Properties, src, resolve, file.Uses)
-		idx.indexMethods(uri, sym, fqn, iface.Methods, src, resolve, file.Uses)
-		idx.indexConstants(uri, sym, fqn, iface.Constants, file.Uses, src, resolve)
-		idx.indexVirtualMembers(uri, sym, src, resolve)
-	}
-
-	for _, tr := range file.Traits {
-		fqn := buildFQN(ns, tr.FullName)
-		sym := &Symbol{Name: tr.Name, FQN: fqn, Kind: KindTrait, URI: uri, DocComment: qualifyDocTypes(tr.DocComment, file.Uses),
-			Traits: resolveNames(tr.Traits, resolve), traitRules: newTraitRules(fqn, tr.TraitRules, resolve),
-			Range: symRange(tr.StartLine, tr.StartCol, len(tr.Name))}
-		idx.addSymbolWithSource(uri, sym, src)
-		idx.linkTypeLocked(sym)
-		idx.indexProperties(uri, sym, fqn, tr.Properties, src, resolve, file.Uses)
-		idx.indexMethods(uri, sym, fqn, tr.Methods, src, resolve, file.Uses)
-		idx.indexConstants(uri, sym, fqn, tr.Constants, file.Uses, src, resolve)
-		idx.indexVirtualMembers(uri, sym, src, resolve)
-		sym.Supertypes = append(sym.Supertypes, traitUseSupertypes(tr.TraitUseDoc, file.Uses, resolve)...)
-	}
-
-	for _, en := range file.Enums {
-		fqn := buildFQN(ns, en.FullName)
-		sym := &Symbol{Name: en.Name, FQN: fqn, Kind: KindEnum, URI: uri, DocComment: qualifyDocTypes(en.DocComment, file.Uses),
-			BackedType: en.BackedType, Implements: resolveNames(en.Implements, resolve), Traits: resolveNames(en.Traits, resolve),
-			traitRules: newTraitRules(fqn, en.TraitRules, resolve),
-			Attributes: indexAttributes(en.Attributes, resolve),
-			Range:      symRange(en.StartLine, en.StartCol, len(en.Name))}
-		idx.addSymbolWithSource(uri, sym, src)
-		idx.linkTypeLocked(sym)
-		for _, ec := range en.Cases {
-			cs := &Symbol{Name: ec.Name, FQN: fqn + "::" + ec.Name, Kind: KindEnumCase, URI: uri, ParentFQN: fqn, Value: ec.Value,
-				DocComment: ec.DocComment, Attributes: indexAttributes(ec.Attributes, resolve),
-				Range: symRange(ec.StartLine, ec.StartCol, len(ec.Name))}
-			sym.Children = append(sym.Children, cs)
-			idx.addSymbolWithSource(uri, cs, src)
-		}
-		idx.indexProperties(uri, sym, fqn, en.Properties, src, resolve, file.Uses)
-		idx.indexMethods(uri, sym, fqn, en.Methods, src, resolve, file.Uses)
-		idx.indexConstants(uri, sym, fqn, en.Constants, file.Uses, src, resolve)
-		idx.indexEnumMembers(uri, sym, src)
-	}
-
-	idx.indexConstants(uri, nil, ns, file.Constants, file.Uses, src, resolve)
-
-	for i := range file.Functions {
-		idx.addSymbolWithSource(uri, FunctionSymbol(uri, file, &file.Functions[i]), src)
+	for _, sym := range decls {
+		idx.addDeclarationLocked(uri, sym, src)
 	}
 }
 
-// FunctionSymbol is the symbol the index keeps for a function declared in
-// file, with its names resolved against that file's namespace and imports.
-func FunctionSymbol(uri string, file *parser.FileNode, fn *parser.FunctionNode) *Symbol {
-	resolve := func(name string) string {
-		return resolveTypeName(name, file.Namespace, file.Uses)
+func (idx *Index) addDeclarationLocked(uri string, sym *Symbol, src SymbolSource) {
+	var previous *Symbol
+	if src == SourceBuiltin && sym.Kind == KindClass {
+		previous = idx.builtinLocked(sym.FQN)
 	}
-	sym := &Symbol{Name: fn.Name, FQN: buildFQN(file.Namespace, fn.Name), Kind: KindFunction, URI: uri, ReturnType: resolve(fn.ReturnType.Name),
-		Attributes: indexAttributes(fn.Attributes, resolve),
-		DocComment: qualifyDocTypes(fn.DocComment, file.Uses), Range: symRange(fn.StartLine, fn.StartCol, len(fn.Name))}
-	sym.Templates = docTemplates(sym.DocComment, resolve)
-	if len(fn.Params) > 0 {
-		sym.Params = make([]ParamInfo, 0, len(fn.Params))
+	idx.addSymbolWithSource(uri, sym, src)
+	if !sym.Kind.IsClassLike() {
+		return
 	}
-	for _, p := range fn.Params {
-		sym.Params = append(sym.Params, ParamInfo{Name: p.Name, Type: resolve(p.Type.Name), DefaultValue: p.DefaultValue, IsVariadic: p.IsVariadic, IsReference: p.IsReference})
+	kept := sym.Children[:0]
+	for _, member := range sym.Children {
+		if member.IsVirtual && idx.symbols[member.FQN] != nil {
+			continue
+		}
+		idx.addSymbolWithSource(uri, member, src)
+		kept = append(kept, member)
 	}
-	return sym
+	sym.Children = kept
+	mergeEarlierLayer(sym, previous)
+	idx.linkTypeLocked(sym)
 }
 
 func (idx *Index) addSymbol(uri string, sym *Symbol) {
@@ -679,6 +673,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 	}
 	delete(idx.fileSymbols, uri)
 	delete(idx.fileSource, uri)
+	delete(idx.diskSources, uri)
 	delete(idx.generatedURIs, uri)
 }
 
@@ -738,6 +733,8 @@ func (idx *Index) linkTypeLocked(sym *Symbol) {
 	}
 	for _, tr := range sym.Traits {
 		idx.traitMap[fqn] = appendUnique(idx.traitMap[fqn], tr)
+		key := strings.ToLower(tr)
+		idx.traitUsersMap[key] = appendUnique(idx.traitUsersMap[key], fqn)
 	}
 }
 
@@ -752,6 +749,14 @@ func (idx *Index) unlinkTypeLocked(sym *Symbol) {
 	}
 	delete(idx.implementsMap, fqn)
 	idx.clearParentLocked(fqn)
+	for _, tr := range idx.traitMap[fqn] {
+		key := strings.ToLower(tr)
+		if users := removeFromSlice(idx.traitUsersMap[key], fqn); len(users) > 0 {
+			idx.traitUsersMap[key] = users
+		} else {
+			delete(idx.traitUsersMap, key)
+		}
+	}
 	delete(idx.traitMap, fqn)
 }
 
@@ -798,75 +803,6 @@ func namespaceForFQN(fqn string) string {
 		return fqn[:i]
 	}
 	return ""
-}
-
-func (idx *Index) indexMethods(uri string, parent *Symbol, parentFQN string, methods []parser.MethodNode, src SymbolSource, resolve func(string) string, uses []parser.UseNode) {
-	for _, m := range methods {
-		ms := &Symbol{
-			Name:       m.Name,
-			FQN:        parentFQN + "::" + m.Name,
-			Kind:       KindMethod,
-			Attributes: indexAttributes(m.Attributes, resolve),
-			URI:        uri,
-			Visibility: m.Visibility,
-			IsStatic:   m.IsStatic,
-			IsAbstract: m.IsAbstract,
-			IsFinal:    m.IsFinal,
-			ReturnType: resolve(m.ReturnType.Name),
-			DocComment: qualifyDocTypes(m.DocComment, uses),
-			ParentFQN:  parentFQN,
-			Range:      symRange(m.StartLine, m.StartCol, len(m.Name)),
-		}
-		ms.Templates = docTemplates(ms.DocComment, resolve)
-		for _, p := range m.Params {
-			ms.Params = append(ms.Params, ParamInfo{
-				Name:         p.Name,
-				Type:         resolve(p.Type.Name),
-				DefaultValue: p.DefaultValue,
-				IsVariadic:   p.IsVariadic,
-				IsReference:  p.IsReference,
-			})
-		}
-		parent.Children = append(parent.Children, ms)
-		idx.addSymbolWithSource(uri, ms, src)
-	}
-}
-
-func (idx *Index) indexProperties(uri string, parent *Symbol, parentFQN string, props []parser.PropertyNode, src SymbolSource, resolve func(string) string, uses []parser.UseNode) {
-	for _, prop := range props {
-		ps := &Symbol{Name: prop.Name, FQN: parentFQN + "::" + prop.Name, Kind: KindProperty, URI: uri,
-			Visibility: prop.Visibility, SetVisibility: prop.SetVisibility,
-			IsStatic: prop.IsStatic, IsReadonly: prop.IsReadonly, Type: resolve(prop.Type.Name),
-			DocComment: qualifyDocTypes(prop.DocComment, uses), ParentFQN: parentFQN, Attributes: indexAttributes(prop.Attributes, resolve),
-			Hooks: append([]parser.PropertyHook(nil), prop.Hooks...),
-			Range: symRange(prop.StartLine, prop.StartCol, len(prop.Name))}
-		parent.Children = append(parent.Children, ps)
-		idx.addSymbolWithSource(uri, ps, src)
-	}
-}
-
-// indexEnumMembers adds what PHP gives every enum: `name` and `cases()`, and for
-// backed enums `value`, `from()` and `tryFrom()`. They point at the enum itself.
-func (idx *Index) indexEnumMembers(uri string, enum *Symbol, src SymbolSource) {
-	add := func(member *Symbol) {
-		member.FQN = enum.FQN + "::" + member.Name
-		member.URI = uri
-		member.ParentFQN = enum.FQN
-		member.Visibility = "public"
-		member.Range = enum.Range
-		enum.Children = append(enum.Children, member)
-		idx.addSymbolWithSource(uri, member, src)
-	}
-	add(&Symbol{Name: "$name", Kind: KindProperty, Type: "string", IsReadonly: true})
-	add(&Symbol{Name: "cases", Kind: KindMethod, IsStatic: true, ReturnType: "array",
-		DocComment: "/** @return " + enum.FQN + "[] */"})
-	if enum.BackedType == "" {
-		return
-	}
-	value := []ParamInfo{{Name: "$value", Type: "int|string"}}
-	add(&Symbol{Name: "$value", Kind: KindProperty, Type: enum.BackedType, IsReadonly: true})
-	add(&Symbol{Name: "from", Kind: KindMethod, IsStatic: true, ReturnType: enum.FQN, Params: value})
-	add(&Symbol{Name: "tryFrom", Kind: KindMethod, IsStatic: true, ReturnType: "?" + enum.FQN, Params: value})
 }
 
 // mergeEarlierLayer keeps what an earlier stub layer declared when a later one
@@ -916,76 +852,6 @@ func indexAttributes(attrs []parser.AttributeDef, resolve func(string) string) [
 		out = append(out, Attribute{Name: attr.Name, FQN: resolve(attr.Name), Args: attr.Args})
 	}
 	return out
-}
-
-// indexVirtualMembers parses @property/@method docblock tags on a class-level
-// symbol and injects them as virtual children so they appear in completion/hover.
-func (idx *Index) indexVirtualMembers(uri string, parent *Symbol, src SymbolSource, resolve func(string) string) {
-	if parent.DocComment == "" {
-		return
-	}
-	doc := parser.ParseDocBlock(parent.DocComment)
-	if doc == nil {
-		return
-	}
-	fqn := parent.FQN
-
-	indexTypeAliases(parent, doc, resolve)
-
-	// Populate template parameters from @template tags
-	parent.Templates = templateParams(doc, resolve)
-	parent.Supertypes = supertypes(doc, resolve)
-
-	for _, prop := range doc.Properties {
-		if prop.Name == "" {
-			continue
-		}
-		propName := "$" + prop.Name
-		// Skip if a real member with this name already exists
-		if idx.symbols[fqn+"::"+propName] != nil {
-			continue
-		}
-		ps := &Symbol{
-			Name:       propName,
-			FQN:        fqn + "::" + propName,
-			Kind:       KindProperty,
-			URI:        uri,
-			Visibility: "public",
-			Type:       resolve(prop.Type),
-			ParentFQN:  fqn,
-			IsVirtual:  true,
-			DocComment: prop.Description,
-		}
-		parent.Children = append(parent.Children, ps)
-		idx.addSymbolWithSource(uri, ps, src)
-	}
-
-	for _, method := range doc.Methods {
-		if method.Name == "" {
-			continue
-		}
-		if idx.symbols[fqn+"::"+method.Name] != nil {
-			continue
-		}
-		ms := &Symbol{
-			Name:       method.Name,
-			FQN:        fqn + "::" + method.Name,
-			Kind:       KindMethod,
-			URI:        uri,
-			Visibility: "public",
-			ReturnType: resolve(method.ReturnType),
-			ParentFQN:  fqn,
-			IsVirtual:  true,
-			IsStatic:   method.IsStatic,
-			DocComment: method.Description,
-		}
-		// Parse params string into ParamInfo slice
-		if method.Params != "" {
-			ms.Params = parseDocMethodParams(method.Params, resolve)
-		}
-		parent.Children = append(parent.Children, ms)
-		idx.addSymbolWithSource(uri, ms, src)
-	}
 }
 
 // parseDocMethodParams parses a comma-separated param string like "string $name, int $age = 0"
@@ -1871,13 +1737,51 @@ func (idx *Index) TemplateFileURIs() []string {
 	return uris
 }
 
-// GetFileSource returns the raw PHP source text stored for the given URI,
-// or an empty string if the URI has not been indexed or was removed.
-// This allows the analyzer to avoid re-reading files from disk.
+// GetFileSource returns the source of an indexed file. A vendor file's source
+// isn't kept in memory, so it is read from disk on every call, and may differ
+// from the text it was indexed from if the file changed since. It returns ""
+// for a file that isn't indexed or can't be read.
 func (idx *Index) GetFileSource(uri string) string {
 	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return idx.fileSource[uri].text
+	entry, stored := idx.fileSource[uri]
+	_, onDisk := idx.diskSources[uri]
+	idx.mu.RUnlock()
+	if stored || !onDisk {
+		return entry.text
+	}
+	data, err := os.ReadFile(URIToPath(uri))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// RemoveVendorFilesExcept removes the symbols of every vendor file not in
+// keep, and returns how many files it removed.
+func (idx *Index) RemoveVendorFilesExcept(keep map[string]struct{}) int {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	removed := 0
+	for uri := range idx.diskSources {
+		if _, ok := keep[uri]; !ok {
+			idx.removeFileSymbols(uri)
+			removed++
+		}
+	}
+	return removed
+}
+
+// MayMention reports whether the file at uri may contain word, ignoring
+// case. It is false only when the file certainly doesn't: a vendor file
+// whose words, as indexed, don't include it. Every other file may. word must
+// be a single name: the filter splits the source at every character that
+// can't be part of one, the backslash included, so a qualified name such as
+// Foo\Bar is not found even in a file that contains it.
+func (idx *Index) MayMention(uri, word string) bool {
+	idx.mu.RLock()
+	disk, onDisk := idx.diskSources[uri]
+	idx.mu.RUnlock()
+	return !onDisk || disk.words.mayContain(word)
 }
 
 // Ready reports whether at least one full workspace + composer indexing pass
@@ -2017,6 +1921,7 @@ func (idx *Index) directSubtypesLocked(fqn string, visit func([]string)) {
 	visit(idx.childrenMap[strings.ToLower(fqn)])
 	visit(idx.reverseImplementsMap[fqn])
 	visit(idx.subInterfaceMap[fqn])
+	visit(idx.traitUsersMap[strings.ToLower(fqn)])
 }
 
 func (idx *Index) DirectSupertypes(fqn string) []string {

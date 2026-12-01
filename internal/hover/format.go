@@ -147,7 +147,7 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 	case symbols.KindEnumCase:
 		sb.WriteString("case " + sym.Name)
 		if sym.Value != "" {
-			sb.WriteString(" = " + sym.Value)
+			sb.WriteString(" = " + valuePreview(sym.Value))
 		}
 	case symbols.KindConstant:
 		sb.WriteString("const ")
@@ -156,7 +156,7 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 		}
 		sb.WriteString(sym.Name)
 		if sym.Value != "" {
-			sb.WriteString(" = " + sym.Value)
+			sb.WriteString(" = " + valuePreview(sym.Value))
 		}
 	case symbols.KindTrait:
 		sb.WriteString("trait " + sym.Name)
@@ -167,7 +167,7 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 }
 
 func constantType(sym *symbols.Symbol, doc *parser.DocBlock) string {
-	if sym.Type != "" || doc == nil || len(doc.Vars) == 0 {
+	if sym.Type != "" || len(doc.Vars) == 0 {
 		return sym.Type
 	}
 	return doc.Vars[0].Type
@@ -264,9 +264,6 @@ func coverageBar(covered, total int) string {
 }
 
 func (p *Provider) formatDocBlockDetails(doc *parser.DocBlock) string {
-	if doc == nil {
-		return ""
-	}
 
 	var sb strings.Builder
 

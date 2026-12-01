@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,7 +62,7 @@ type installedPackage struct {
 
 // Platform describes the PHP platform constraints declared by composer.json.
 type Platform struct {
-	PHPVersion  string
+	PHP         *PHPRange
 	Extensions  []string
 	HasComposer bool
 }
@@ -84,10 +83,12 @@ func GetPlatform(rootPath string) Platform {
 		return platform
 	}
 
-	if phpConstraint, ok := cj.Config.Platform["php"].(string); ok && phpConstraint != "" {
-		platform.PHPVersion = minimumPHPVersion(phpConstraint)
-	} else if requireConstraint, ok := cj.Require["php"]; ok {
-		platform.PHPVersion = minimumPHPVersion(requireConstraint)
+	constraint, ok := cj.Config.Platform["php"].(string)
+	if !ok || constraint == "" {
+		constraint = cj.Require["php"]
+	}
+	if php, ok := ParsePHPConstraint(constraint); ok {
+		platform.PHP = &php
 	}
 
 	extensions := make(map[string]struct{})
@@ -131,9 +132,8 @@ func GetAutoloadPaths(rootPath string) []AutoloadEntry {
 	}
 
 	// 2. Vendor package autoload mappings from installed.json
-	composerDir := filepath.Join(rootPath, "vendor", "composer")
-	installedPath := filepath.Join(composerDir, "installed.json")
-	data, err := os.ReadFile(installedPath)
+	composerDir := vendorComposerDir(rootPath)
+	data, err := os.ReadFile(InstalledJSONPath(rootPath))
 	if err != nil {
 		return appendComposerAutoloadFiles(entries, rootPath)
 	}
@@ -168,6 +168,14 @@ func GetAutoloadPaths(rootPath string) []AutoloadEntry {
 
 	entries = appendComposerRuntime(entries, composerDir)
 	return appendComposerAutoloadFiles(entries, rootPath)
+}
+
+func vendorComposerDir(rootPath string) string {
+	return filepath.Join(rootPath, "vendor", "composer")
+}
+
+func InstalledJSONPath(rootPath string) string {
+	return filepath.Join(vendorComposerDir(rootPath), "installed.json")
 }
 
 // composerRuntimeClasses are the classes Composer installs into
@@ -391,35 +399,12 @@ func parsePSR4(psr4 map[string]interface{}, basePath string, isVendor bool) []Au
 	return entries
 }
 
-var phpConstraintVersionRe = regexp.MustCompile(`\d+(?:\.\d+){0,2}`)
-
 func minimumPHPVersion(constraint string) string {
-	matches := phpConstraintVersionRe.FindAllString(constraint, -1)
-	if len(matches) == 0 {
+	php, ok := ParsePHPConstraint(constraint)
+	if !ok {
 		return ""
 	}
-
-	bestMajor := 0
-	bestMinor := 0
-	found := false
-
-	for _, match := range matches {
-		major, minor, ok := parseMajorMinor(match)
-		if !ok {
-			continue
-		}
-		if !found || major < bestMajor || (major == bestMajor && minor < bestMinor) {
-			bestMajor = major
-			bestMinor = minor
-			found = true
-		}
-	}
-
-	if !found {
-		return ""
-	}
-
-	return strconv.Itoa(bestMajor) + "." + strconv.Itoa(bestMinor)
+	return php.Oldest.String()
 }
 
 func parseMajorMinor(version string) (int, int, bool) {

@@ -26,11 +26,7 @@ func (r *Resolver) enclosingReturnType(lines []string, pos textpos.Position, fil
 			}
 		}
 	}
-	docType := ""
-	if d := parser.ParseDocBlock(doc); d != nil {
-		docType = d.Return.Type
-	}
-	raw := r.preferDocType(native, docType, nil, owner)
+	raw := r.preferDocType(native, parser.ParseDocBlock(doc).Return.Type, nil, owner)
 	if raw == "" {
 		return ResolvedType{}
 	}
@@ -93,7 +89,7 @@ func (r *Resolver) resolveForeachValueType(varPrefix string, lines []string, pos
 			iterableType = r.ExpressionType(iterableExpr, ExprContext{Lines: lines, Pos: pos, File: file})
 			if iterableType.IsEmpty() {
 				if funcName := extractFunctionCallName(iterableExpr); funcName != "" && r.Index != nil {
-					iterableType = r.FunctionTypeForCall(r.typedFunction(funcName, file), file, nil)
+					iterableType = r.FunctionTypeForCall(r.typedFunction(funcName, file, file.NamespaceAt(pos.Line, pos.Character)), file, nil)
 				}
 			}
 		}

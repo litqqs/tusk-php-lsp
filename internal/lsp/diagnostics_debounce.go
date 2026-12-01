@@ -3,6 +3,8 @@ package lsp
 import (
 	"sync"
 	"time"
+
+	"github.com/Tusk-PHP/lsp/internal/document"
 )
 
 // defaultDiagnosticsDelay is how long diagnostics wait after the last edit
@@ -48,13 +50,28 @@ func (s *Server) scheduleDiagnostics(uri string) {
 		}
 		delete(d.timers, uri)
 		d.mu.Unlock()
-		s.goSafe("diagnostics:"+uri, func() {
-			if doc, open := s.docs.Get(uri); open {
-				s.publishDiagnostics(doc)
-			}
-		})
+		if doc, open := s.docs.Get(uri); open {
+			s.publishDiagnosticsInBackground(doc)
+		}
 	})
 	d.timers[uri] = t
+}
+
+// publishDiagnosticsInBackground analyzes doc off the message loop as soon
+// as one of the diagSlots is free, so opening many documents at once, as a
+// restored session does, analyzes no more of them at a time than there are
+// processors. A snapshot that is no longer current by the time it gets a slot
+// is skipped, and publishDiagnostics drops the result if the document changed
+// or closed during the pass, so an edit that arrives first wins.
+func (s *Server) publishDiagnosticsInBackground(doc document.Snapshot) {
+	s.goSafe("diagnostics:"+doc.URI, func() {
+		s.diagSlots <- struct{}{}
+		defer func() { <-s.diagSlots }()
+		if !s.docs.Current(doc) {
+			return
+		}
+		s.publishDiagnostics(doc)
+	})
 }
 
 // cancelDiagnostics drops the pending diagnostics run of uri, if any.
