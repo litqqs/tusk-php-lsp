@@ -184,7 +184,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	if ws == nil {
 		return IndexedFiles{}
 	}
-	ws.indexUserStubs()
+
 	ws.logf("Indexing workspace: %s", ws.RootPath)
 
 	current := ws.current.Load()
@@ -265,11 +265,12 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	}
 
 	count := ws.projectFiles.finish()
+	ws.indexUserStubs(current.config.StubsPath)
 	ws.logf("Indexed %d PHP files", count)
 	return IndexedFiles{Count: count, Truncated: truncated}
 }
-func (ws *Bootstrapped) indexUserStubs() {
-	stubPath := ws.current.Load().config.StubsPath
+func (ws *Bootstrapped) indexUserStubs(stubPath string) {
+	//ws.logf("Indexing user stubs: %s", stubPath)
 	if stubPath == "" {
 		return
 	}
