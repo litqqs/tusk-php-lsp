@@ -86,9 +86,9 @@ func (s *Symbol) IsDeprecated() bool {
 
 // Attribute is a PHP 8 attribute on a symbol.
 type Attribute struct {
-	Name string   // as written
-	FQN  string   // what the name resolves to
-	Args []string // each argument as written
+	Name string // as written
+	FQN  string // what the name resolves to
+	Args parser.AttributeArgs
 }
 
 // Attribute returns the attribute with this fully qualified name, if it has one.
@@ -162,6 +162,7 @@ type Index struct {
 	optionalNamespaces   []string                   // lowercase prefixes of optional packages that aren't installed; see SetOptionalNamespaces
 	callForwards         map[string][]string        // class FQN → types it forwards unknown calls to; see SetCallForwards
 	scopeConventions     map[string]ScopeConvention // builder class FQN → how it finds its model's scopes; see SetScopeConventions
+	templateMappings     map[string]TemplateMapping
 	inheritanceMap       map[string]string
 	childrenMap          map[string][]string // lowercase parent FQN → direct subclass FQNs, the reverse of inheritanceMap
 	implementsMap        map[string][]string // class → interfaces it implements
@@ -356,15 +357,7 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 			if c.Extends != "" {
 				sym.Extends = resolve(c.Extends)
 			}
-			for _, prop := range c.Properties {
-				ps := &Symbol{Name: prop.Name, FQN: fqn + "::" + prop.Name, Kind: KindProperty, URI: uri,
-					Visibility: prop.Visibility, SetVisibility: prop.SetVisibility,
-					IsStatic: prop.IsStatic, Type: resolve(prop.Type.Name),
-					DocComment: qualifyDocTypes(prop.DocComment, uses), ParentFQN: fqn,
-					Hooks: append([]parser.PropertyHook(nil), prop.Hooks...),
-					Range: symRange(prop.StartLine, prop.StartCol, len(prop.Name))}
-				sym.Children = append(sym.Children, ps)
-			}
+			addProperties(uri, sym, c.Properties, resolve, uses)
 			addMethods(uri, sym, c.Methods, resolve, uses)
 			addVirtualMembers(uri, sym, resolve)
 			idx.addDeclarationLocked(uri, sym, SourceProject)
@@ -1584,40 +1577,7 @@ func resolveTypeName(name string, currentNs string, uses []parser.UseNode) strin
 	if phpBuiltinTypes[strings.ToLower(name)] {
 		return prefix + name
 	}
-	if strings.HasPrefix(name, "\\") {
-		return prefix + strings.TrimPrefix(name, "\\")
-	}
-	parts := strings.SplitN(name, "\\", 2)
-	for _, u := range uses {
-		if u.Alias == parts[0] {
-			if len(parts) > 1 {
-				return prefix + u.FullName + "\\" + parts[1]
-			}
-			return prefix + u.FullName
-		}
-	}
-	if currentNs != "" {
-		return prefix + currentNs + "\\" + name
-	}
-	return prefix + name
-}
-
-func splitTypeExpr(name string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(name); i++ {
-		// A DNF type's parentheses, as in (A&B)|null, only group its parts.
-		if name[i] == '|' || name[i] == '&' || name[i] == '(' || name[i] == ')' {
-			if i > start {
-				parts = append(parts, name[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(name) {
-		parts = append(parts, name[start:])
-	}
-	return parts
+	return prefix + parser.ResolveImportedName(name, currentNs, uses, "class")
 }
 
 func appendUnique(slice []string, item string) []string {

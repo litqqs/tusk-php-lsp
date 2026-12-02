@@ -120,10 +120,10 @@ func (r *Resolver) ExpressionTypeExpecting(expr string, expected *ResolvedType, 
 	return ResolvedType{}
 }
 
-// chainOrigin is the first part of a chain: $var, a class name, `new Foo(…)`
-// or a function call.
+// chainOrigin is the first part of a chain: $var, a class name, a constant,
+// `new Foo(…)` or a function call.
 type chainOrigin struct {
-	kind byte // '$' variable, 'c' class name, 'n' new, 'f' function call
+	kind byte // '$' variable, 'c' class name, 'k' constant, 'n' new, 'f' function call
 	text string
 	args string
 }
@@ -238,8 +238,10 @@ func parseChain(expr string) (steps []chainStep, origin chainOrigin, ok bool) {
 				return nil, origin, false
 			}
 			origin = chainOrigin{kind: 'f', text: name, args: args}
-		} else {
+		} else if strings.HasPrefix(expr[i:], "::") {
 			origin = chainOrigin{kind: 'c', text: name}
+		} else {
+			origin = chainOrigin{kind: 'k', text: name}
 		}
 	default:
 		return nil, origin, false
@@ -510,10 +512,7 @@ func (r *Resolver) NewExpressionType(className, args string, ctx ExprContext) Re
 		return ResolvedType{FQN: fqn}
 	}
 	params := r.paramPatterns(ctor, parser.ParseDocBlock(ctor.DocComment))
-	names := templateNames(tmpls, ctor.Templates)
-	bound := r.bindCallTemplates(params, r.CallSiteFor(args, ctx), names, nil, ctor.ParentFQN, ctx.File)
-	r.dropOutOfBound(bound, tmpls, fqn, ctx.File)
-	r.dropOutOfBound(bound, ctor.Templates, ctor.ParentFQN, ctx.File)
+	bound := r.bindCallTemplates(params, r.CallSiteFor(args, ctx), nil, ctor.ParentFQN, ctx.File, templateGroup{tmpls, fqn}, templateGroup{ctor.Templates, ctor.ParentFQN})
 	if len(bound) == 0 {
 		// A constructor without types for its templates, given an array: its
 		// keys and values are the class's arguments, in order.
@@ -575,7 +574,7 @@ func (r *Resolver) arrayLiteralType(literal string, ctx ExprContext) ResolvedTyp
 				return rt
 			}
 			key := strings.Trim(strings.TrimSpace(v[:arrow]), `'"`)
-			vt := r.ExpressionType(strings.TrimSpace(v[arrow+2:]), ctx)
+			vt := r.ExpressionType(strings.TrimSpace(v[arrow+2:]), ctx).generalized()
 			if vt.IsEmpty() {
 				vt = ResolvedType{FQN: "mixed"}
 			}
@@ -598,7 +597,7 @@ func (r *Resolver) arrayLiteralType(literal string, ctx ExprContext) ResolvedTyp
 			}
 			return rt
 		}
-		vt := r.ExpressionType(v, ctx)
+		vt := r.ExpressionType(v, ctx).generalized()
 		if vt.IsEmpty() {
 			return rt
 		}

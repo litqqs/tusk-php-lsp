@@ -29,6 +29,8 @@ type ClientOptions struct {
 	PHPManualOpenOnDefinition *bool                       `json:"phpManualOpenOnDefinition,omitempty"`
 	Composer                  *ComposerClientOptions      `json:"composer,omitempty"`
 	Introspection             *IntrospectionClientOptions `json:"introspection,omitempty"`
+
+	StubsPath string `json:"stubsPath,omitempty"`
 }
 
 // ComposerClientOptions mirrors ComposerConfig but uses pointers so

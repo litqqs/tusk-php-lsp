@@ -174,7 +174,6 @@ type Config struct {
 	// MaxIndexFiles caps how many workspace PHP files are indexed; 0 means no
 	// limit (the native default). Composer dependencies aren't counted.
 	MaxIndexFiles             int                 `json:"maxIndexFiles"`
-	StubsPath                 string              `json:"stubsPath"`
 	LogLevel                  string              `json:"logLevel"`
 	LogFile                   string              `json:"logFile"`
 	InlayHints                InlayHintsConfig    `json:"inlayHints"`
@@ -185,6 +184,8 @@ type Config struct {
 	DB                        DBConfig            `json:"db,omitempty"`
 	AI                        AIConfig            `json:"ai,omitempty"`
 	Introspection             IntrospectionConfig `json:"introspection,omitempty"`
+
+	StubsPath string `json:"stubsPath,omitempty"`
 }
 
 // SetDiagnosticRulesJSON parses a JSON object of rule code → severity value
@@ -463,6 +464,10 @@ func (c *Config) mergeClientOptions(opts *ClientOptions) {
 		if opts.Introspection.Verbosity != nil {
 			c.Introspection.Verbosity = *opts.Introspection.Verbosity
 		}
+	}
+
+	if opts.StubsPath != "" {
+		c.StubsPath = opts.StubsPath
 	}
 }
 
