@@ -184,7 +184,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	if ws == nil {
 		return IndexedFiles{}
 	}
-
+	ws.indexUserStubs()
 	ws.logf("Indexing workspace: %s", ws.RootPath)
 
 	current := ws.current.Load()
@@ -268,7 +268,21 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	ws.logf("Indexed %d PHP files", count)
 	return IndexedFiles{Count: count, Truncated: truncated}
 }
-
+func (ws *Bootstrapped) indexUserStubs() {
+	stubPath := ws.current.Load().config.StubsPath
+	if stubPath == "" {
+		return
+	}
+	_ = filepath.Walk(stubPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !IsPHPSource(path) {
+			return nil
+		}
+		if content, err := os.ReadFile(path); err == nil {
+			ws.Index.IndexFileWithSource("builtin:///stubs/"+filepath.ToSlash(path[len(stubPath):]), string(content), symbols.SourceBuiltin)
+		}
+		return nil
+	})
+}
 func (ws *Bootstrapped) WalkSources(dir string, visit func(path string, info fs.FileInfo) error) {
 	walkSources(ws.RootPath, dir, ws.current.Load().exclude, visit)
 }
