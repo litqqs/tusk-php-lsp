@@ -62,7 +62,8 @@ Zed-specific Tusk PHP settings can be passed through `lsp.tusk-php`:
         "pintPath": "",
         "pintConfig": "",
         "maxIndexFiles": 0,
-        "excludePaths": ["vendor", "node_modules", ".git", "storage", "var/cache"]
+        "excludePaths": ["vendor", "node_modules", ".git", "storage", "var/cache"],
+        "stubsPath":""
       }
     }
   }
