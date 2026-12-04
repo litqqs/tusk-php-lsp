@@ -19,7 +19,7 @@ Back to the [README](../README.md).
 | `tuskPhpLsp.excludePaths` | `["vendor", "node_modules", ".git", "storage", "var/cache"]` | Directories to skip when indexing. An entry without a `/` matches a directory of that name anywhere in the workspace (`vendor`); an entry with one matches the directory at that path from the workspace root (`var/cache`, not `src/var/cache`). A leading `/` or `./` anchors an entry to the workspace root (`/build` skips the `build` directory at the root, not `src/build`); a trailing `/` is ignored. Composer dependencies are read from Composer's autoloader either way. |
 | `tuskPhpLsp.phpManual.locale` | `""` | Locale for php.net manual links (`en`, `de`, `es`, `fr`, `it`, `ja`, `pt_BR`, `ru`, `tr`, `zh`). Empty = English. |
 | `tuskPhpLsp.phpManual.openOnDefinition` | `false` | Cmd+Click on a built-in opens its php.net page in your browser. |
-| `tuskPhpLsp.stubsPath` | `""` | Path to stubs files |
+| `tuskPhpLsp.stubsPath` | `""` | Path to stubs files. |
 
 ## Project Configuration
 
