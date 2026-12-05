@@ -190,6 +190,10 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if strings.Contains(trimmed, "#[") && !strings.Contains(trimmed, "]") {
 		return sanitizeCompletions(p.completeAttribute(attributeNamePrefix(trimmed), source, rk, file))
 	}
+	if strings.HasSuffix(trimmed, "$_SERVER[") {
+		return sanitizeCompletions(p.completeServerValues())
+	}
+
 	words := strings.Fields(trimmed)
 	if len(words) >= 1 && (words[len(words)-1] == "new" || (len(words) >= 2 && words[len(words)-2] == "new")) {
 		return sanitizeCompletions(p.completeNew(prefix, source, rk, file))
@@ -739,6 +743,21 @@ func (p *Provider) completeAttribute(prefix, source string, rk nameRanker, file 
 			item.AdditionalTextEdits = edits
 			items = append(items, item)
 		}
+	}
+	return items
+}
+
+func (p *Provider) completeServerValues() []protocol.CompletionItem {
+	attrs := []string{
+		"PHP_SELF", "GATEWAY_INTERFACE", "SERVER_ADDR", "SERVER_NAME", "SERVER_SOFTWARE", "SERVER_PROTOCOL", "REQUEST_METHOD",
+		"REQUEST_TIME", "REQUEST_TIME_FLOAT", "QUERY_STRING", "DOCUMENT_ROOT", "HTTPS", "REMOTE_ADDR", "REMOTE_HOST",
+		"REMOTE_PORT", "REMOTE_USER", "REDIRECT_REMOTE_USER", "SCRIPT_FILENAME", "SERVER_ADMIN", "SERVER_PORT", "SERVER_SIGNATURE",
+		"PATH_TRANSLATED", "SCRIPT_NAME", "REQUEST_URI", "PHP_AUTH_DIGEST", "PHP_AUTH_USER", "PHP_AUTH_PW", "AUTH_TYPE", "PATH_INFO",
+		"ORIG_PATH_INFO", "PATH_INFO",
+	}
+	var items []protocol.CompletionItem
+	for _, a := range attrs {
+		items = append(items, protocol.CompletionItem{Label: a, Kind: protocol.CompletionItemKindText, InsertText: "'" + a + "'", Detail: a})
 	}
 	return items
 }
