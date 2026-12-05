@@ -216,6 +216,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 				if err == nil {
 					names, _ := d.Readdirnames(-1)
 					d.Close()
+					ws.logf("Indexing symlink directory: %s", path)
 					for _, name := range names {
 						_ = filepath.Walk(filepath.Join(path, name), fn)
 					}

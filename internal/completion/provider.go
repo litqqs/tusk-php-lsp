@@ -748,15 +748,15 @@ func (p *Provider) completeAttribute(prefix, source string, rk nameRanker, file 
 }
 
 func (p *Provider) completeServerValues() []protocol.CompletionItem {
-	attrs := []string{
-		"PHP_SELF", "GATEWAY_INTERFACE", "SERVER_ADDR", "SERVER_NAME", "SERVER_SOFTWARE", "SERVER_PROTOCOL", "REQUEST_METHOD",
+	values := []string{
+		"PHP_SELF", "GATEWAY_INTERFACE", "SERVER_ADDR", "SERVER_NAME", "SERVER_SOFTWARE", "SERVER_PROTOCOL",
 		"REQUEST_TIME", "REQUEST_TIME_FLOAT", "QUERY_STRING", "DOCUMENT_ROOT", "HTTPS", "REMOTE_ADDR", "REMOTE_HOST",
-		"REMOTE_PORT", "REMOTE_USER", "REDIRECT_REMOTE_USER", "SCRIPT_FILENAME", "SERVER_ADMIN", "SERVER_PORT", "SERVER_SIGNATURE",
-		"PATH_TRANSLATED", "SCRIPT_NAME", "REQUEST_URI", "PHP_AUTH_DIGEST", "PHP_AUTH_USER", "PHP_AUTH_PW", "AUTH_TYPE", "PATH_INFO",
-		"ORIG_PATH_INFO", "PATH_INFO",
+		"REMOTE_PORT", "REMOTE_USER", "REDIRECT_REMOTE_USER", "SCRIPT_FILENAME", "SERVER_ADMIN", "SERVER_PORT",
+		"SERVER_SIGNATURE", "PATH_TRANSLATED", "SCRIPT_NAME", "REQUEST_URI", "PHP_AUTH_DIGEST", "PHP_AUTH_USER",
+		"PHP_AUTH_PW", "AUTH_TYPE", "PATH_INFO", "ORIG_PATH_INFO", "PATH_INFO", "REQUEST_METHOD",
 	}
 	var items []protocol.CompletionItem
-	for _, a := range attrs {
+	for _, a := range values {
 		items = append(items, protocol.CompletionItem{Label: a, Kind: protocol.CompletionItemKindText, InsertText: "'" + a + "'", Detail: a})
 	}
 	return items
