@@ -330,6 +330,8 @@ func (p *Provider) formatHover(sym *symbols.Symbol) string {
 	// === 5. Extended docblock details ===
 	sb.WriteString(p.formatDocBlockDetails(doc))
 
+	sb.WriteString(p.formatManual(sym)) // php manual
+
 	// === 6. Test coverage ===
 	sb.WriteString(p.formatCoverage(sym))
 

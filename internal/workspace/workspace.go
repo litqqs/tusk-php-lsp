@@ -269,17 +269,26 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	ws.logf("Indexed %d PHP files", count)
 	return IndexedFiles{Count: count, Truncated: truncated}
 }
-func (ws *Bootstrapped) indexUserStubs(stubPath string) {
-	//ws.logf("Indexing user stubs: %s", stubPath)
-	if stubPath == "" {
+func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
+	if stubsPath == "" {
+		dir, err := os.Executable()
+		if err != nil {
+			ws.logf("Failed to get executable path: %v", err)
+			return
+		}
+		stubsPath = filepath.Join(filepath.Dir(dir), "stubs")
+	}
+	ws.logf("Indexing user stubs: %s", stubsPath)
+	if _, err := os.Stat(stubsPath); os.IsNotExist(err) {
+		ws.logf("User stubs path does not exist: %s", stubsPath)
 		return
 	}
-	_ = filepath.Walk(stubPath, func(path string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(stubsPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() || !IsPHPSource(path) {
 			return nil
 		}
 		if content, err := os.ReadFile(path); err == nil {
-			ws.Index.IndexFileWithSource("builtin:///stubs/"+filepath.ToSlash(path[len(stubPath):]), string(content), symbols.SourceBuiltin)
+			ws.Index.IndexFileWithSource("builtin:///stubs/"+filepath.ToSlash(path[len(stubsPath):]), string(content), symbols.SourceBuiltin)
 		}
 		return nil
 	})
