@@ -23,6 +23,10 @@ var (
 const manualDbPath = "php-lsp-manual.db"
 
 func init() {
+	prepareDatabase()
+}
+
+func prepareDatabase() {
 	path, _ := os.Executable()
 	fullpath := filepath.Join(filepath.Dir(path), manualDbPath)
 	if _, err := os.Stat(fullpath); err != nil {
