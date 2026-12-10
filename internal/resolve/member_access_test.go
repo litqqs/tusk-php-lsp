@@ -73,8 +73,8 @@ func TestFindAccessedMemberMatchesTheKindTheAccessNames(t *testing.T) {
 func TestStaticAccessTypesTheConstantOrTheProperty(t *testing.T) {
 	r, file := memberAccessResolver()
 	for expr, want := range map[string]string{`Room::SIZE`: "int", `Room::$SIZE`: `App\Box`} {
-		if got := r.ExpressionType(expr, ExprContext{File: file}).FullString(); got != want {
-			t.Errorf("ExpressionType(%s) = %q, want %q", expr, got, want)
+		if got := r.exprType(expr, ExprContext{File: file}).FullString(); got != want {
+			t.Errorf("exprType(%s) = %q, want %q", expr, got, want)
 		}
 	}
 }
@@ -188,10 +188,62 @@ class Extra {
 	if m, owner := r.FindMemberOn(room, "ONLY", ConstantAccess); m != nil {
 		t.Errorf("Room::ONLY names a constant of Room, and a mixin can't provide one: got %+v on %s", m, owner.FQN)
 	}
-	if got := r.ExpressionType(`Room::ONLY`, ExprContext{File: file}); !got.IsEmpty() {
+	if got := r.exprType(`Room::ONLY`, ExprContext{File: file}); !got.IsEmpty() {
 		t.Errorf("Room::ONLY isn't typed from the mixin's constant, got %q", got.FullString())
 	}
 	if m, owner := r.FindMemberOn(room, "box", CallAccess); m == nil || owner.FQN != `App\Extra` {
 		t.Errorf("a call still reaches the mixin's method: got %+v on %s", m, owner.FQN)
+	}
+}
+
+func TestAFetchReachesAMethodOnlyByItsExactName(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.IndexFile("file:///room.php", `<?php
+namespace App;
+class Extra { public $AREA; }
+/** @mixin Extra */
+class Room {
+    public function area() {}
+    public function posts() {}
+}
+`)
+	r := NewResolver(idx)
+	room := ResolvedType{FQN: `App\Room`}
+	for _, c := range []struct {
+		name   string
+		access MemberAccess
+		want   string
+	}{
+		{"posts", PropertyAccess, `App\Room::posts`},
+		{"POSTS", PropertyAccess, ""},
+		{"AREA", PropertyAccess, `App\Extra::$AREA`},
+		{"AREA", CallAccess, `App\Room::area`},
+	} {
+		got := ""
+		if m := r.AccessedMemberOn(room, c.name, c.access); m != nil {
+			got = m.FQN
+		}
+		if got != c.want {
+			t.Errorf("AccessedMemberOn(Room, %s, %v) = %q, want %q", c.name, c.access, got, c.want)
+		}
+	}
+}
+
+func TestABuiltinInterfaceMethodKeepsItsGenericTypeOverTheNativeOne(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.RegisterBuiltins()
+	idx.IndexFile("file:///a.php", `<?php
+class Box {}
+/** @implements \ArrayAccess<int, Box> */
+abstract class Shelf implements \ArrayAccess {}
+/** @implements \Iterator<string, Box> */
+abstract class Belt implements \Iterator {}
+`)
+	r := NewResolver(idx)
+	if got := r.OffsetType(ResolvedType{FQN: "Shelf"}, "1").FQN; got != "Box" {
+		t.Errorf("$shelf[1] is %q, want Box", got)
+	}
+	if k, v, ok := r.IterableTypes(ResolvedType{FQN: "Belt"}); !ok || k.FQN != "string" || v.FQN != "Box" {
+		t.Errorf("iterating a Belt gives %s => %s (%v), want string => Box", k.FQN, v.FQN, ok)
 	}
 }

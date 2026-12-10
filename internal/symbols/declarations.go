@@ -4,7 +4,7 @@ import "github.com/Tusk-PHP/lsp/internal/parser"
 
 func fileDeclarations(uri string, file *parser.FileNode) []*Symbol {
 	decls := make([]*Symbol, 0, len(file.Classes)+len(file.AnonymousClasses)+len(file.Interfaces)+
-		len(file.Traits)+len(file.Enums)+len(file.Constants)+len(file.Functions))
+		len(file.Traits)+len(file.Enums)+len(file.Constants)+len(file.Defines)+len(file.Functions))
 	for i := range file.Classes {
 		decls = append(decls, classSymbol(uri, &file.Classes[i]))
 	}
@@ -21,6 +21,7 @@ func fileDeclarations(uri string, file *parser.FileNode) []*Symbol {
 		decls = append(decls, enumSymbol(uri, &file.Enums[i]))
 	}
 	decls = appendGlobalConstants(decls, uri, file.Constants)
+	decls = appendGlobalConstants(decls, uri, file.Defines)
 	for i := range file.Functions {
 		decls = append(decls, FunctionSymbol(uri, &file.Functions[i]))
 	}
@@ -96,46 +97,45 @@ func enumSymbol(uri string, en *parser.EnumNode) *Symbol {
 // file, with its names resolved against that file's namespace and imports.
 func FunctionSymbol(uri string, fn *parser.FunctionNode) *Symbol {
 	resolve := namespaceResolver(fn.Namespace)
-	sym := &Symbol{Name: fn.Name, FQN: fn.FullName, Kind: KindFunction, URI: uri, ReturnType: resolve(fn.ReturnType.Name),
+	sym := &Symbol{Name: fn.Name, FQN: fn.FullName, Kind: KindFunction, URI: uri, ReturnType: resolve(fn.ReturnType.Name), ReturnsByRef: fn.ByRef,
 		Attributes: indexAttributes(fn.Attributes, resolve),
 		DocComment: qualifyDocTypes(fn.DocComment, fn.Namespace.Uses), Range: symRange(fn.StartLine, fn.StartCol, len(fn.Name))}
 	sym.Templates = docTemplates(sym.DocComment, resolve)
-	if len(fn.Params) > 0 {
-		sym.Params = make([]ParamInfo, 0, len(fn.Params))
-	}
-	for _, p := range fn.Params {
-		sym.Params = append(sym.Params, ParamInfo{Name: p.Name, Type: resolve(p.Type.Name), DefaultValue: p.DefaultValue, IsVariadic: p.IsVariadic, IsReference: p.IsReference})
-	}
+	sym.Params = paramInfos(fn.Params, resolve)
 	return sym
+}
+
+func paramInfos(params []parser.ParamNode, resolve func(string) string) []ParamInfo {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]ParamInfo, len(params))
+	for i, p := range params {
+		out[i] = ParamInfo{Name: p.Name, Type: resolve(p.Type.Name), DefaultValue: p.DefaultValue, DefaultType: p.DefaultType, IsVariadic: p.IsVariadic, IsReference: p.IsReference}
+	}
+	return out
 }
 
 func addMethods(uri string, parent *Symbol, methods []parser.MethodNode, resolve func(string) string, uses []parser.UseNode) {
 	for _, m := range methods {
 		ms := &Symbol{
-			Name:       m.Name,
-			FQN:        parent.FQN + "::" + m.Name,
-			Kind:       KindMethod,
-			Attributes: indexAttributes(m.Attributes, resolve),
-			URI:        uri,
-			Visibility: m.Visibility,
-			IsStatic:   m.IsStatic,
-			IsAbstract: m.IsAbstract,
-			IsFinal:    m.IsFinal,
-			ReturnType: resolve(m.ReturnType.Name),
-			DocComment: qualifyDocTypes(m.DocComment, uses),
-			ParentFQN:  parent.FQN,
-			Range:      symRange(m.StartLine, m.StartCol, len(m.Name)),
+			Name:         m.Name,
+			FQN:          parent.FQN + "::" + m.Name,
+			Kind:         KindMethod,
+			Attributes:   indexAttributes(m.Attributes, resolve),
+			URI:          uri,
+			Visibility:   m.Visibility,
+			IsStatic:     m.IsStatic,
+			IsAbstract:   m.IsAbstract,
+			IsFinal:      m.IsFinal,
+			ReturnsByRef: m.ByRef,
+			ReturnType:   resolve(m.ReturnType.Name),
+			DocComment:   qualifyDocTypes(m.DocComment, uses),
+			ParentFQN:    parent.FQN,
+			Range:        symRange(m.StartLine, m.StartCol, len(m.Name)),
 		}
 		ms.Templates = docTemplates(ms.DocComment, resolve)
-		for _, p := range m.Params {
-			ms.Params = append(ms.Params, ParamInfo{
-				Name:         p.Name,
-				Type:         resolve(p.Type.Name),
-				DefaultValue: p.DefaultValue,
-				IsVariadic:   p.IsVariadic,
-				IsReference:  p.IsReference,
-			})
-		}
+		ms.Params = paramInfos(m.Params, resolve)
 		parent.Children = append(parent.Children, ms)
 	}
 }
@@ -183,6 +183,7 @@ func addVirtualMembers(uri string, parent *Symbol, resolve func(string) string) 
 	indexTypeAliases(parent, doc, resolve)
 	parent.Templates = templateParams(doc, resolve)
 	parent.Supertypes = supertypes(doc, resolve)
+	templates := templateNames(parent.Templates)
 
 	for _, prop := range doc.Properties {
 		if prop.Name == "" {
@@ -195,7 +196,7 @@ func addVirtualMembers(uri string, parent *Symbol, resolve func(string) string) 
 			Kind:       KindProperty,
 			URI:        uri,
 			Visibility: "public",
-			Type:       resolve(prop.Type),
+			Type:       resolveDocTypeString(prop.Type, resolve, templates),
 			ParentFQN:  fqn,
 			IsVirtual:  true,
 			DocComment: prop.Description,
@@ -203,24 +204,6 @@ func addVirtualMembers(uri string, parent *Symbol, resolve func(string) string) 
 	}
 
 	for _, method := range doc.Methods {
-		if method.Name == "" {
-			continue
-		}
-		ms := &Symbol{
-			Name:       method.Name,
-			FQN:        fqn + "::" + method.Name,
-			Kind:       KindMethod,
-			URI:        uri,
-			Visibility: "public",
-			ReturnType: resolve(method.ReturnType),
-			ParentFQN:  fqn,
-			IsVirtual:  true,
-			IsStatic:   method.IsStatic,
-			DocComment: method.Description,
-		}
-		if method.Params != "" {
-			ms.Params = parseDocMethodParams(method.Params, resolve)
-		}
-		parent.Children = append(parent.Children, ms)
+		parent.Children = append(parent.Children, docMethodSymbol(fqn, uri, method, resolve, templates))
 	}
 }

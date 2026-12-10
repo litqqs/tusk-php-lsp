@@ -96,7 +96,7 @@ abstract class Base extends \Parent\Base implements A, B {
 	}
 	if want := []ParamNode{
 		{Name: "$id", Type: TypeNode{"int|string"}, DefaultValue: "self::ONE"},
-		{Name: "$out", Type: TypeNode{"?array"}, DefaultValue: "null", IsReference: true},
+		{Name: "$out", Type: TypeNode{"?array"}, DefaultValue: "null", DefaultType: "null", IsReference: true},
 		{Name: "$rest", Type: TypeNode{"Foo"}, IsVariadic: true},
 	}; !reflect.DeepEqual(make.Params, want) {
 		t.Errorf("params: %+v", make.Params)
@@ -222,6 +222,12 @@ func TestFileNodeSkipsWhatHasNoName(t *testing.T) {
 		"<?php class K { const = 2; }",
 		"<?php enum E { case; }",
 		"<?php class K { public int ; }",
+		"<?php class {}",
+		"<?php final class extends B {}",
+		"<?php interface {}",
+		"<?php trait {}",
+		"<?php class K { public function () {} }",
+		"<?php interface I { function (); }",
 	} {
 		file := ParseFile(src, token.Latest)
 		if len(file.Errors) == 0 {
@@ -231,6 +237,13 @@ func TestFileNodeSkipsWhatHasNoName(t *testing.T) {
 		if strings.Contains(summary, "Name: ") {
 			t.Errorf("%q: a nameless entry was kept: %s", src, summary)
 		}
+	}
+}
+
+func TestFileNodeVisitsInsideANamelessClass(t *testing.T) {
+	file := ParseFile("<?php class { function m() { return new class extends B {}; } }", token.Latest)
+	if len(file.Classes) != 0 || len(file.AnonymousClasses) != 1 || file.AnonymousClasses[0].Extends != "B" {
+		t.Errorf("classes: %+v, anonymous: %+v", file.Classes, file.AnonymousClasses)
 	}
 }
 

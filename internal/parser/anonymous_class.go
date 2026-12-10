@@ -1,10 +1,6 @@
 package parser
 
-import (
-	"hash/fnv"
-	"strconv"
-	"strings"
-)
+import "strings"
 
 // AnonymousClassName is the name PHP gives every anonymous class, and the Name
 // of each one the parser reads.
@@ -39,100 +35,16 @@ func (f *FileNode) AnonymousClassAt(line, character int) *ClassNode {
 	return best
 }
 
-// parseAnonymousClasses reads each `new class (...) extends ... implements ...
-// { ... }` in the file, including those in function bodies and inside other
-// anonymous classes. Their FullName is unique to the file and line, so they can
-// be indexed without colliding, but no one can write it: they're never offered
-// by name.
-func (p *structParser) parseAnonymousClasses() {
-	var fileHash string
-	for i := 0; i < len(p.tokens); i++ {
-		if p.tokens[i].Kind != TokenNew {
-			continue
-		}
-		p.namespace = namespaceAt(p.result.Namespaces, p.tokens[i].Line, p.tokens[i].Column)
-		j := p.nextCode(i + 1)
-		isReadonly := false
-		if j < len(p.tokens) && p.tokens[j].Kind == TokenReadonly {
-			isReadonly = true
-			j = p.nextCode(j + 1)
-		}
-		if j >= len(p.tokens) || p.tokens[j].Kind != TokenClass {
-			continue
-		}
-		if fileHash == "" {
-			h := fnv.New32a()
-			for _, line := range p.result.Lines {
-				h.Write([]byte(line))
-				h.Write([]byte{'\n'})
-			}
-			fileHash = strconv.FormatUint(uint64(h.Sum32()), 36)
-		}
-		cls := ClassDef{Namespace: p.namespace, Name: AnonymousClassName, Line: p.tokens[j].Line, IsReadonly: isReadonly}
-		name := AnonymousClassName + "@" + strconv.Itoa(cls.Line+1) + "@" + fileHash
-		cls.FullName = p.qualify(name)
-		p.pos = j + 1
-		if p.peek().Kind == TokenOpenParen {
-			p.skipParens()
-		}
-		if p.peek().Kind == TokenExtends {
-			p.advance()
-			cls.Extends = p.readTypeName()
-		}
-		if p.peek().Kind == TokenImplements {
-			p.advance()
-			for {
-				name := p.readTypeName()
-				if name == "" {
-					break
-				}
-				cls.Implements = append(cls.Implements, name)
-				if p.peek().Kind != TokenComma {
-					break
-				}
-				p.advance()
-			}
-		}
-		open, ok := p.expect(TokenOpenBrace)
-		if !ok {
-			continue
-		}
-		cls.BodyLine, cls.BodyCol = open.Line, open.Column
-		cls.Methods, cls.Properties, cls.Constants, cls.Traits, cls.TraitUseDoc, cls.TraitRules = p.parseClassBodyWithTraitUses()
-		if cls.IsReadonly {
-			for k := range cls.Properties {
-				cls.Properties[k].IsReadonly = true
-			}
-		}
-		// The closing brace's line: what follows may be far below.
-		if p.pos > 0 {
-			cls.EndLine = p.tokens[p.pos-1].Line
-		}
-		p.result.AnonymousClasses = append(p.result.AnonymousClasses, cls)
+// AnonymousClassNameAt returns the full name of the anonymous class whose
+// `class` keyword is at the position, or "" when none is.
+func (f *FileNode) AnonymousClassNameAt(line, character int) string {
+	if f == nil {
+		return ""
 	}
-}
-
-// nextCode returns the index of the first token at or after i that isn't a
-// comment.
-func (p *structParser) nextCode(i int) int {
-	for i < len(p.tokens) && (p.tokens[i].Kind == TokenComment || p.tokens[i].Kind == TokenDocComment) {
-		i++
-	}
-	return i
-}
-
-// skipParens skips a balanced parenthesised group starting at the current `(`.
-func (p *structParser) skipParens() {
-	depth := 0
-	for p.peek().Kind != TokenEOF {
-		switch p.advance().Kind {
-		case TokenOpenParen:
-			depth++
-		case TokenCloseParen:
-			depth--
-			if depth == 0 {
-				return
-			}
+	for _, c := range f.AnonymousClasses {
+		if c.StartLine == line && c.StartCol == character {
+			return c.FullName
 		}
 	}
+	return ""
 }

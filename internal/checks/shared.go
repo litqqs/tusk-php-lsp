@@ -5,8 +5,10 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 // Shared holds what several rules run over the same file would each work
@@ -14,45 +16,62 @@ import (
 // version of a file and give it to each rule; a rule without one parses the
 // file itself.
 type Shared struct {
-	source      string
-	result      *parser.ParseResult
-	parsed      bool
-	significant []parser.Token
-	syntax      *fileSyntax
-	file        *parser.FileNode
+	syntax *fileSyntax
+	file   *parser.FileNode
+
+	lexedSource string
+	lexed       []lexer.Token
+	code        *fileCodeTokens
 }
 
-// parse returns the parse of source, done once per Shared and source. The
-// result is shared between rules: read it, don't change it.
-func (s *Shared) parse(source string) *parser.ParseResult {
+// lex returns the new lexer's tokens of source, all of them, worked out once
+// per Shared and source. Read them, don't change them.
+func (s *Shared) lex(source string) []lexer.Token {
 	if s == nil {
-		return parser.New().Parse(source)
+		return lexer.Lex(source, token.Latest)
 	}
-	if !s.parsed || s.source != source {
-		s.source, s.result, s.parsed = source, parser.New().Parse(source), true
-		s.significant = nil
+	if s.lexed == nil || s.lexedSource != source {
+		s.lexedSource, s.lexed = source, lexer.Lex(source, token.Latest)
 	}
-	return s.result
+	return s.lexed
 }
 
-func (s *Shared) tokens(source string) []parser.Token {
-	if s == nil || !s.parsed || s.source != source {
-		return parser.Tokenize(source)
-	}
-	return s.result.Tokens
+// fileCodeTokens are a file's tokens as the variable rules read them, with
+// the positions they are reported at.
+type fileCodeTokens struct {
+	codeTokens
+	lines ast.Lines
 }
 
-// significantTokens returns the tokens of source without comments, worked out
-// once per Shared and source. Read them, don't change them.
-func (s *Shared) significantTokens(source string) []parser.Token {
+func (c *fileCodeTokens) position(i int) textpos.Position {
+	line, col := c.lines.Position(c.at(i).Start)
+	return textpos.Position{Line: line, Character: col}
+}
+
+// codeTokens returns the code tokens of source, worked out once per Shared
+// and source: no comments or whitespace, a string or heredoc as one token,
+// and a source without an open tag read as PHP throughout, as the scope
+// collector reads it. Read them, don't change them.
+func (s *Shared) codeTokens(source string) *fileCodeTokens {
+	if s != nil && s.code != nil && s.code.src == source {
+		return s.code
+	}
+	all := s.lex(source)
+	if len(all) == 1 && all[0].Kind == token.InlineHTML {
+		all = lexer.LexCode(source, token.Latest)
+	}
+	code := &fileCodeTokens{codeTokens: codeTokens{source, lexer.WholeLiterals(lexer.Significant(all))}}
 	if s == nil {
-		return parser.SignificantTokens(parser.Tokenize(source))
+		code.lines = ast.NewLines(source)
+		return code
 	}
-	result := s.parse(source)
-	if s.significant == nil {
-		s.significant = parser.SignificantTokens(result.Tokens)
+	if s.syntax != nil && s.syntax.src == source {
+		code.lines = s.syntax.lines
+	} else {
+		code.lines = ast.NewLines(source)
 	}
-	return s.significant
+	s.code = code
+	return code
 }
 
 // ParseFile parses source within grammars into the declarations the rules
@@ -152,8 +171,6 @@ func (f *fileSyntax) memberOperator(owner, name ast.Node) uint32 {
 			i = end - uint32(len(after))
 		case rest[0] == ')':
 			i++
-		case rest[0] == '?':
-			return i + 1
 		default:
 			return i
 		}

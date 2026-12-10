@@ -83,9 +83,9 @@ func TestHighlightsOfAMethodAreOnlyThatMethod(t *testing.T) {
 
 func TestHighlightsOfAPropertyAreItsDeclarationAndAccesses(t *testing.T) {
 	got := highlightsOf(t, "$area = 0.0", 0)
-	want := []highlightAt{{4, 18, write}, {7, 22, read}}
+	want := []highlightAt{{4, 18, write}, {7, 22, read}, {13, 32, read}}
 	if !slices.Equal(got, want) {
-		t.Errorf("the property's declaration and $this->area, never the local $area, the method or the string:\n got %v\nwant %v", got, want)
+		t.Errorf("the property's declaration and $this->area, in code and in the string, never the local $area or the method:\n got %v\nwant %v", got, want)
 	}
 }
 
@@ -160,5 +160,27 @@ func TestHighlightsNeedANameUnderTheCursor(t *testing.T) {
 		if got := a.GetDocumentHighlights("file:///rooms.php", highlightRooms, pos); got != nil {
 			t.Errorf("at %v there is no name to highlight, got %v", pos, got)
 		}
+	}
+}
+
+func BenchmarkClassHighlights(b *testing.B) {
+	var src strings.Builder
+	src.WriteString("<?php\nnamespace App\\Services;\n\nuse App\\Models\\User;\n\nclass Service\n{\n")
+	for i := range 500 {
+		fmt.Fprintf(&src, "    public function run%d(User $user): User\n    {\n        return new User();\n    }\n\n", i)
+	}
+	src.WriteString("}\n")
+	source := src.String()
+	a, _ := setupRenameAnalyzer(map[string]string{
+		"file:///app/Models/User.php":      "<?php\nnamespace App\\Models;\nclass User {}\n",
+		"file:///app/Services/Service.php": source,
+	})
+	pos := protocol.Position{Line: 3, Character: 18}
+	if got := len(a.GetDocumentHighlights("file:///app/Services/Service.php", source, pos)); got != 1+500*3 {
+		b.Fatalf("highlights = %d", got)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		a.GetDocumentHighlights("file:///app/Services/Service.php", source, pos)
 	}
 }

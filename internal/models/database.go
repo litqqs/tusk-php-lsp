@@ -3,7 +3,6 @@ package models
 import (
 	"fmt"
 	"log"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -188,7 +187,7 @@ func ScanSchema(rootPath, framework string, cfg *config.Config, logger *log.Logg
 			return schema, nil
 		}
 		if logger != nil {
-			logger.Printf("Database connection failed (will use fallback sources): %v", err)
+			logger.Printf("Live database schema not read (%v); using the fallback sources", err)
 		}
 		if mode == "live" {
 			base.Caveat = "live database unavailable"
@@ -264,19 +263,18 @@ func injectLaravelSchemaProperties(index *symbols.Index, schema *Schema) {
 func injectSymfonySchemaProperties(index *symbols.Index, schema *Schema, rootPath string) {
 	uris := index.GetAllFileURIs()
 	for _, uri := range uris {
-		path := symbols.URIToPath(uri)
-		content, err := readFileQuick(path)
+		content, err := symbols.ReadURIText(uri)
 		if err != nil {
 			continue
 		}
-		injectDoctrineSchemaSource(index, schema, content)
+		injectDoctrineSchemaSource(index, schema, uri, content)
 	}
 }
 
 // injectDoctrineSchemaSource adds the schema's columns to the Doctrine
 // entities declared in source, one file's text.
-func injectDoctrineSchemaSource(index *symbols.Index, schema *Schema, content string) {
-	for _, entity := range doctrineEntitiesIn(content, index.Grammars()) {
+func injectDoctrineSchemaSource(index *symbols.Index, schema *Schema, uri, content string) {
+	for _, entity := range doctrineEntitiesIn(content, index.GrammarOf(uri)) {
 		sym := index.Lookup(entity.fqn)
 		if sym == nil {
 			continue
@@ -309,7 +307,7 @@ func injectColumnsAsProperties(index *symbols.Index, classSym *symbols.Symbol, c
 			Visibility: "public",
 			Type:       phpType,
 			IsVirtual:  true,
-			DocComment: fmt.Sprintf("(database column) %s — %s", col.DataType, col.ColumnType),
+			DocComment: fmt.Sprintf("%s %s — %s", frameworklaravel.DatabaseColumnDoc, col.DataType, col.ColumnType),
 		})
 	}
 }
@@ -362,12 +360,4 @@ func isVowel(b byte) bool {
 		return true
 	}
 	return false
-}
-
-func readFileQuick(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
 }

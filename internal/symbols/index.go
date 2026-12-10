@@ -2,7 +2,6 @@ package symbols
 
 import (
 	"hash/maphash"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -53,6 +52,7 @@ type Symbol struct {
 	IsAbstract    bool
 	IsFinal       bool
 	IsReadonly    bool
+	ReturnsByRef  bool
 	Type          string
 	DocComment    string
 	ParentFQN     string
@@ -68,6 +68,7 @@ type Symbol struct {
 	Extends    string
 	BackedType string
 	Value      string
+	ValueType  string
 	IsVirtual  bool
 	// IsConditional marks a class declared inside a block, such as a
 	// placeholder under `if (false)` or a polyfill under `if (!class_exists())`:
@@ -94,7 +95,7 @@ type Attribute struct {
 // Attribute returns the attribute with this fully qualified name, if it has one.
 func (s *Symbol) Attribute(fqn string) *Attribute {
 	for i := range s.Attributes {
-		if strings.EqualFold(s.Attributes[i].FQN, fqn) {
+		if EqualFold(s.Attributes[i].FQN, fqn) {
 			return &s.Attributes[i]
 		}
 	}
@@ -137,12 +138,14 @@ type ParamInfo struct {
 	Name         string
 	Type         string
 	DefaultValue string
+	DefaultType  string
 	IsVariadic   bool
 	IsReference  bool
 }
 
 type Index struct {
 	grammars          phpparser.GrammarRange
+	grammarEpoch      uint64
 	attributedSymbols atomic.Bool
 	// generation counts changes to the index, so caches built from it can
 	// tell when they're out of date.
@@ -154,6 +157,7 @@ type Index struct {
 	members              memberTables
 	mu                   sync.RWMutex
 	symbols              map[string]*Symbol
+	builtinProfile       *BuiltinProfile
 	shadowed             map[string][]*Symbol
 	nameIndex            map[string][]string
 	foldIndex            map[string][]string // lowercase FQN → FQNs of class-likes and functions, whose names PHP matches case-insensitively
@@ -174,6 +178,7 @@ type Index struct {
 	sortedFQNs           sortedKeys          // FQNs of named class-likes, functions and constants, for prefix search by FQN
 	fileSource           map[string]indexedText
 	diskSources          map[string]diskSource
+	parses               indexedParses
 	textSeed             maphash.Seed
 	ready                atomic.Bool // true once project + vendor indexing has completed at least once
 	generator            atomic.Pointer[classGeneratorHolder]
@@ -211,7 +216,7 @@ func narrowsTypes(sym *Symbol) bool {
 func (idx *Index) MayNarrow(name string) bool {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	return idx.narrowingNames[strings.ToLower(name)] > 0
+	return idx.narrowingNames[FoldName(name)] > 0
 }
 
 func NewIndex() *Index {
@@ -283,10 +288,13 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.indexIDEHelperParsedLocked(uri, source, file)
+}
 
+func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.FileNode) {
 	// Remove any previously indexed symbols from this URI (for re-indexing)
 	idx.removeFileSymbols(uri)
-	idx.fileSource[uri] = indexedText{text: source, ideHelper: true, grammar: file.Grammar}
+	idx.fileSource[uri] = indexedText{text: source, ideHelper: true, grammar: file.Grammar, clean: file.Clean}
 	if _, ok := idx.fileSymbols[uri]; !ok {
 		idx.fileSymbols[uri] = nil
 		idx.files.add(uri)
@@ -301,6 +309,7 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 			if c.DocComment != "" {
 				doc := parser.ParseDocBlock(c.DocComment)
 				indexTypeAliases(existing, doc, resolve)
+				templates := templateNames(existing.Templates)
 				for _, prop := range doc.Properties {
 					if prop.Name == "" {
 						continue
@@ -315,7 +324,7 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 						Kind:       KindProperty,
 						URI:        uri,
 						Visibility: "public",
-						Type:       resolve(prop.Type),
+						Type:       resolveDocTypeString(prop.Type, resolve, templates),
 						ParentFQN:  fqn,
 						IsVirtual:  true,
 						DocComment: prop.Description,
@@ -324,26 +333,10 @@ func (idx *Index) IndexIDEHelperFile(uri string, source string) {
 					idx.addSymbolWithSource(uri, ps, SourceProject)
 				}
 				for _, method := range doc.Methods {
-					if method.Name == "" {
-						continue
-					}
 					if idx.symbols[fqn+"::"+method.Name] != nil {
 						continue
 					}
-					ms := &Symbol{
-						Name:       method.Name,
-						FQN:        fqn + "::" + method.Name,
-						Kind:       KindMethod,
-						URI:        uri,
-						Visibility: "public",
-						ReturnType: resolve(method.ReturnType),
-						ParentFQN:  fqn,
-						IsVirtual:  true,
-						DocComment: method.Description,
-					}
-					if method.Params != "" {
-						ms.Params = parseDocMethodParams(method.Params, resolve)
-					}
+					ms := docMethodSymbol(fqn, uri, method, resolve, templates)
 					existing.Children = append(existing.Children, ms)
 					idx.addSymbolWithSource(uri, ms, SourceProject)
 				}
@@ -370,6 +363,7 @@ type indexedText struct {
 	from      SymbolSource
 	ideHelper bool
 	grammar   token.Version
+	clean     bool
 }
 
 type diskSource struct {
@@ -377,6 +371,7 @@ type diskSource struct {
 	digest  uint64
 	words   wordFilter
 	grammar token.Version
+	clean   bool
 }
 
 func (d diskSource) sameText(other diskSource) bool {
@@ -384,28 +379,42 @@ func (d diskSource) sameText(other diskSource) bool {
 }
 
 func (idx *Index) IndexFileWithSource(uri string, source string, src SymbolSource) {
+	indexed, disk := idx.entryFor(source, src)
+	grammars, already := idx.indexedAlready(uri, indexed, disk)
+	if already {
+		return
+	}
+	tree := parser.ParseTreeIn(source, grammars)
+	file := parser.FileNodeOf(source, tree)
+	if file == nil {
+		return
+	}
+	decls := declarationsOf(uri, source, file, &indexed, &disk)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.replaceFileLocked(uri, indexed, disk, decls)
+	if src != SourceVendor {
+		idx.parses.put(indexedParse{uri: uri, text: source, tree: tree, file: file})
+	}
+}
+
+func (idx *Index) entryFor(source string, src SymbolSource) (indexedText, diskSource) {
 	indexed := indexedText{text: source, from: src}
 	var disk diskSource
 	if src == SourceVendor {
 		disk = diskSource{size: len(source), digest: maphash.String(idx.textSeed, source)}
 	}
-	grammars, already := idx.indexedAlready(uri, indexed, disk)
-	if already {
-		return
-	}
-	file := parser.ParseFileIn(source, grammars)
-	if file == nil {
-		return
-	}
+	return indexed, disk
+}
+
+func declarationsOf(uri, source string, file *parser.FileNode, indexed *indexedText, disk *diskSource) []*Symbol {
 	indexed.grammar, disk.grammar = file.Grammar, file.Grammar
-	if src == SourceVendor {
+	indexed.clean, disk.clean = file.Clean, file.Clean
+	if indexed.from == SourceVendor {
 		file.Detach()
 		disk.words = newWordFilter(source)
 	}
-	decls := fileDeclarations(uri, file)
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	idx.replaceFileLocked(uri, indexed, disk, decls)
+	return fileDeclarations(uri, file)
 }
 
 func (idx *Index) replaceFileLocked(uri string, indexed indexedText, disk diskSource, decls []*Symbol) {
@@ -504,7 +513,7 @@ func (idx *Index) addDeclarationsLocked(uri string, decls []*Symbol, src SymbolS
 
 func (idx *Index) addDeclarationLocked(uri string, sym *Symbol, src SymbolSource) {
 	var previous *Symbol
-	if src == SourceBuiltin && sym.Kind == KindClass {
+	if src == SourceBuiltin && sym.Kind.IsClassLike() {
 		previous = idx.builtinLocked(sym.FQN)
 	}
 	idx.addSymbolWithSource(uri, sym, src)
@@ -530,7 +539,7 @@ func (idx *Index) addSymbol(uri string, sym *Symbol) {
 		if idx.narrowingNames == nil {
 			idx.narrowingNames = make(map[string]int)
 		}
-		idx.narrowingNames[strings.ToLower(sym.Name)]++
+		idx.narrowingNames[FoldName(sym.Name)]++
 	}
 	if idx.declaredOverBuiltinLocked(sym) {
 		if sym.Kind.IsMember() {
@@ -578,10 +587,8 @@ func (idx *Index) indexNamesLocked(sym *Symbol, pending pendingRemovals) {
 	if ns := namespaceForFQN(sym.FQN); !pending.byNamespace.take(ns, sym.FQN) {
 		idx.namespaceIndex[ns] = append(idx.namespaceIndex[ns], sym.FQN)
 	}
-	if key := strings.ToLower(sym.FQN); !pending.byFold.take(key, sym.FQN) {
-		if sym.Name != "" {
-			idx.sortedFQNs.add(sym.FQN)
-		}
+	if key := FoldName(sym.FQN); !pending.byFold.take(key, sym.FQN) {
+		idx.sortedFQNs.add(sym.FQN)
 		idx.foldIndex[key] = append(idx.foldIndex[key], sym.FQN)
 	}
 }
@@ -592,12 +599,22 @@ func (idx *Index) indexNamesLocked(sym *Symbol, pending pendingRemovals) {
 // class and not a function of the same name).
 func (idx *Index) LookupFold(fqn string, match func(*Symbol) bool) *Symbol {
 	idx.ensureClass(fqn)
+	if sym := idx.lookupFold(fqn, match); sym != nil {
+		return sym
+	}
+	if idx.loadBuiltinConstants(builtinConstantNamed(fqn)) {
+		return idx.lookupFold(fqn, match)
+	}
+	return nil
+}
+
+func (idx *Index) lookupFold(fqn string, match func(*Symbol) bool) *Symbol {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	if sym := idx.symbols[fqn]; sym != nil && (match == nil || match(sym)) {
 		return sym
 	}
-	for _, candidate := range idx.foldIndex[strings.ToLower(fqn)] {
+	for _, candidate := range idx.foldIndex[FoldName(fqn)] {
 		if sym := idx.symbols[candidate]; sym != nil && (match == nil || match(sym)) {
 			return sym
 		}
@@ -622,7 +639,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 			}
 		}
 		if narrowsTypes(sym) {
-			key := strings.ToLower(sym.Name)
+			key := FoldName(sym.Name)
 			if idx.narrowingNames[key] <= 1 {
 				delete(idx.narrowingNames, key)
 			} else {
@@ -644,7 +661,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 		pending.byName.add(sym.Name, sym.FQN)
 		if !sym.Kind.IsMember() {
 			pending.byNamespace.add(namespaceForFQN(sym.FQN), sym.FQN)
-			pending.byFold.add(strings.ToLower(sym.FQN), sym.FQN)
+			pending.byFold.add(FoldName(sym.FQN), sym.FQN)
 		}
 		idx.unlinkTypeLocked(sym)
 	}
@@ -667,6 +684,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 	delete(idx.fileSymbols, uri)
 	delete(idx.fileSource, uri)
 	delete(idx.diskSources, uri)
+	idx.parses.remove(uri)
 	delete(idx.generatedURIs, uri)
 }
 
@@ -726,7 +744,7 @@ func (idx *Index) linkTypeLocked(sym *Symbol) {
 	}
 	for _, tr := range sym.Traits {
 		idx.traitMap[fqn] = appendUnique(idx.traitMap[fqn], tr)
-		key := strings.ToLower(tr)
+		key := FoldName(tr)
 		idx.traitUsersMap[key] = appendUnique(idx.traitUsersMap[key], fqn)
 	}
 }
@@ -743,7 +761,7 @@ func (idx *Index) unlinkTypeLocked(sym *Symbol) {
 	delete(idx.implementsMap, fqn)
 	idx.clearParentLocked(fqn)
 	for _, tr := range idx.traitMap[fqn] {
-		key := strings.ToLower(tr)
+		key := FoldName(tr)
 		if users := removeFromSlice(idx.traitUsersMap[key], fqn); len(users) > 0 {
 			idx.traitUsersMap[key] = users
 		} else {
@@ -769,7 +787,7 @@ func (idx *Index) clearParentLocked(fqn string) {
 	if !ok {
 		return
 	}
-	key := strings.ToLower(parent)
+	key := FoldName(parent)
 	if children := removeFromSlice(idx.childrenMap[key], fqn); len(children) > 0 {
 		idx.childrenMap[key] = children
 	} else {
@@ -798,20 +816,30 @@ func namespaceForFQN(fqn string) string {
 	return ""
 }
 
+func shortName(fqn string) string {
+	return fqn[strings.LastIndex(fqn, "\\")+1:]
+}
+
 // mergeEarlierLayer keeps what an earlier stub layer declared when a later one
-// only adds members to the same class, as version deltas do.
+// only adds members to the same class, as version deltas do. A method the later
+// layer redeclares without native types takes them from the earlier one.
 func mergeEarlierLayer(sym, previous *Symbol) {
 	if previous == nil || previous.URI == sym.URI || previous.Kind != sym.Kind {
 		return
 	}
-	declared := make(map[string]bool, len(sym.Children))
+	declared := make(map[string]*Symbol, len(sym.Children))
 	for _, child := range sym.Children {
-		declared[child.Name] = true
+		declared[child.Name] = child
 	}
 	for _, child := range previous.Children {
-		if !declared[child.Name] {
-			sym.Children = append(sym.Children, child)
+		if redeclared := declared[child.Name]; redeclared != nil {
+			inheritNativeTypes(redeclared, child)
+			continue
 		}
+		sym.Children = append(sym.Children, child)
+	}
+	if previous.URI == builtinRegistryURI {
+		return
 	}
 	if sym.DocComment == "" {
 		sym.DocComment = previous.DocComment
@@ -836,6 +864,23 @@ func mergeEarlierLayer(sym, previous *Symbol) {
 	}
 }
 
+// inheritNativeTypes fills in the native return and parameter types method
+// leaves out from earlier, the same method in an earlier layer. A parameter
+// takes a type only from the parameter of the same name at its position.
+func inheritNativeTypes(method, earlier *Symbol) {
+	if method.Kind != KindMethod || earlier.Kind != KindMethod {
+		return
+	}
+	if method.ReturnType == "" {
+		method.ReturnType = earlier.ReturnType
+	}
+	for i := range min(len(method.Params), len(earlier.Params)) {
+		if p := &method.Params[i]; p.Type == "" && p.Name == earlier.Params[i].Name {
+			p.Type = earlier.Params[i].Type
+		}
+	}
+}
+
 func indexAttributes(attrs []parser.AttributeDef, resolve func(string) string) []Attribute {
 	if len(attrs) == 0 {
 		return nil
@@ -847,50 +892,48 @@ func indexAttributes(attrs []parser.AttributeDef, resolve func(string) string) [
 	return out
 }
 
-// parseDocMethodParams parses a comma-separated param string like "string $name, int $age = 0"
-// into a slice of ParamInfo.
-func parseDocMethodParams(raw string, resolve func(string) string) []ParamInfo {
-	var params []ParamInfo
-	for _, part := range strings.Split(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		p := ParamInfo{}
-		fields := strings.Fields(part)
-		for _, f := range fields {
-			if f == "=" {
-				break
-			}
-			if strings.HasPrefix(f, "$") {
-				p.Name = f
-			} else if strings.HasPrefix(f, "...") {
-				p.IsVariadic = true
-				rest := strings.TrimPrefix(f, "...")
-				if strings.HasPrefix(rest, "$") {
-					p.Name = rest
-				} else if rest != "" {
-					p.Type = resolve(rest)
-				}
-			} else if p.Name == "" && p.Type == "" {
-				p.Type = resolve(f)
-			}
-		}
-		params = append(params, p)
+func docMethodSymbol(classFQN, uri string, method parser.DocMethod, resolve func(string) string, templates map[string]bool) *Symbol {
+	sym := &Symbol{
+		Name:       method.Name,
+		FQN:        classFQN + "::" + method.Name,
+		Kind:       KindMethod,
+		URI:        uri,
+		Visibility: "public",
+		ReturnType: resolveDocTypeString(method.ReturnType, resolve, templates),
+		ParentFQN:  classFQN,
+		IsVirtual:  true,
+		IsStatic:   method.IsStatic,
+		DocComment: method.Description,
 	}
-	return params
+	if len(method.Params) > 0 {
+		sym.Params = make([]ParamInfo, len(method.Params))
+		for i, p := range method.Params {
+			sym.Params[i] = ParamInfo{
+				Name:         p.Name,
+				Type:         resolveDocTypeString(p.Type, resolve, templates),
+				DefaultValue: p.Default,
+				IsVariadic:   p.IsVariadic,
+				IsReference:  p.IsReference,
+			}
+		}
+	}
+	return sym
 }
 
 func (idx *Index) Lookup(fqn string) *Symbol {
-	idx.mu.RLock()
-	sym := idx.symbols[fqn]
-	idx.mu.RUnlock()
-	if sym == nil && idx.ensureClass(fqn) {
-		idx.mu.RLock()
-		sym = idx.symbols[fqn]
-		idx.mu.RUnlock()
+	if sym := idx.lookupExact(fqn); sym != nil {
+		return sym
 	}
-	return sym
+	if idx.loadBuiltinConstants(builtinConstantNamed(fqn)) || idx.ensureClass(fqn) {
+		return idx.lookupExact(fqn)
+	}
+	return nil
+}
+
+func (idx *Index) lookupExact(fqn string) *Symbol {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.symbols[fqn]
 }
 
 // LookupTypeAlias returns the alias declared or imported on the given owner symbol.
@@ -907,6 +950,7 @@ func (idx *Index) LookupTypeAlias(ownerFQN, aliasName string) (TypeAlias, bool) 
 }
 
 func (idx *Index) LookupByName(name string) []*Symbol {
+	idx.loadBuiltinConstants(builtinConstantNamed(name))
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var results []*Symbol
@@ -963,9 +1007,8 @@ func (idx *Index) updateSortedFQNsLocked() {
 	idx.sortedFQNs.update(func(yield func(string)) {
 		for fqn, sym := range idx.symbols {
 			// Only top-level symbols are needed for FQN-prefix search, and
-			// never one with an empty short name (M1 guard) or an anonymous
-			// class, which no one can write.
-			if sym.Kind.IsMember() || sym.Name == "" || sym.Name == parser.AnonymousClassName {
+			// never an anonymous class, which no one can write.
+			if sym.Kind.IsMember() || sym.Name == parser.AnonymousClassName {
 				continue
 			}
 			yield(fqn)
@@ -1003,6 +1046,7 @@ func (idx *Index) FirstDeclaredByName(limit int, keep func(SymbolKind) bool) []*
 }
 
 func (idx *Index) SearchByPrefix(prefix string) []*Symbol {
+	idx.loadBuiltinConstants(builtinConstantsWithPrefix(prefix))
 	// Empty prefix: return all symbols without touching the sorted slice.
 	if prefix == "" {
 		idx.mu.RLock()
@@ -1024,7 +1068,7 @@ func (idx *Index) SearchByPrefix(prefix string) []*Symbol {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	lp := strings.ToLower(prefix)
+	lp := FoldName(prefix)
 	names := idx.sortedNames.keys
 	start := sort.Search(len(names), func(i int) bool {
 		return compareFold(names[i], lp) >= 0
@@ -1057,7 +1101,7 @@ func (idx *Index) SearchByFQNPrefix(prefix string) ([]*Symbol, []string) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	lp := strings.ToLower(prefix)
+	lp := FoldName(prefix)
 	fqns := idx.sortedFQNs.keys
 	// Find the first FQN >= prefix (case-insensitive)
 	start := sort.Search(len(fqns), func(i int) bool {
@@ -1074,8 +1118,7 @@ func (idx *Index) SearchByFQNPrefix(prefix string) ([]*Symbol, []string) {
 			break
 		}
 		sym, ok := idx.symbols[fqn]
-		if !ok || sym.Name == "" {
-			// M1: skip empty-name symbols
+		if !ok {
 			continue
 		}
 		// Compute the suffix after the prefix (using original case for slicing)
@@ -1152,14 +1195,14 @@ func withoutAbstractsImplemented(members []*Symbol) []*Symbol {
 	concrete := make(map[string]bool)
 	for _, m := range members {
 		if m.Kind == KindMethod && !m.IsAbstract {
-			concrete[strings.ToLower(m.Name)] = true
+			concrete[FoldName(m.Name)] = true
 		}
 	}
 	if len(concrete) == 0 {
 		return members
 	}
 	return slices.DeleteFunc(members, func(m *Symbol) bool {
-		return isAbstractMethod(m) && concrete[strings.ToLower(m.Name)]
+		return isAbstractMethod(m) && concrete[FoldName(m.Name)]
 	})
 }
 
@@ -1193,6 +1236,7 @@ func (idx *Index) getClassMembersRecursive(fqn string, visited map[string]bool) 
 
 func (idx *Index) Definitions(fqn string) []*Symbol {
 	idx.ensureClass(fqn)
+	idx.loadBuiltinConstants(builtinConstantNamed(fqn))
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	current := idx.symbols[fqn]
@@ -1234,7 +1278,7 @@ func (idx *Index) membersLocked(own []*Symbol, traits []string, rules *traitRule
 				if declared == nil {
 					declared = methodNames(members)
 				}
-				key := strings.ToLower(member.Name)
+				key := FoldName(member.Name)
 				if !declared[key] {
 					declared[key] = true
 					members = append(members, member)
@@ -1250,7 +1294,7 @@ func methodNames(members []*Symbol) map[string]bool {
 	names := make(map[string]bool, len(members))
 	for _, m := range members {
 		if m.Kind == KindMethod {
-			names[strings.ToLower(m.Name)] = true
+			names[FoldName(m.Name)] = true
 		}
 	}
 	return names
@@ -1295,7 +1339,7 @@ func (idx *Index) overridesInherited(classFQN, method string, kind SymbolKind) (
 		for _, child := range sym.Children {
 			// Of a trait's methods, only abstract ones are overridden rather than
 			// just being the same method.
-			sameName := strings.EqualFold(child.Name, method)
+			sameName := EqualFold(child.Name, method)
 			if kind == KindConstant {
 				sameName = child.Name == method
 			}
@@ -1334,7 +1378,7 @@ func (idx *Index) IsSubtypeOf(child, parent string) bool {
 }
 
 func (idx *Index) isSubtypeOfLocked(child, parent string) bool {
-	if strings.EqualFold(child, parent) {
+	if EqualFold(child, parent) {
 		return true
 	}
 	visited := map[string]bool{child: true}
@@ -1346,7 +1390,7 @@ func (idx *Index) isSubtypeOfLocked(child, parent string) bool {
 				return
 			}
 			visited[next] = true
-			if strings.EqualFold(next, parent) {
+			if EqualFold(next, parent) {
 				found = true
 				return
 			}
@@ -1535,7 +1579,7 @@ var phpBuiltinTypes = map[string]bool{
 
 // IsPHPBuiltinType returns true if the name is a PHP primitive/built-in type.
 func IsPHPBuiltinType(name string) bool {
-	return phpBuiltinTypes[strings.ToLower(name)]
+	return phpBuiltinTypes[FoldName(name)]
 }
 
 // IsBuiltin reports whether the symbol comes from the PHP builtin registry
@@ -1574,7 +1618,7 @@ func resolveTypeName(name string, currentNs string, uses []parser.UseNode) strin
 		return prefix + sb.String()
 	}
 	// Built-in types are never namespace-qualified
-	if phpBuiltinTypes[strings.ToLower(name)] {
+	if phpBuiltinTypes[FoldName(name)] {
 		return prefix + name
 	}
 	return prefix + parser.ResolveImportedName(name, currentNs, uses, "class")
@@ -1709,11 +1753,11 @@ func (idx *Index) GetFileSource(uri string) string {
 	if stored || !onDisk {
 		return entry.text
 	}
-	data, err := os.ReadFile(URIToPath(uri))
+	text, err := ReadURIText(uri)
 	if err != nil {
 		return ""
 	}
-	return string(data)
+	return text
 }
 
 // RemoveVendorFilesExcept removes the symbols of every vendor file not in
@@ -1824,11 +1868,11 @@ func standaloneRank(s *Symbol) int {
 // setParentLocked records that fqn extends parent, in both directions.
 func (idx *Index) setParentLocked(fqn, parent string) {
 	if old, ok := idx.inheritanceMap[fqn]; ok && old != parent {
-		key := strings.ToLower(old)
+		key := FoldName(old)
 		idx.childrenMap[key] = removeFromSlice(idx.childrenMap[key], fqn)
 	}
 	idx.inheritanceMap[fqn] = parent
-	key := strings.ToLower(parent)
+	key := FoldName(parent)
 	idx.childrenMap[key] = appendUnique(idx.childrenMap[key], fqn)
 }
 
@@ -1840,11 +1884,11 @@ func (idx *Index) Implementations(fqn string) []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var out []string
-	seen := map[string]bool{strings.ToLower(fqn): true}
+	seen := map[string]bool{FoldName(fqn): true}
 	queue := []string{fqn}
 	visit := func(names []string) {
 		for _, name := range names {
-			key := strings.ToLower(name)
+			key := FoldName(name)
 			if seen[key] {
 				continue
 			}
@@ -1865,10 +1909,10 @@ func (idx *Index) DirectSubtypes(fqn string) []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var out []string
-	seen := map[string]bool{strings.ToLower(fqn): true}
+	seen := map[string]bool{FoldName(fqn): true}
 	idx.directSubtypesLocked(fqn, func(names []string) {
 		for _, name := range names {
-			if key := strings.ToLower(name); !seen[key] {
+			if key := FoldName(name); !seen[key] {
 				seen[key] = true
 				out = append(out, name)
 			}
@@ -1878,10 +1922,10 @@ func (idx *Index) DirectSubtypes(fqn string) []string {
 }
 
 func (idx *Index) directSubtypesLocked(fqn string, visit func([]string)) {
-	visit(idx.childrenMap[strings.ToLower(fqn)])
+	visit(idx.childrenMap[FoldName(fqn)])
 	visit(idx.reverseImplementsMap[fqn])
 	visit(idx.subInterfaceMap[fqn])
-	visit(idx.traitUsersMap[strings.ToLower(fqn)])
+	visit(idx.traitUsersMap[FoldName(fqn)])
 }
 
 func (idx *Index) DirectSupertypes(fqn string) []string {
@@ -1901,13 +1945,13 @@ func (idx *Index) Subclasses(fqn string) []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var out []string
-	seen := map[string]bool{strings.ToLower(fqn): true}
+	seen := map[string]bool{FoldName(fqn): true}
 	queue := []string{fqn}
 	for len(queue) > 0 {
 		next := queue[0]
 		queue = queue[1:]
-		for _, child := range idx.childrenMap[strings.ToLower(next)] {
-			key := strings.ToLower(child)
+		for _, child := range idx.childrenMap[FoldName(next)] {
+			key := FoldName(child)
 			if seen[key] {
 				continue
 			}

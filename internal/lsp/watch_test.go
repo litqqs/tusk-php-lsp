@@ -86,30 +86,15 @@ func waitForSymbols(t *testing.T, h *lspHarness, query string, want func([]strin
 
 func waitForDiagnostic(t *testing.T, h *lspHarness, uri, code string, present bool) {
 	t.Helper()
-	deadline := time.After(10 * time.Second)
-	for {
-		select {
-		case msg := <-h.notes:
-			if msg["method"] != "textDocument/publishDiagnostics" {
-				continue
+	h.awaitDiagnostics(uri, func(diags []map[string]interface{}) bool {
+		found := false
+		for _, d := range diags {
+			if d["code"] == code {
+				found = true
 			}
-			params := msg["params"].(map[string]interface{})
-			if params["uri"] != uri {
-				continue
-			}
-			found := false
-			for _, d := range params["diagnostics"].([]interface{}) {
-				if d.(map[string]interface{})["code"] == code {
-					found = true
-				}
-			}
-			if found == present {
-				return
-			}
-		case <-deadline:
-			t.Fatalf("no diagnostics for %s with %s present=%v", uri, code, present)
 		}
-	}
+		return found == present
+	})
 }
 
 func openDocument(h *lspHarness, uri, text string) {
@@ -170,7 +155,7 @@ func TestFilesChangedOutsideTheEditorReachTheIndex(t *testing.T) {
 	}, map[string]interface{}{}, nil)
 	waitForSymbols(t, h, "Discount", func(names []string) bool { return slices.Contains(names, "Discount") })
 
-	user := "file://" + filepath.Join(root, "app/Checkout.php")
+	user := symbols.PathToURI(filepath.Join(root, "app/Checkout.php"))
 	openDocument(h, user, "<?php\nnamespace App;\nfunction checkout() { return new Discount(); }\n")
 	waitForDiagnostic(t, h, user, "unknown-class", false)
 
@@ -203,7 +188,7 @@ func TestOpenDocumentsKeepTheEditorsText(t *testing.T) {
 	}, map[string]interface{}{}, nil)
 	waitForSymbols(t, h, "Invoice", func(names []string) bool { return slices.Contains(names, "Invoice") })
 
-	uri := "file://" + filepath.Join(root, "app/Invoice.php")
+	uri := symbols.PathToURI(filepath.Join(root, "app/Invoice.php"))
 	openDocument(h, uri, "<?php\nnamespace App;\nclass Invoice {}\nclass EditedInEditor {}\n")
 	writeProjectFiles(t, root, map[string]string{
 		"app/Invoice.php": "<?php\nnamespace App;\nclass Invoice {}\nclass WrittenOnDisk {}\n",
@@ -231,7 +216,7 @@ func TestComposerPHPVersionChangeAppliesWithoutARestart(t *testing.T) {
 	h, root := startWatchedProject(t, map[string]string{
 		"composer.json": `{"require": {"php": "^8.1"}}`,
 	}, map[string]interface{}{}, nil)
-	uri := "file://" + filepath.Join(root, "check.php")
+	uri := symbols.PathToURI(filepath.Join(root, "check.php"))
 	openDocument(h, uri, usesPHP80)
 	waitForDiagnostic(t, h, uri, "builtin-unavailable", false)
 
@@ -244,12 +229,31 @@ func TestComposerPHPVersionChangeAppliesWithoutARestart(t *testing.T) {
 	waitForDiagnostic(t, h, uri, "builtin-unavailable", false)
 }
 
+func TestFilesIndexedBeforeAPHPVersionChangeGetTheNewGrammars(t *testing.T) {
+	h, root := startWatchedProject(t, map[string]string{
+		"composer.json": `{"require": {"php": "~8.0.0"}}`,
+		"app/Suit.php":  "<?php\nnamespace App;\nenum Suit { case Hearts; }\nclass Ready {}\n",
+	}, map[string]interface{}{}, nil)
+	waitForSymbols(t, h, "Ready", func(names []string) bool { return slices.Contains(names, "Ready") })
+	if names := symbolNames(t, h, "Suit"); slices.Contains(names, "Suit") {
+		t.Fatalf("enum Suit is a syntax error on PHP 8.0: %v", names)
+	}
+	uri := symbols.PathToURI(filepath.Join(root, "app/Checkout.php"))
+	openDocument(h, uri, "<?php\nnamespace App;\nfunction checkout() { return Suit::Hearts; }\n")
+	waitForDiagnostic(t, h, uri, "unknown-class", true)
+
+	writeProjectFiles(t, root, map[string]string{"composer.json": `{"require": {"php": "~8.1.0"}}`})
+	notifyWatched(h, root, "composer.json")
+	waitForSymbols(t, h, "Suit", func(names []string) bool { return slices.Contains(names, "Suit") })
+	waitForDiagnostic(t, h, uri, "unknown-class", false)
+}
+
 func TestConfigFileAndClientSettingsChangeThePHPVersion(t *testing.T) {
 	h, root := startWatchedProject(t, map[string]string{
 		"composer.json":  `{"name": "app/app"}`,
 		".tusk-php.json": `{"phpVersion": "8.3"}`,
 	}, map[string]interface{}{}, nil)
-	uri := "file://" + filepath.Join(root, "check.php")
+	uri := symbols.PathToURI(filepath.Join(root, "check.php"))
 	openDocument(h, uri, usesPHP80)
 	waitForDiagnostic(t, h, uri, "builtin-unavailable", false)
 
@@ -323,7 +327,7 @@ func TestRenamedDirectoryResolvesAtTheNewPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	notifyChanges(h, root, map[string]int{"app/Old": 3, "app/New": 1})
-	want := "file://" + filepath.Join(root, "app/New/Track/Leg.php")
+	want := symbols.PathToURI(filepath.Join(root, "app/New/Track/Leg.php"))
 	deadline := time.Now().Add(10 * time.Second)
 	for !slices.Equal(symbolURIs(t, h, "Leg"), []string{want}) {
 		if time.Now().After(deadline) {
@@ -331,7 +335,7 @@ func TestRenamedDirectoryResolvesAtTheNewPlace(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if got := symbolURIs(t, h, "Shipment"); !slices.Equal(got, []string{"file://" + filepath.Join(root, "app/New/Shipment.php")}) {
+	if got := symbolURIs(t, h, "Shipment"); !slices.Equal(got, []string{symbols.PathToURI(filepath.Join(root, "app/New/Shipment.php"))}) {
 		t.Errorf("Shipment is declared at the new place only: %v", got)
 	}
 }
@@ -420,7 +424,7 @@ func TestAConfigFileWithASyntaxErrorKeepsTheLastGoodOne(t *testing.T) {
 		"composer.json":  `{"name": "app/app"}`,
 		".tusk-php.json": `{"phpVersion": "7.4"}`,
 	}, map[string]interface{}{}, nil)
-	uri := "file://" + filepath.Join(root, "check.php")
+	uri := symbols.PathToURI(filepath.Join(root, "check.php"))
 	openDocument(h, uri, usesPHP80)
 	waitForDiagnostic(t, h, uri, "builtin-unavailable", true)
 
@@ -560,7 +564,10 @@ func TestAnOpenDocumentUnderAPathWithASpaceKeepsTheEditorsText(t *testing.T) {
 		editorURI func(path string) string
 	}{
 		{"the editor percent-encodes the space", symbols.PathToURI},
-		{"the editor spells the URI differently from the workspace", func(path string) string { return "file://" + path }},
+		{"the editor spells the URI differently from the workspace", func(path string) string { return strings.ReplaceAll(symbols.PathToURI(path), "%20", " ") }},
+		{"the editor percent-encodes what the workspace leaves plain", func(path string) string {
+			return strings.Replace(symbols.PathToURI(path), "/app/", "/%61pp/", 1)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, root := startWatchedProjectIn(t, filepath.Join(t.TempDir(), "my app"), map[string]string{
@@ -684,7 +691,7 @@ func TestClosingADocumentWhileItIsIndexedInTheBackgroundLetsTheDiskTextLandLast(
 		}
 	}
 
-	alias := "file://" + filepath.Join(root, "app") + "/./Big.php"
+	alias := symbols.PathToURI(filepath.Join(root, "app")) + "/./Big.php"
 	reopened := "<?php\nnamespace App;\nclass Reopened {}\n"
 	openDocument(h, alias, reopened)
 	inFlight(alias, reopened)

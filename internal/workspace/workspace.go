@@ -19,6 +19,7 @@ import (
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 type Options struct {
@@ -87,14 +88,14 @@ func New(opts Options) *Bootstrapped {
 	var viewData *frameworklaravel.ViewData
 	var commands *frameworksymfony.CommandIndex
 	if opts.Framework == "symfony" {
-		commands = frameworksymfony.NewCommandIndex(index.Grammars())
+		commands = frameworksymfony.NewCommandIndex(index.GrammarOf)
 	}
 	if opts.Framework == "laravel" {
 		index.SetCallForwards(frameworklaravel.CallForwards())
 		index.SetScopeConventions(frameworklaravel.ScopeConventions())
-		routeIndex = frameworklaravel.NewRouteIndex(opts.RootPath, index.Grammars)
+		routeIndex = frameworklaravel.NewRouteIndex(opts.RootPath, index.GrammarOf)
 		viewData = frameworklaravel.NewViewData(opts.RootPath)
-		aliases = frameworklaravel.NewAliases(opts.RootPath, index.Grammars)
+		aliases = frameworklaravel.NewAliases(opts.RootPath, index.GrammarOf)
 		index.SetClassGenerator(aliases)
 	}
 
@@ -233,8 +234,8 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 		if IsBlade(path) {
 			ws.Index.AddTemplateFile(symbols.PathToURI(path))
 			if ws.ViewData != nil {
-				if content, err := os.ReadFile(path); err == nil {
-					ws.ViewData.IndexFile(symbols.PathToURI(path), string(content))
+				if content, err := textpos.ReadText(path); err == nil {
+					ws.ViewData.IndexFile(symbols.PathToURI(path), content)
 				}
 			}
 			return nil
@@ -247,9 +248,9 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 			ideHelperFiles = append(ideHelperFiles, path)
 			return nil
 		}
-		if content, err := os.ReadFile(path); err == nil {
-			ws.Index.IndexFileWithSource(symbols.PathToURI(path), string(content), symbols.SourceProject)
-			ws.ViewData.IndexFile(symbols.PathToURI(path), string(content))
+		if content, err := textpos.ReadText(path); err == nil {
+			ws.Index.IndexFileWithSource(symbols.PathToURI(path), content, symbols.SourceProject)
+			ws.ViewData.IndexFile(symbols.PathToURI(path), content)
 		}
 		return nil
 	}
@@ -259,8 +260,8 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	}
 
 	for _, path := range ideHelperFiles {
-		if content, err := os.ReadFile(path); err == nil {
-			ws.Index.IndexIDEHelperFile(symbols.PathToURI(path), string(content))
+		if content, err := textpos.ReadText(path); err == nil {
+			ws.Index.IndexIDEHelperFile(symbols.PathToURI(path), content)
 			ws.logf("Indexed IDE helper: %s", filepath.Base(path))
 		}
 	}
@@ -340,11 +341,11 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 			vendorFiles[uri] = struct{}{}
 			return
 		}
-		content, err := os.ReadFile(path)
+		content, err := textpos.ReadText(path)
 		if err != nil {
 			return
 		}
-		ws.Index.IndexFileWithSource(uri, string(content), symbols.SourceVendor)
+		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
 		vendorFiles[uri] = struct{}{}
 	}
 	for _, entry := range ws.autoload() {
@@ -353,8 +354,8 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 			indexVendorFile(entry.Path)
 		case entry.IsFile && editorOwns(entry.Path):
 		case entry.IsFile:
-			if content, err := os.ReadFile(entry.Path); err == nil {
-				ws.Index.IndexFileWithSource(symbols.PathToURI(entry.Path), string(content), symbols.SourceProject)
+			if content, err := textpos.ReadText(entry.Path); err == nil {
+				ws.Index.IndexFileWithSource(symbols.PathToURI(entry.Path), content, symbols.SourceProject)
 			}
 		case entry.IsVendor:
 			_ = filepath.WalkDir(entry.Path, func(path string, d fs.DirEntry, err error) error {

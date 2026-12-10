@@ -8,10 +8,16 @@ func (ws *Bootstrapped) IndexFile(uri, source string) {
 		ws.Index.AddTemplateFile(uri)
 		return
 	}
-	if IsIDEHelperFile(symbols.URIToPath(uri)) {
+	if path, err := symbols.URIToPath(uri); err == nil && IsIDEHelperFile(path) {
 		ws.Index.IndexIDEHelperFile(uri, source)
 	} else {
 		ws.Index.IndexFile(uri, source)
+	}
+	ws.updateFromTree(uri, source)
+}
+
+func (ws *Bootstrapped) updateFromTree(uri, source string) {
+	if path, err := symbols.URIToPath(uri); err != nil || !IsIDEHelperFile(path) {
 		ws.UpdateFile(uri, source)
 	}
 	if ws.RouteIndex != nil {
@@ -28,6 +34,6 @@ func (ws *Bootstrapped) forgetProjectFile(uri string) {
 	ws.ViewData.IndexFile(uri, "")
 	ws.SymfonyCommands.UpdateFile(uri, "")
 	if ws.RouteIndex != nil {
-		ws.RouteIndex.IndexFile(uri, "")
+		ws.RouteIndex.RemoveFile(uri)
 	}
 }

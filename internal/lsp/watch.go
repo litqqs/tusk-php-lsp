@@ -50,7 +50,10 @@ func (s *Server) handleDidChangeWatchedFiles(msg *jsonRPCMessage) {
 	paths := make([]string, 0, len(params.Changes))
 	configChanged := false
 	for _, change := range params.Changes {
-		path := symbols.URIToPath(change.URI)
+		path, err := symbols.URIToPath(change.URI)
+		if err != nil {
+			continue
+		}
 		if filepath.Clean(path) == configPath {
 			configChanged = true
 			continue
@@ -139,11 +142,14 @@ func (s *Server) refreshWorkspace() {
 			"message": "PHP LSP: some changed files could not be re-indexed: " + err.Error(),
 		})
 	}
-	if result.ProfileChanged {
+	if result.ProfileChange != workspace.ProfileKept {
 		s.logInfo(fmt.Sprintf("PHP LSP: PHP %s (source: %s)", result.Profile.PHPVersion, result.ProfileSource))
 	}
 	if result.Vendor {
 		s.logInfo(fmt.Sprintf("PHP LSP: Re-indexed %d vendor files after a Composer change", result.VendorFiles))
+	}
+	if result.ProfileChange == workspace.GrammarsChanged {
+		s.goSafe("workspace.ReparseForGrammars", s.reparseForGrammars)
 	}
 	s.handBackToEditor(result.EditorOpened)
 	for _, uri := range result.Files {
@@ -155,20 +161,26 @@ func (s *Server) refreshWorkspace() {
 	if configChanged {
 		s.session.ReanalyzeSaved()
 	}
-	if len(result.Files) > 0 || result.Composer || result.ProfileChanged || configChanged {
+	if len(result.Files) > 0 || result.Composer || result.ProfileChange != workspace.ProfileKept || configChanged {
+		s.republishOpenDocuments()
+	}
+}
+
+func (s *Server) reparseForGrammars() {
+	if s.workspace.ReparseForGrammars() > 0 {
 		s.republishOpenDocuments()
 	}
 }
 
 func (s *Server) handBackToEditor(uris []string) {
 	for _, uri := range uris {
-		if editorURI, open := s.docs.URIAt(symbols.URIToPath(uri)); open {
-			s.reindexOpenDocument(editorURI)
+		if _, open := s.docs.Get(uri); open {
+			s.reindexOpenDocument(uri)
 		}
 	}
 }
 
 func (s *Server) isOpenAt(path string) bool {
-	_, open := s.docs.URIAt(path)
+	_, open := s.docs.Get(symbols.PathToURI(path))
 	return open
 }

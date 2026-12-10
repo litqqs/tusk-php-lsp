@@ -10,7 +10,9 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/rule"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 func TestBladeStructureFindingsFollowTheCurrentRules(t *testing.T) {
@@ -50,7 +52,7 @@ func TestRunToolsUsesTheToolsOfTheCurrentSettings(t *testing.T) {
 	if err := os.WriteFile(file, []byte("<?php\nstrlen(1);\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	uri := "file://" + file
+	uri := symbols.PathToURI(file)
 	phpstan := writeTool(t, dir, "phpstan", `{"totals": {"errors": 0, "file_errors": 1}, "files": {"`+file+`": {"errors": 1, "messages": [{"message": "Parameter #1 expects string", "line": 2, "identifier": "argument.type"}]}}}`)
 	pint := writeTool(t, dir, "pint", `{"files": [{"name": "`+file+`", "appliedFixers": ["no_unused_imports"]}]}`)
 
@@ -89,7 +91,7 @@ func TestRunToolsDropsFindingsOfToolsTurnedOffDuringTheRun(t *testing.T) {
 	if err := os.WriteFile(file, []byte("<?php\nstrlen(1);\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	uri := "file://" + file
+	uri := symbols.PathToURI(file)
 	phpstan := writeTool(t, dir, "phpstan", `{"totals": {"errors": 0, "file_errors": 1}, "files": {"`+file+`": {"errors": 1, "messages": [{"message": "Parameter #1 expects string", "line": 2, "identifier": "argument.type"}]}}}`)
 	pint := filepath.Join(dir, "pint")
 	if err := os.WriteFile(pint, []byte("#!/bin/sh\necho broken >&2\nexit 2\n"), 0o755); err != nil {
@@ -134,12 +136,12 @@ func TestAnalyzeOnSaveFollowsSettingsChangedDuringTheRun(t *testing.T) {
 	}
 	resolve := p.BuilderModelResolver
 	changed := false
-	p.BuilderModelResolver = func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
+	p.BuilderModelResolver = func(file *parser.FileNode, receiver ast.Expr) frameworklaravel.QueriedModel {
 		if !changed {
 			changed = true
 			p.SetConfig(&strict)
 		}
-		return resolve(prefix, method, source, line, file)
+		return resolve(file, receiver)
 	}
 	p.AnalyzeOnSave(uri, builderSource)
 	if !changed {
@@ -165,12 +167,12 @@ func TestReanalyzeSavedFollowsSettingsChangedDuringTheRun(t *testing.T) {
 	}
 	resolve := p.BuilderModelResolver
 	changed := false
-	p.BuilderModelResolver = func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
+	p.BuilderModelResolver = func(file *parser.FileNode, receiver ast.Expr) frameworklaravel.QueriedModel {
 		if !changed {
 			changed = true
 			p.SetConfig(&off)
 		}
-		return resolve(prefix, method, source, line, file)
+		return resolve(file, receiver)
 	}
 	p.SetConfig(&errors)
 	p.ReanalyzeSaved()

@@ -5,9 +5,13 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 type ContextSymbolKind string
@@ -46,28 +50,27 @@ type Scope struct {
 }
 
 type NameContext struct {
-	URI             string
-	Position        protocol.Position
-	SymbolText      string
-	SymbolKind      ContextSymbolKind
-	AccessKind      AccessKind
-	SubjectExpr     string
-	EnclosingFQN    string
-	WordRange       protocol.Range
-	Line            string
-	JoinedLine      string
-	JoinedWordStart int
-	File            *parser.FileNode
-	Called          bool
-	FunctionCall    bool
-	Callback        *Callback
+	URI          string
+	Position     protocol.Position
+	SymbolText   string
+	SymbolKind   ContextSymbolKind
+	AccessKind   AccessKind
+	Member       Member
+	EnclosingFQN string
+	WordRange    protocol.Range
+	Line         string
+	Offset       uint32
+	File         *parser.FileNode
+	Called       bool
+	FunctionCall bool
+	Callback     *Callback
+	Declared     bool
 }
 
 type CursorContext struct {
 	NameContext
-	Namespace string
-	Uses      []parser.UseNode
-	Scope     *Scope
+	Scope  *Scope
+	NewUse UseSite
 }
 
 func (c *CursorContext) Name() *NameContext {
@@ -77,36 +80,122 @@ func (c *CursorContext) Name() *NameContext {
 	return &c.NameContext
 }
 
+func (c *CursorContext) CallArg() (ast.CallArg, bool) {
+	return ast.CallArgAt(c.File.Tree, c.File.Source, c.Offset)
+}
+
+func (c *CursorContext) StringDim() (ast.StringDim, bool) {
+	return ast.StringDimAt(c.File.Tree, c.File.Source, c.Offset)
+}
+
+func (c *CursorContext) NameSlot() (ast.NameSlot, bool) {
+	return ast.NameSlotAt(c.File.Tree, c.File.Source, c.Offset)
+}
+
 func (c *NameContext) MemberAccess() resolve.MemberAccess {
 	return resolve.MemberAccessOf(c.Called, c.AccessKind == AccessStatic, c.SymbolText)
 }
 
-type MemberContext struct {
-	Prefix     string
-	Filter     string
-	AccessKind AccessKind
+type Member struct {
+	Access ast.Expr
+	Filter string
+	Call   bool
 }
 
 type Document struct {
-	uri    string
-	lines  []string
-	result *parser.ParseResult
-	file   *parser.FileNode
+	uri     string
+	source  string
+	lines   []string
+	offsets ast.Lines
+	tree    *ast.File
+	file    *parser.FileNode
+	views   blockViews
+	fqns    map[*ast.Identifier]string
+	tokens  []lexer.Token
+	code    []lexer.Token
 }
 
 func NewDocument(uri, source string, grammars phpparser.GrammarRange) *Document {
-	result := parser.New().Parse(source)
-	return &Document{uri: uri, lines: result.Lines, result: result, file: parser.ParseFileIn(source, grammars)}
+	tree := parser.ParseTreeIn(source, grammars)
+	return documentOf(uri, source, tree, parser.FileNodeOf(source, tree))
 }
 
-func (d *Document) Tokens() []parser.Token {
-	return d.result.Tokens
+// IndexedDocument is the document for source, built from the parse the index
+// keeps of it when source is the text idx last indexed for uri, and parsed as
+// NewDocument does otherwise. Every request on an open file reads it here.
+func IndexedDocument(idx *symbols.Index, uri, source string) *Document {
+	tree, file := IndexedTree(idx, uri, source)
+	return documentOf(uri, source, tree, file)
+}
+
+// IndexedFile is the declarations of IndexedDocument(idx, uri, source).
+func IndexedFile(idx *symbols.Index, uri, source string) *parser.FileNode {
+	_, file := IndexedTree(idx, uri, source)
+	return file
+}
+
+// IndexedTree is the syntax tree and declarations of IndexedDocument(idx,
+// uri, source).
+func IndexedTree(idx *symbols.Index, uri, source string) (*ast.File, *parser.FileNode) {
+	if tree, file, ok := idx.IndexedParse(uri, source); ok {
+		return tree, file
+	}
+	tree := parser.ParseTreeIn(source, idx.GrammarOf(uri))
+	file := parser.FileNodeOf(source, tree)
+	idx.KeepParse(uri, source, tree, file)
+	return tree, file
+}
+
+func documentOf(uri, source string, tree *ast.File, file *parser.FileNode) *Document {
+	return &Document{uri: uri, source: source, offsets: ast.NewLines(source), tree: tree, file: file, views: blockViews{file: file}}
+}
+
+// Tokens returns the document's tokens, trivia included, lexed once. They
+// are read in the newest grammar, whatever version the tree was parsed in,
+// so that code being written reads as it will once it parses (an unclosed
+// `#[` is an attribute, not a PHP 7 comment), and a snippet without an open
+// tag is code. Read them, don't change them.
+func (d *Document) Tokens() []lexer.Token {
+	if d.tokens == nil {
+		d.tokens = lexer.LexSource(d.source, token.Latest)
+	}
+	return d.tokens
+}
+
+// codeTokens are the document's tokens without whitespace and comments.
+func (d *Document) codeTokens() []lexer.Token {
+	if d.code == nil {
+		d.code = lexer.Significant(d.Tokens())
+	}
+	return d.code
 }
 
 // Lines returns the document's source split into lines. Read them, don't
 // change them.
 func (d *Document) Lines() []string {
+	if d.lines == nil {
+		d.lines = strings.Split(d.source, "\n")
+	}
 	return d.lines
+}
+
+// line is the text of the document's line i, without its newline.
+func (d *Document) line(i int) string {
+	end := uint32(len(d.source))
+	if i+1 < len(d.offsets) {
+		end = d.offsets[i+1] - 1
+	}
+	return d.source[d.offsets[i]:end]
+}
+
+// Position is where offset is in the document.
+func (d *Document) Position(offset uint32) protocol.Position {
+	line, character := d.offsets.Position(offset)
+	return protocol.Position{Line: line, Character: character}
+}
+
+func (d *Document) offset(pos protocol.Position) uint32 {
+	return offsetOf(d.source, d.offsets, pos)
 }
 
 func (d *Document) URI() string {
@@ -117,49 +206,56 @@ func (d *Document) File() *parser.FileNode {
 	return d.file
 }
 
-func Analyze(uri, source string, pos protocol.Position, grammars phpparser.GrammarRange) *CursorContext {
-	return NewDocument(uri, source, grammars).At(pos)
+func Analyze(idx *symbols.Index, uri, source string, pos protocol.Position) *CursorContext {
+	return IndexedDocument(idx, uri, source).At(pos)
 }
 
 func (d *Document) At(pos protocol.Position) *CursorContext {
-	name := d.NameAt(pos)
+	name, at := d.nameAt(pos)
 	if name == nil {
 		return nil
 	}
-	ctx := &CursorContext{NameContext: *name}
-	if ns := d.file.NamespaceAt(pos.Line, pos.Character); ns != nil {
-		ctx.Namespace, ctx.Uses = ns.Name, importsBefore(ns.Uses, pos.Line, pos.Character)
-	}
-	ctx.Scope = scopeAt(d.result, pos, ctx.EnclosingFQN)
-	return ctx
+	return &CursorContext{NameContext: *name, Scope: at.scope(), NewUse: useSitesOf(d.source, d.offsets, d.tree).at(at.offset)}
 }
 
 func (d *Document) NameAt(pos protocol.Position) *NameContext {
-	if pos.Line < 0 || pos.Line >= len(d.lines) {
-		return nil
+	name, _ := d.nameAt(pos)
+	return name
+}
+
+func (d *Document) nameAt(pos protocol.Position) (*NameContext, cursorDeclarations) {
+	if pos.Line < 0 || pos.Line >= len(d.offsets) {
+		return nil, cursorDeclarations{}
 	}
-	line := d.lines[pos.Line]
+	line := d.line(pos.Line)
 	word, wordRange := wordAtLine(line, pos)
-	joinedLine, joinedWordStart := resolve.JoinChainLines(d.lines, pos.Line, wordRange.Start.Character)
-	accessKind, subjectExpr := detectAccess(joinedLine, joinedWordStart)
-	called := isCalled(d.result.Tokens, wordRange)
-	return &NameContext{
-		URI:             d.uri,
-		Position:        pos,
-		SymbolText:      word,
-		SymbolKind:      classifySymbolKind(word),
-		AccessKind:      accessKind,
-		SubjectExpr:     subjectExpr,
-		EnclosingFQN:    enclosingClassAt(d.result, d.file, pos),
-		WordRange:       wordRange,
-		Line:            line,
-		JoinedLine:      joinedLine,
-		JoinedWordStart: joinedWordStart,
-		File:            d.file,
-		Called:          called,
-		FunctionCall:    called && accessKind == AccessNone,
-		Callback:        callbackAt(d.result.Tokens, d.lines, wordRange),
+	at := d.declarationsAt(pos)
+	off := at.offset
+	accessKind, member := memberAt(d.tree, d.source, off)
+	var called, declared bool
+	var callback *Callback
+	if word != "" {
+		tokens, start, end := d.codeTokens(), d.offset(wordRange.Start), d.offset(wordRange.End)
+		called, declared = isCalled(tokens, end), isDeclared(tokens, end)
+		callback = d.callbackAt(tokens, start, end)
 	}
+	return &NameContext{
+		URI:          d.uri,
+		Position:     pos,
+		SymbolText:   word,
+		SymbolKind:   classifySymbolKind(word),
+		AccessKind:   accessKind,
+		Member:       member,
+		EnclosingFQN: at.classFQN,
+		WordRange:    wordRange,
+		Line:         line,
+		Offset:       off,
+		File:         d.views.at(at.ns, pos),
+		Called:       called,
+		FunctionCall: called && accessKind == AccessNone,
+		Callback:     callback,
+		Declared:     declared,
+	}, at
 }
 
 func WordAt(source string, pos protocol.Position) (string, protocol.Range) {
@@ -217,45 +313,37 @@ func wordAtLine(lineByte string, pos protocol.Position) (string, protocol.Range)
 	}
 }
 
-func DetectMemberContext(trimmed string) (MemberContext, bool) {
-	for i := len(trimmed) - 1; i >= 2; i-- {
-		if i >= 2 && trimmed[i-2] == '?' && trimmed[i-1] == '-' && trimmed[i] == '>' {
-			filter := trimmed[i+1:]
-			if isMemberFilter(filter) {
-				return MemberContext{Prefix: trimmed[:i+1], Filter: filter, AccessKind: AccessNullsafe}, true
-			}
-		}
-		if trimmed[i-1] == '-' && trimmed[i] == '>' {
-			filter := trimmed[i+1:]
-			if isMemberFilter(filter) {
-				return MemberContext{Prefix: trimmed[:i+1], Filter: filter, AccessKind: AccessInstance}, true
-			}
-		}
-		if trimmed[i-1] == ':' && trimmed[i] == ':' {
-			filter := trimmed[i+1:]
-			if isMemberFilter(filter) {
-				return MemberContext{Prefix: trimmed[:i+1], Filter: filter, AccessKind: AccessStatic}, true
-			}
-		}
-	}
-	return MemberContext{}, false
+func Offset(source string, pos protocol.Position) uint32 {
+	return offsetOf(source, ast.NewLines(source), pos)
 }
 
-func detectAccess(line string, wordStart int) (AccessKind, string) {
-	i := wordStart
-	for i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') {
-		i--
+func memberAt(tree *ast.File, src string, off uint32) (AccessKind, Member) {
+	access := ast.MemberAccessAt(tree, off)
+	_, name, static := ast.MemberAccess(access)
+	if access == nil {
+		return AccessNone, Member{}
 	}
-	if i >= 3 && line[i-3] == '?' && line[i-2] == '-' && line[i-1] == '>' {
-		return AccessNullsafe, strings.TrimSpace(line[:i-3])
+	m := Member{Access: access}
+	if span := name.Bounds(); span.Start < off {
+		m.Filter = src[span.Start:min(off, span.End)]
 	}
-	if i >= 2 && line[i-2] == '-' && line[i-1] == '>' {
-		return AccessInstance, strings.TrimSpace(line[:i-2])
+	switch access := access.(type) {
+	case *ast.MethodCall:
+		m.Call = name.Bounds().Start <= off
+		if access.Nullsafe {
+			return AccessNullsafe, m
+		}
+	case *ast.StaticCall:
+		m.Call = name.Bounds().Start <= off
+	case *ast.PropertyFetch:
+		if access.Nullsafe {
+			return AccessNullsafe, m
+		}
 	}
-	if i >= 2 && line[i-2] == ':' && line[i-1] == ':' {
-		return AccessStatic, strings.TrimSpace(line[:i-2])
+	if static {
+		return AccessStatic, m
 	}
-	return AccessNone, ""
+	return AccessInstance, m
 }
 
 func classifySymbolKind(word string) ContextSymbolKind {
@@ -268,170 +356,148 @@ func classifySymbolKind(word string) ContextSymbolKind {
 	return ContextSymbolUnknown
 }
 
-func isMemberFilter(filter string) bool {
-	return filter != "" && !strings.ContainsAny(filter, " \t(=;,")
+type cursorDeclarations struct {
+	doc      *Document
+	pos      protocol.Position
+	offset   uint32
+	ns       *parser.NamespaceNode
+	classFQN string
+	scoped   ast.Node
+	scopeFQN string
 }
 
-func scopeAt(result *parser.ParseResult, pos protocol.Position, classFQN string) *Scope {
-	if result == nil {
-		return nil
-	}
-
-	scope := closureScopeAt(result, pos, classFQN)
-	if methodScope := methodScopeAt(result, pos, classFQN); methodScope != nil {
-		if scope == nil || methodScope.StartLine >= scope.StartLine {
-			scope = methodScope
+func (d *Document) declarationsAt(pos protocol.Position) cursorDeclarations {
+	at := cursorDeclarations{doc: d, pos: pos, offset: offsetOf(d.source, d.offsets, pos), ns: d.file.NamespaceAt(pos.Line, pos.Character)}
+	for _, stmt := range d.tree.Stmts {
+		if stmt.Bounds().Start > at.offset {
+			break
 		}
+		at.enclose(stmt)
 	}
-	if functionScope := functionScopeAt(result, pos); functionScope != nil {
-		if scope == nil || functionScope.StartLine >= scope.StartLine {
-			scope = functionScope
-		}
-	}
-
-	return scope
+	return at
 }
 
-func methodScopeAt(result *parser.ParseResult, pos protocol.Position, classFQN string) *Scope {
-	var best *parser.MethodDef
-	consider := func(line, endLine int, methods []parser.MethodDef) {
-		if !lineInRange(pos.Line, line, endLine) {
-			return
+func (at *cursorDeclarations) enclose(n ast.Node) {
+	if span := n.Bounds(); at.offset < span.Start || at.offset > span.End {
+		return
+	}
+	switch n := n.(type) {
+	case *ast.ClassDecl:
+		if n.Name == nil {
+			at.enterAnonymousClass(n)
+		} else {
+			at.enterClass(n.Name)
 		}
-		for i := range methods {
-			m := &methods[i]
-			if lineInRange(pos.Line, m.Line, m.EndLine) && (best == nil || m.Line > best.Line) {
-				best = m
-			}
+		at.encloseAttributes(n.Attrs)
+		if n.Args != nil {
+			at.enclose(n.Args)
 		}
+		at.encloseMembers(n.Members)
+		return
+	case *ast.InterfaceDecl:
+		at.enterClass(n.Name)
+		at.encloseAttributes(n.Attrs)
+		at.encloseMembers(n.Members)
+		return
+	case *ast.TraitDecl:
+		at.enterClass(n.Name)
+		at.encloseAttributes(n.Attrs)
+		at.encloseMembers(n.Members)
+		return
+	case *ast.EnumDecl:
+		at.enterClass(n.Name)
+		at.encloseAttributes(n.Attrs)
+		at.encloseMembers(n.Members)
+		return
+	case *ast.Method, *ast.FunctionDecl, *ast.Closure, *ast.ArrowFunction:
+		at.scoped, at.scopeFQN = n, at.classFQN
 	}
-	for _, cls := range result.Classes {
-		consider(cls.Line, cls.EndLine, cls.Methods)
-	}
-	for _, cls := range result.AnonymousClasses {
-		consider(cls.Line, cls.EndLine, cls.Methods)
-	}
-	for _, trait := range result.Traits {
-		consider(trait.Line, trait.EndLine, trait.Methods)
-	}
-	for _, enum := range result.Enums {
-		consider(enum.Line, enum.EndLine, enum.Methods)
-	}
-	if best == nil {
-		return nil
-	}
-	return &Scope{
-		Kind:       ScopeMethod,
-		Name:       best.Name,
-		ClassFQN:   classFQN,
-		MethodName: best.Name,
-		StartLine:  best.Line,
-		EndLine:    best.EndLine,
+	ast.Children(n, at.enclose)
+}
+
+func (at *cursorDeclarations) encloseAttributes(groups []*ast.AttributeGroup) {
+	for _, group := range groups {
+		if group != nil {
+			at.enclose(group)
+		}
 	}
 }
 
-func functionScopeAt(result *parser.ParseResult, pos protocol.Position) *Scope {
-	for _, fn := range result.Functions {
-		if !lineInRange(pos.Line, fn.Line, fn.EndLine) {
-			continue
+func (at *cursorDeclarations) encloseMembers(members []ast.Member) {
+	i := sort.Search(len(members), func(i int) bool { return members[i].Bounds().End >= at.offset })
+	for ; i < len(members) && members[i].Bounds().Start <= at.offset; i++ {
+		at.enclose(members[i])
+	}
+}
+
+func (at *cursorDeclarations) scope() *Scope {
+	switch n := at.scoped.(type) {
+	case *ast.Method:
+		scope := &Scope{Kind: ScopeMethod, ClassFQN: at.scopeFQN, StartLine: at.line(n.Start), EndLine: at.endLine(n.Span)}
+		if n.Name != nil {
+			scope.Name = n.Name.Text(at.doc.source)
+			scope.MethodName = scope.Name
+			scope.StartLine = at.line(n.Name.Start)
 		}
-		return &Scope{
-			Kind:      ScopeFunction,
-			Name:      fn.Name,
-			StartLine: fn.Line,
-			EndLine:   fn.EndLine,
-		}
+		return scope
+	case *ast.FunctionDecl:
+		return &Scope{Kind: ScopeFunction, Name: n.Name.Text(at.doc.source), StartLine: at.line(n.Name.Start), EndLine: at.endLine(n.Span)}
+	case *ast.Closure, *ast.ArrowFunction:
+		span := n.Bounds()
+		return &Scope{Kind: ScopeClosure, ClassFQN: at.scopeFQN, StartLine: at.line(span.Start), EndLine: at.endLine(span)}
 	}
 	return nil
 }
 
-func closureScopeAt(result *parser.ParseResult, pos protocol.Position, classFQN string) *Scope {
-	var best *Scope
-	for i := 0; i < len(result.Tokens); i++ {
-		if result.Tokens[i].Kind != parser.TokenFunction {
-			continue
-		}
-		next := parser.NextSignificant(result.Tokens, i+1)
-		if next < 0 || result.Tokens[next].Kind == parser.TokenIdentifier {
-			continue
-		}
-		if result.Tokens[next].Kind != parser.TokenOpenParen {
-			continue
-		}
-
-		closeParen := parser.MatchingClose(result.Tokens, next)
-		if closeParen < 0 {
-			continue
-		}
-
-		body := parser.NextSignificant(result.Tokens, closeParen+1)
-		if body >= 0 && result.Tokens[body].Kind == parser.TokenUse {
-			useOpen := parser.NextSignificant(result.Tokens, body+1)
-			if useOpen >= 0 && result.Tokens[useOpen].Kind == parser.TokenOpenParen {
-				useClose := parser.MatchingClose(result.Tokens, useOpen)
-				if useClose < 0 {
-					continue
-				}
-				body = parser.NextSignificant(result.Tokens, useClose+1)
-			}
-		}
-		for body >= 0 && body < len(result.Tokens) &&
-			result.Tokens[body].Kind != parser.TokenOpenBrace &&
-			result.Tokens[body].Kind != parser.TokenDoubleArrow &&
-			result.Tokens[body].Kind != parser.TokenSemicolon {
-			body = parser.NextSignificant(result.Tokens, body+1)
-		}
-		if body >= 0 && result.Tokens[body].Kind == parser.TokenDoubleArrow {
-			bodyStart := parser.NextSignificant(result.Tokens, body+1)
-			bodyEnd := parser.ArrowExpressionEnd(result.Tokens, bodyStart)
-			if bodyStart < 0 || bodyEnd < 0 {
-				continue
-			}
-
-			start := result.Tokens[i]
-			end := result.Tokens[bodyEnd]
-			if !posInTokenRange(pos, start, end) {
-				continue
-			}
-
-			candidate := &Scope{
-				Kind:      ScopeClosure,
-				ClassFQN:  classFQN,
-				StartLine: start.Line,
-				EndLine:   end.Line,
-			}
-			if best == nil || candidate.StartLine >= best.StartLine {
-				best = candidate
-			}
-			continue
-		}
-
-		if body < 0 || result.Tokens[body].Kind != parser.TokenOpenBrace {
-			continue
-		}
-
-		closeBrace := parser.MatchingClose(result.Tokens, body)
-		if closeBrace < 0 {
-			continue
-		}
-
-		startLine := result.Tokens[i].Line
-		endLine := result.Tokens[closeBrace].Line
-		if !lineInRange(pos.Line, startLine, endLine) {
-			continue
-		}
-
-		candidate := &Scope{
-			Kind:      ScopeClosure,
-			ClassFQN:  classFQN,
-			StartLine: startLine,
-			EndLine:   endLine,
-		}
-		if best == nil || candidate.StartLine >= best.StartLine {
-			best = candidate
-		}
+func (at *cursorDeclarations) enterClass(name *ast.Identifier) {
+	at.classFQN = ""
+	at.scoped = nil
+	if name == nil {
+		return
 	}
-	return best
+	at.classFQN = at.doc.classFQN(at.ns, name)
+}
+
+func (d *Document) classFQN(ns *parser.NamespaceNode, name *ast.Identifier) string {
+	if fqn, ok := d.fqns[name]; ok {
+		return fqn
+	}
+	fqn := name.Text(d.source)
+	if ns != nil && ns.Name != "" {
+		fqn = ns.Name + "\\" + fqn
+	}
+	if d.fqns == nil {
+		d.fqns = make(map[*ast.Identifier]string)
+	}
+	d.fqns[name] = fqn
+	return fqn
+}
+
+func (at *cursorDeclarations) enterAnonymousClass(decl *ast.ClassDecl) {
+	anon := at.doc.file.AnonymousClassAt(at.pos.Line, at.pos.Character)
+	if anon == nil {
+		return
+	}
+	line, col := at.doc.offsets.Position(decl.Start)
+	if anon.StartLine < line || anon.StartLine == line && anon.StartCol < col {
+		return
+	}
+	at.classFQN = anon.FullName
+	at.scoped = nil
+}
+
+func (at *cursorDeclarations) line(offset uint32) int {
+	line, _ := at.doc.offsets.Position(offset)
+	return line
+}
+
+func (at *cursorDeclarations) endLine(span ast.Span) int {
+	return at.line(max(span.End, span.Start+1) - 1)
+}
+
+func offsetOf(src string, lines ast.Lines, pos protocol.Position) uint32 {
+	off, _ := lines.Offset(pos.Line, pos.Character, len(src))
+	return off
 }
 
 func importsBefore(uses []parser.UseNode, line, character int) []parser.UseNode {
@@ -439,53 +505,4 @@ func importsBefore(uses []parser.UseNode, line, character int) []parser.UseNode 
 		return uses[i].StartLine > line || uses[i].StartLine == line && uses[i].StartCol > character
 	})
 	return uses[:end:end]
-}
-
-func enclosingClassAt(result *parser.ParseResult, file *parser.FileNode, pos protocol.Position) string {
-	if anon := file.AnonymousClassAt(pos.Line, pos.Character); anon != nil {
-		return anon.FullName
-	}
-	if result == nil {
-		return ""
-	}
-
-	for _, cls := range result.Classes {
-		if lineInRange(pos.Line, cls.Line, cls.EndLine) {
-			return cls.FullName
-		}
-	}
-	for _, trait := range result.Traits {
-		if lineInRange(pos.Line, trait.Line, trait.EndLine) {
-			return trait.FullName
-		}
-	}
-	for _, enum := range result.Enums {
-		if lineInRange(pos.Line, enum.Line, enum.EndLine) {
-			return enum.FullName
-		}
-	}
-	for _, iface := range result.Interfaces {
-		if lineInRange(pos.Line, iface.Line, iface.EndLine) {
-			return iface.FullName
-		}
-	}
-
-	return ""
-}
-
-func posInTokenRange(pos protocol.Position, start, end parser.Token) bool {
-	if pos.Line < start.Line || pos.Line > end.Line {
-		return false
-	}
-	if pos.Line == start.Line && pos.Character < start.Column {
-		return false
-	}
-	if pos.Line == end.Line && pos.Character > end.Column+len(end.Value) {
-		return false
-	}
-	return true
-}
-
-func lineInRange(line, start, end int) bool {
-	return line >= start && line <= end
 }

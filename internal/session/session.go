@@ -14,6 +14,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/checks"
 	"github.com/Tusk-PHP/lsp/internal/completion"
 	"github.com/Tusk-PHP/lsp/internal/config"
+	"github.com/Tusk-PHP/lsp/internal/container"
 	"github.com/Tusk-PHP/lsp/internal/diagnostics"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
@@ -21,10 +22,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/hover"
 	"github.com/Tusk-PHP/lsp/internal/inlayhint"
 	"github.com/Tusk-PHP/lsp/internal/models"
-	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
-	"github.com/Tusk-PHP/lsp/internal/textpos"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
 )
 
@@ -34,8 +32,9 @@ type Options struct {
 	// it has one, else the file on disk. Blade views read the components
 	// they use through it. Nil reads from disk.
 	Read func(uri string) string
-	// Logger receives the external tools' output (PHPStan, Pint). Nil
-	// discards it.
+	// Logger receives the workspace build's messages, the external tools'
+	// output (PHPStan, Pint) and the failures of native rules. Nil discards
+	// them.
 	Logger *log.Logger
 }
 
@@ -75,7 +74,7 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 
 	s := &Session{ws: ws}
 	cfg := ws.Config()
-	engine := diagnostics.TypeEngine(ws.Index, ws.Container)
+	engine := container.NewEngine(ws.Index, ws.Container)
 
 	s.diag = diagnostics.NewProvider(ws.Index, ws.Framework, ws.RootPath, logger, cfg)
 	s.diag.ResolveTypes(ws.Container)
@@ -90,12 +89,10 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.diag.Blade = s.blade
 	if ws.ViewData != nil {
 		s.viewTypes = &frameworklaravel.ViewTypes{
-			Data:  ws.ViewData,
-			Index: ws.Index,
-			Read:  read,
-			Resolve: func(expr, source string, file *parser.FileNode, line, col int) string {
-				return engine.Resolver().ExpressionClass(expr, source, textpos.Position{Line: line, Character: col}, file)
-			},
+			Data:     ws.ViewData,
+			Index:    ws.Index,
+			Read:     read,
+			Resolver: engine.Resolver,
 		}
 		s.diag.ViewTypes = s.viewTypes
 	}
@@ -116,14 +113,10 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 
 	s.hover = hover.NewProvider(ws.Index, ws.Container, ws.Framework)
 	s.hover.SetArrayResolver(arrays)
-	s.hover.SetTypedChainResolver(s.typedExpression)
 
 	s.inlayHint = inlayhint.NewProvider(ws.Index, ws.Container)
-	s.inlayHint.SetTypedChainResolver(s.typedExpression)
 
 	s.analyzer = analyzer.NewAnalyzer(ws.Index, ws.Container)
-	s.analyzer.SetChainResolver(s.expression)
-	s.analyzer.SetTypedChainResolver(s.typedExpression)
 	if ws.RouteIndex != nil {
 		s.analyzer.SetLaravelRouteIndex(ws.RouteIndex)
 	}
@@ -226,13 +219,13 @@ func (s *Session) NativeFindings(uri, source string) []checks.Finding {
 func (s *Session) SourceFiles() []string {
 	var paths []string
 	for _, uri := range s.ws.Index.GetAllFileURIs() {
-		if path := symbols.URIToPath(uri); path != "" && workspace.IsPHPSource(path) {
+		if path, err := symbols.URIToPath(uri); err == nil && workspace.IsPHPSource(path) {
 			paths = append(paths, path)
 		}
 	}
 	// Blade views declare no symbols, but they are checked like the rest.
 	for _, uri := range s.ws.Index.TemplateFileURIs() {
-		if path := symbols.URIToPath(uri); path != "" && workspace.IsBlade(path) {
+		if path, err := symbols.URIToPath(uri); err == nil && workspace.IsBlade(path) {
 			paths = append(paths, path)
 		}
 	}
@@ -254,18 +247,6 @@ func (s *Session) InlayHints() *inlayhint.Provider { return s.inlayHint }
 // help. A transport adds only what it owns, such as the commands its client
 // can run.
 func (s *Session) Analyzer() *analyzer.Analyzer { return s.analyzer }
-
-// expression gives the class an expression evaluates to, as completion
-// resolves it, for the analyzer, which types method chains the same way.
-func (s *Session) expression(expr, source string, pos textpos.Position, file *parser.FileNode) string {
-	return s.completion.ResolveExpressionType(expr, source, pos, file)
-}
-
-// typedExpression gives an expression's type with its generic arguments, as
-// completion resolves it, for hover, inlay hints and the analyzer.
-func (s *Session) typedExpression(expr, source string, pos textpos.Position, file *parser.FileNode) resolve.ResolvedType {
-	return s.completion.ResolveExpressionTypeTyped(expr, source, pos, file)
-}
 
 // Views resolves Laravel view names, with the project's registered
 // namespaces.

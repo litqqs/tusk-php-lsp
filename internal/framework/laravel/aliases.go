@@ -1,15 +1,17 @@
 package laravel
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/composer"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 // defaultAliases are the aliases Laravel registers for every app
@@ -75,8 +77,8 @@ var defaultAliases = map[string]string{
 // resolves, hovers and goes to its target. An alias whose target isn't
 // indexed stays unknown.
 type Aliases struct {
-	rootPath string
-	grammars func() phpparser.GrammarRange
+	rootPath  string
+	grammarOf func(uri string) phpparser.GrammarRange
 	// byName maps a lower-case alias to its name as written and its target.
 	byName atomic.Pointer[map[string]alias]
 }
@@ -87,8 +89,8 @@ type alias struct {
 
 // NewAliases returns the aliases of the Laravel app at rootPath. They are
 // empty until Load reads them.
-func NewAliases(rootPath string, grammars func() phpparser.GrammarRange) *Aliases {
-	return &Aliases{rootPath: rootPath, grammars: grammars}
+func NewAliases(rootPath string, grammarOf func(uri string) phpparser.GrammarRange) *Aliases {
+	return &Aliases{rootPath: rootPath, grammarOf: grammarOf}
 }
 
 // Load reads the aliases from the project: Laravel's defaults, then
@@ -107,8 +109,9 @@ func (a *Aliases) Load() {
 	for name, target := range defaultAliases {
 		add(name, target)
 	}
-	if data, err := os.ReadFile(filepath.Join(a.rootPath, "config", "app.php")); err == nil {
-		for name, target := range configAliases(string(data), a.grammars()) {
+	appConfig := filepath.Join(a.rootPath, "config", "app.php")
+	if data, err := textpos.ReadText(appConfig); err == nil {
+		for name, target := range configAliases(data, a.grammarOf(symbols.PathToURI(appConfig))) {
 			add(name, target)
 		}
 	}
@@ -174,36 +177,24 @@ func (a *Aliases) Generate(fqn string, idx *symbols.Index) (string, string, bool
 // `'Name' => Some\Class::class` or `'Name' => 'Some\Class'` pair in its value,
 // including inside `Facade::defaultAliases()->merge([...])`.
 func configAliases(source string, grammars phpparser.GrammarRange) map[string]string {
-	result := parser.New().Parse(source)
+	toks := phpTokens(source)
 	file := parser.ParseFileIn(source, grammars)
-	tokens := result.Tokens
 	aliases := map[string]string{}
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i].Kind != parser.TokenStringLiteral || trimQuotedLiteral(tokens[i].Value) != "aliases" {
+	for i := 0; i+1 < len(toks); i++ {
+		if key, ok := firstStringLiteral(toks[i:]); !ok || key != "aliases" || toks[i+1].Kind != token.DoubleArrow {
 			continue
 		}
-		arrow := parser.NextSignificant(tokens, i+1)
-		if arrow < 0 || tokens[arrow].Kind != parser.TokenDoubleArrow {
-			continue
-		}
-		end := valueEnd(tokens, arrow+1)
-		for j := arrow + 1; j < end; j++ {
-			if tokens[j].Kind != parser.TokenStringLiteral {
+		end := valueEnd(toks, i+2)
+		for j := i + 2; j+1 < end; j++ {
+			name, ok := firstStringLiteral(toks[j:])
+			if !ok || toks[j+1].Kind != token.DoubleArrow {
 				continue
 			}
-			pairArrow := parser.NextSignificant(tokens, j+1)
-			if pairArrow < 0 || pairArrow >= end || tokens[pairArrow].Kind != parser.TokenDoubleArrow {
-				continue
-			}
-			valueStop := valueEnd(tokens, pairArrow+1)
-			if valueStop > end {
-				valueStop = end
-			}
-			value := tokens[pairArrow+1 : valueStop]
-			name := trimQuotedLiteral(tokens[j].Value)
+			valueStop := min(valueEnd(toks, j+2), end)
+			value := toks[j+2 : valueStop]
 			if target, ok := parseClassConstExpr(value, file); ok {
 				aliases[name] = target
-			} else if target, ok := firstStringLiteral(value); ok && len(trimInsignificantTokens(value)) == 1 {
+			} else if target, ok := firstStringLiteral(value); ok && len(value) == 1 {
 				aliases[name] = target
 			}
 			j = valueStop
@@ -213,24 +204,65 @@ func configAliases(source string, grammars phpparser.GrammarRange) map[string]st
 	return aliases
 }
 
-// valueEnd returns the index of the comma or closing bracket that ends the
-// expression starting at start.
-func valueEnd(tokens []parser.Token, start int) int {
+func valueEnd(toks []phpToken, start int) int {
 	depth := 0
-	for i := start; i < len(tokens); i++ {
-		switch tokens[i].Kind {
-		case parser.TokenOpenParen, parser.TokenOpenBracket, parser.TokenOpenBrace:
+	for i := start; i < len(toks); i++ {
+		switch toks[i].Kind {
+		case token.LeftParen, token.LeftBracket, token.Attribute, token.LeftBrace:
 			depth++
-		case parser.TokenCloseParen, parser.TokenCloseBracket, parser.TokenCloseBrace:
+		case token.RightParen, token.RightBracket, token.RightBrace:
 			if depth == 0 {
 				return i
 			}
 			depth--
-		case parser.TokenComma, parser.TokenSemicolon:
+		case token.Comma, token.Semicolon:
 			if depth == 0 {
 				return i
 			}
 		}
 	}
-	return len(tokens)
+	return len(toks)
+}
+
+func firstStringLiteral(toks []phpToken) (string, bool) {
+	if len(toks) == 0 || toks[0].Kind != token.ConstantString {
+		return "", false
+	}
+	return lexer.Unquote(toks[0].Value)
+}
+
+func parseClassConstExpr(toks []phpToken, file *parser.FileNode) (string, bool) {
+	if len(toks) < 3 || toks[len(toks)-2].Kind != token.DoubleColon || toks[len(toks)-1].Kind != token.Class {
+		return "", false
+	}
+	name := resolveImportedClassName(tokenText(toks[:len(toks)-2]), file)
+	return name, name != ""
+}
+
+func tokenText(toks []phpToken) string {
+	var b strings.Builder
+	for _, tok := range toks {
+		b.WriteString(tok.Value)
+	}
+	return b.String()
+}
+
+func resolveImportedClassName(name string, file *parser.FileNode) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimPrefix(name, `\`)
+	if name == "" {
+		return ""
+	}
+	if strings.Contains(name, `\`) {
+		return name
+	}
+	for _, use := range file.Uses {
+		if use.Alias == name {
+			return use.FullName
+		}
+	}
+	if file.Namespace != "" {
+		return file.Namespace + `\` + name
+	}
+	return name
 }

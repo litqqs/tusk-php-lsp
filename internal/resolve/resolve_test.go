@@ -345,97 +345,6 @@ echo $providerClass;
 	})
 }
 
-func TestInferLiteralType(t *testing.T) {
-	tests := []struct {
-		expr, want string
-	}{
-		{"'hello'", "string"},
-		{`"hello"`, "string"},
-		{"true", "bool"},
-		{"false", "bool"},
-		{"null", "null"},
-		{"[1, 2]", "array"},
-		{"array(1)", "array"},
-		{"42", "int"},
-		{"-5", "int"},
-		{"3.14", "float"},
-		{"1e10", "float"},
-		{"", ""},
-		{"$var", ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expr, func(t *testing.T) {
-			if got := InferLiteralType(tt.expr); got != tt.want {
-				t.Errorf("InferLiteralType(%q) = %q, want %q", tt.expr, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestJoinChainLines(t *testing.T) {
-	t.Run("single line no-op", func(t *testing.T) {
-		lines := []string{"Category::query()->get()"}
-		joined, offset := JoinChainLines(lines, 0, 24)
-		if joined != "Category::query()->get()" || offset != 24 {
-			t.Errorf("got %q offset %d", joined, offset)
-		}
-	})
-
-	t.Run("two-line chain", func(t *testing.T) {
-		lines := []string{"Category::query()", "    ->get()"}
-		joined, _ := JoinChainLines(lines, 1, 6)
-		if joined != "Category::query()    ->get()" {
-			t.Errorf("got %q", joined)
-		}
-	})
-
-	t.Run("three-line chain", func(t *testing.T) {
-		lines := []string{"Category::query()", "    ->with('rel')", "    ->get()"}
-		joined, _ := JoinChainLines(lines, 2, 6)
-		if joined != "Category::query()    ->with('rel')    ->get()" {
-			t.Errorf("got %q", joined)
-		}
-	})
-
-	t.Run("argument list of hundreds of lines with brackets in strings", func(t *testing.T) {
-		lines := []string{"$x = 1;", "Collection::make(["}
-		for i := 0; i < 400; i++ {
-			lines = append(lines, `    ['form' => '[{"a":[1]}]'],`)
-		}
-		lines = append(lines, "])->each(fn ($i) => $i);")
-		last := len(lines) - 1
-		joined, offset := JoinChainLines(lines, last, 4)
-		if !strings.HasPrefix(joined, "Collection::make([") || !strings.HasPrefix(joined[offset:], "each(") {
-			t.Errorf("joined starts %q, at offset %q", joined[:min(30, len(joined))], joined[offset:min(offset+10, len(joined))])
-		}
-	})
-
-	t.Run("non-chain line not joined", func(t *testing.T) {
-		lines := []string{"$x = 1;", "$y = 2;"}
-		joined, offset := JoinChainLines(lines, 1, 3)
-		if joined != "$y = 2;" || offset != 3 {
-			t.Errorf("got %q offset %d", joined, offset)
-		}
-	})
-
-	t.Run("out of bounds", func(t *testing.T) {
-		lines := []string{"hello"}
-		joined, offset := JoinChainLines(lines, 5, 0)
-		if joined != "" || offset != 0 {
-			t.Errorf("got %q offset %d", joined, offset)
-		}
-	})
-
-	t.Run("nullsafe chain", func(t *testing.T) {
-		lines := []string{"$user", "    ?->getName()"}
-		joined, _ := JoinChainLines(lines, 1, 6)
-		if joined != "$user    ?->getName()" {
-			t.Errorf("got %q", joined)
-		}
-	})
-}
-
 func TestBuildFQN(t *testing.T) {
 	if got := BuildFQN("App", "Service"); got != "App\\Service" {
 		t.Errorf("got %q", got)
@@ -493,30 +402,6 @@ func TestIsWordChar(t *testing.T) {
 	}
 }
 
-func TestExtractContainerCallArg(t *testing.T) {
-	tests := []struct {
-		input, want string
-	}{
-		{"app('request')", "request"},
-		{`app("cache")`, "cache"},
-		{"resolve('log')", "log"},
-		{"$container->get('mailer')", "mailer"},
-		{"$this->app->make('auth')", "auth"},
-		{"app('request', 'extra')", "request"},
-		{"someFunc('x')", ""},
-		{"no parens", ""},
-		{"app(Request::class)", "Request::class"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := ExtractContainerCallArg(tt.input); got != tt.want {
-				t.Errorf("ExtractContainerCallArg(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestGetLineAt(t *testing.T) {
 	source := "line0\nline1\nline2"
 	if got := GetLineAt(source, 1); got != "line1" {
@@ -532,17 +417,6 @@ func TestGetWordAt(t *testing.T) {
 	w := GetWordAt(source, textpos.Position{Line: 0, Character: 0})
 	if w != "$user" {
 		t.Errorf("got %q", w)
-	}
-}
-
-func TestInferLiteralTypeClassConstant(t *testing.T) {
-	for expr, want := range map[string]string{
-		"self::class": "string", "static::class": "string", "parent::class": "string",
-		"Foo::class": "string", "\\App\\Foo::class": "string", "Foo::CLASS_NAME": "",
-	} {
-		if got := InferLiteralType(expr); got != want {
-			t.Errorf("InferLiteralType(%q) = %q, want %q", expr, got, want)
-		}
 	}
 }
 
@@ -771,5 +645,41 @@ use Monolog\Logger;
 		r.ResolveClassName("Logger", file)
 		r.ResolveClassName("Logger|Service|null", file)
 		r.ResolveClassName("(Logger&\\Countable)|null", file)
+	}
+}
+
+func TestNativeParameterTypesAreReadAsTypes(t *testing.T) {
+	src := `<?php
+namespace App;
+class User {}
+class Repo {
+    public function find(?User $u, int|string $s, User|int $m): void {
+        echo $u, $s, $m;
+    }
+}
+function run(?User $u, int|string $s): void {
+    echo $u, $s;
+}
+`
+	idx := symbols.NewIndex()
+	idx.IndexFile("file:///a.php", src)
+	r := NewResolver(idx)
+	file := parser.ParseFile(src, token.Latest)
+	lines := SplitLines(src)
+	for _, c := range []struct {
+		line int
+		v    string
+		want string
+	}{
+		{5, "$u", `?App\User`},
+		{5, "$s", `int|string`},
+		{5, "$m", `App\User|int`},
+		{9, "$u", `?App\User`},
+		{9, "$s", `int|string`},
+	} {
+		col := strings.Index(lines[c.line], c.v) + 1
+		if got := r.ResolveVariableTypeTyped(c.v, lines, textpos.Position{Line: c.line, Character: col}, file).FullString(); got != c.want {
+			t.Errorf("%s on line %d: got %q, want %q", c.v, c.line, got, c.want)
+		}
 	}
 }

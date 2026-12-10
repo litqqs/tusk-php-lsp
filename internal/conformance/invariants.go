@@ -14,10 +14,11 @@ import (
 
 // violation is a single invariant failure.
 type violation struct {
-	file string
-	line int
-	col  int
-	msg  string
+	file  string
+	line  int
+	col   int
+	msg   string
+	fatal bool
 }
 
 func (v violation) String() string {
@@ -29,6 +30,10 @@ func (v violation) String() string {
 
 func fileViolation(file, msg string) violation {
 	return violation{file: file, line: -1, col: -1, msg: msg}
+}
+
+func fatalViolation(file, msg string) violation {
+	return violation{file: file, line: -1, col: -1, msg: msg, fatal: true}
 }
 
 func posViolation(file string, line, col int, msg string) violation {
@@ -101,15 +106,8 @@ func checkParserErrorPositions(entry corpusEntry) []violation {
 		return nil
 	}
 
-	// Re-parse with raw parser to access Errors slice.
-	p := parser.New()
-	result := p.Parse(entry.source)
-	if result == nil {
-		return nil
-	}
-
 	var vs []violation
-	for _, e := range result.Errors {
+	for _, e := range file.Errors {
 		if e.Line < 0 || e.Column < 0 {
 			vs = append(vs, fileViolation(entry.path,
 				fmt.Sprintf("ParseError has negative position: line=%d col=%d msg=%q", e.Line, e.Column, e.Message)))
@@ -173,11 +171,11 @@ func checkSymbolValidity(entry corpusEntry, idx *symbols.Index, lineCount int) [
 			continue
 		}
 		if sym.Name == "" {
-			vs = append(vs, fileViolation(entry.path,
+			vs = append(vs, fatalViolation(entry.path,
 				fmt.Sprintf("Symbol with FQN %q has empty Name", sym.FQN)))
 		}
 		if sym.FQN == "" {
-			vs = append(vs, fileViolation(entry.path,
+			vs = append(vs, fatalViolation(entry.path,
 				fmt.Sprintf("Symbol %q has empty FQN", sym.Name)))
 		}
 		if sym.URI == "" {
@@ -372,7 +370,7 @@ func checkDocumentSymbolsInvariant(entry corpusEntry, syms []protocol.DocumentSy
 			return // guard against pathological nesting
 		}
 		if s.Name == "" {
-			vs = append(vs, fileViolation(entry.path, "GetDocumentSymbols: symbol with empty name"))
+			vs = append(vs, fatalViolation(entry.path, "GetDocumentSymbols: symbol with empty name"))
 		}
 		r := s.Range
 		sr := s.SelectionRange

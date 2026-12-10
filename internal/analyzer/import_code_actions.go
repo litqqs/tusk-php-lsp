@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 )
@@ -62,20 +64,20 @@ func (a *Analyzer) importUnusedImportQuickFixes(uri, source string, params proto
 	return actions
 }
 
-func (a *Analyzer) importOrganizeImportsAction(uri, source string, file *parser.FileNode, only []protocol.CodeActionKind) *protocol.CodeAction {
+func (a *Analyzer) importOrganizeImportsAction(uri string, toks codeTokens, tree *ast.File, file *parser.FileNode, lexed []lexer.Token, only []protocol.CodeActionKind) *protocol.CodeAction {
 	if !protocol.CodeActionSourceOrganizeImports.In(only) {
 		return nil
 	}
 
-	block, ok := safeImportCodeActionBlock(source, file)
+	block, ok := safeImportCodeActionBlock(toks, file)
 	if !ok {
 		return nil
 	}
 
-	lines := strings.Split(source, "\n")
+	refs := parser.ImportReferencesOf(toks.src, tree, file.Uses, func() []lexer.Token { return lexed })
 	kept := make([]importCodeActionLine, 0, len(block.lines))
 	for _, line := range block.lines {
-		if importCodeActionUsed(line.useStmt, lines) {
+		if refs.Used(line.useStmt) {
 			kept = append(kept, line)
 		}
 	}
@@ -95,7 +97,7 @@ func (a *Analyzer) importOrganizeImportsAction(uri, source string, file *parser.
 	})
 
 	replacement := renderImportCodeActionBlock(kept)
-	current := strings.Join(lines[block.startLine:block.endLine+1], "\n")
+	current := toks.src[toks.lines[block.startLine]:toks.lineEnd(block.endLine)]
 	if replacement == current {
 		return nil
 	}
@@ -108,7 +110,7 @@ func (a *Analyzer) importOrganizeImportsAction(uri, source string, file *parser.
 				uri: {{
 					Range: protocol.Range{
 						Start: protocol.Position{Line: block.startLine, Character: 0},
-						End:   importBlockReplaceEnd(lines, block.endLine),
+						End:   importBlockReplaceEnd(toks, block.endLine),
 					},
 					NewText: replacement,
 				}},
@@ -117,34 +119,33 @@ func (a *Analyzer) importOrganizeImportsAction(uri, source string, file *parser.
 	}
 }
 
-func safeImportCodeActionBlock(source string, file *parser.FileNode) (importCodeActionBlock, bool) {
+func safeImportCodeActionBlock(toks codeTokens, file *parser.FileNode) (importCodeActionBlock, bool) {
 	if file == nil || len(file.Uses) == 0 {
 		return importCodeActionBlock{}, false
 	}
 
-	lines := strings.Split(source, "\n")
 	block := importCodeActionBlock{
 		startLine: file.Uses[0].StartLine,
 		endLine:   file.Uses[len(file.Uses)-1].StartLine,
 		lines:     make([]importCodeActionLine, 0, len(file.Uses)),
 	}
-	if block.startLine < 0 || block.endLine >= len(lines) || block.startLine > block.endLine {
+	if block.startLine < 0 || block.endLine >= len(toks.lines) || block.startLine > block.endLine {
 		return importCodeActionBlock{}, false
 	}
 
 	useByLine := make(map[int]parser.UseNode, len(file.Uses))
 	for _, useStmt := range file.Uses {
-		if useStmt.StartLine < 0 || useStmt.StartLine >= len(lines) {
+		if useStmt.StartLine < 0 || useStmt.StartLine >= len(toks.lines) {
 			return importCodeActionBlock{}, false
 		}
-		if !isSimpleImportUseLine(lines[useStmt.StartLine]) {
+		if !isSimpleImportUseLine(toks.line(useStmt.StartLine)) {
 			return importCodeActionBlock{}, false
 		}
 		useByLine[useStmt.StartLine] = useStmt
 	}
 
 	for lineNo := block.startLine; lineNo <= block.endLine; lineNo++ {
-		line := lines[lineNo]
+		line := toks.line(lineNo)
 		if useStmt, ok := useByLine[lineNo]; ok {
 			block.lines = append(block.lines, importCodeActionLine{
 				useStmt: useStmt,
@@ -182,11 +183,11 @@ func renderImportCodeActionBlock(lines []importCodeActionLine) string {
 	return b.String()
 }
 
-func importBlockReplaceEnd(lines []string, endLine int) protocol.Position {
-	if endLine+1 < len(lines) {
+func importBlockReplaceEnd(toks codeTokens, endLine int) protocol.Position {
+	if endLine+1 < len(toks.lines) {
 		return protocol.Position{Line: endLine + 1, Character: 0}
 	}
-	return protocol.Position{Line: endLine, Character: len(lines[endLine])}
+	return protocol.Position{Line: endLine, Character: len(toks.line(endLine))}
 }
 
 func importWholeLineRange(lines []string, line int) protocol.Range {
@@ -217,58 +218,4 @@ func importKindOrder(kind string) int {
 	default:
 		return 0
 	}
-}
-
-func importCodeActionUsed(u parser.UseNode, lines []string) bool {
-	alias := u.Alias
-	if alias == "" {
-		if idx := strings.LastIndex(u.FullName, "\\"); idx >= 0 {
-			alias = u.FullName[idx+1:]
-		} else {
-			alias = u.FullName
-		}
-	}
-
-	for i, line := range lines {
-		if i == u.StartLine {
-			continue
-		}
-		if containsImportCodeActionWord(line, alias) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsImportCodeActionWord(line, name string) bool {
-	trimmed := strings.TrimSpace(line)
-	if !strings.Contains(trimmed, name) {
-		return false
-	}
-
-	start := 0
-	for {
-		idx := strings.Index(line[start:], name)
-		if idx < 0 {
-			return false
-		}
-		absIdx := start + idx
-		before := absIdx - 1
-		after := absIdx + len(name)
-
-		leftOK := before < 0 || !isImportCodeActionIdentChar(line[before])
-		rightOK := after >= len(line) || !isImportCodeActionIdentChar(line[after])
-		if leftOK && rightOK {
-			return true
-		}
-
-		start = absIdx + 1
-		if start >= len(line) {
-			return false
-		}
-	}
-}
-
-func isImportCodeActionIdentChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
 }

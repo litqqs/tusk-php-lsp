@@ -4,10 +4,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tusk-PHP/lsp/internal/parser"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 func TestFunctionCallMarksOnlyANameCalledAsAFunction(t *testing.T) {
@@ -38,6 +40,7 @@ func TestFunctionCallMarksOnlyANameCalledAsAFunction(t *testing.T) {
 		{"#[Other([1], f(2)), Ar|ea(1)]\nfunction f() {}", false},
 		{"$ar|ea(1);", false},
 		{"echo ar|ea", false},
+		{"switch ($x) { ca|se (float) $y: }", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.src, func(t *testing.T) {
@@ -46,7 +49,7 @@ func TestFunctionCallMarksOnlyANameCalledAsAFunction(t *testing.T) {
 			src = src[:offset] + src[offset+1:]
 			line := strings.Count(src[:offset], "\n")
 			char := offset - strings.LastIndex(src[:offset], "\n") - 1
-			ctx := Analyze("file:///a.php", src, protocol.Position{Line: line, Character: char}, phpparser.OnlyGrammar(token.Latest))
+			ctx := analyzeText("file:///a.php", src, protocol.Position{Line: line, Character: char}, phpparser.OnlyGrammar(token.Latest))
 			if ctx == nil {
 				t.Fatal("expected cursor context")
 			}
@@ -58,7 +61,7 @@ func TestFunctionCallMarksOnlyANameCalledAsAFunction(t *testing.T) {
 }
 
 func TestFunctionCallWithoutTokens(t *testing.T) {
-	if isCalled(nil, protocol.Range{End: protocol.Position{Line: 1, Character: 4}}) {
+	if isCalled(nil, 4) {
 		t.Error("no tokens, no call")
 	}
 }
@@ -69,18 +72,35 @@ func TestCallAtFindsTheCalleeAndArgumentFromTokens(t *testing.T) {
 		ok       bool
 		callee   string
 		argument int
+		named    string
 	}{
-		{"area(|", true, "area", 0},
-		{"area($a, 'x, y', |", true, "area", 2},
-		{"area(f(1, 2), |", true, "area", 1},
-		{"area([1, 2, |", true, "area", 0},
-		{"area(\n    $a,\n    |", true, "area", 1},
-		{"$r->area($a, /* , */ |", true, "area", 1},
-		{"area(1); |", false, "", 0},
-		{"function () { |", false, "", 0},
-		{"area(function () { $x = [1]; }, |", true, "area", 1},
-		{"$fn(|", false, "", 0},
-		{"|", false, "", 0},
+		{"area(|", true, "area", 0, ""},
+		{"area($a, 'x, y', |", true, "area", 2, ""},
+		{"area(f(1, 2), |", true, "area", 1, ""},
+		{"area([1, 2, |", true, "area", 0, ""},
+		{"area(\n    $a,\n    |", true, "area", 1, ""},
+		{"$r->area($a, /* , */ |", true, "area", 1, ""},
+		{"area(1); |", false, "", 0, ""},
+		{"function () { |", false, "", 0, ""},
+		{"area(function () { $x = [1]; }, |", true, "area", 1, ""},
+		{"$fn(|", false, "", 0, ""},
+		{"|", false, "", 0, ""},
+		{"area(height: |", true, "area", 0, "height"},
+		{"area(1, height: f(2), width: |", true, "area", 2, "width"},
+		{"area(height: [a: 1, |", true, "area", 0, "height"},
+		{"area(f(x: 1), |", true, "area", 1, ""},
+		{"area(height|", true, "area", 0, ""},
+		{"area(Room::|", true, "area", 0, ""},
+		{"area($a ? b : |", true, "area", 0, ""},
+		{"area(b ? c : |", true, "area", 0, ""},
+		{"new static(1, |", true, "static", 1, ""},
+		{"static(|", false, "", 0, ""},
+		{"area(1, (str|ing) $x", true, "area", 1, ""},
+		{"echo \"{$r->area(1, |)}\";", true, "area", 1, ""},
+		{"bar(\"{$r->area(|)}\");", true, "area", 0, ""},
+		{"bar(\"{$r->area()} |\");", true, "bar", 0, ""},
+		{"Room::new(1, |", true, "new", 1, ""},
+		{"area(class: |", true, "area", 0, "class"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.src, func(t *testing.T) {
@@ -88,15 +108,15 @@ func TestCallAtFindsTheCalleeAndArgumentFromTokens(t *testing.T) {
 			offset := strings.Index(src, "|")
 			src = src[:offset] + src[offset+1:]
 			pos := protocol.Position{Line: strings.Count(src[:offset], "\n"), Character: offset - strings.LastIndex(src[:offset], "\n") - 1}
-			callee, argument, ok := CallAt("file:///a.php", src, pos, phpparser.OnlyGrammar(token.Latest))
+			call, ok := CallAt("file:///a.php", src, pos, phpparser.OnlyGrammar(token.Latest))
 			if ok != tc.ok {
 				t.Fatalf("ok = %v, want %v", ok, tc.ok)
 			}
 			if !ok {
 				return
 			}
-			if callee.SymbolText != tc.callee || argument != tc.argument {
-				t.Errorf("callee %q, argument %d; want %q, %d", callee.SymbolText, argument, tc.callee, tc.argument)
+			if call.Callee.SymbolText != tc.callee || call.Argument != tc.argument || call.Named != tc.named {
+				t.Errorf("callee %q, argument %d, named %q; want %q, %d, %q", call.Callee.SymbolText, call.Argument, call.Named, tc.callee, tc.argument, tc.named)
 			}
 		})
 	}
@@ -113,12 +133,16 @@ func TestCalledMarksAnyNameFollowedByItsArguments(t *testing.T) {
 		"function &ar|ea() {}":        false,
 		"public function &ar|ea() {}": false,
 		"$a & ar|ea(1);":              true,
+		"Room::n|ew();":               true,
+		"$this->cl|ass();":            true,
+		"$type->en|um();":             true,
+		"Room::li|st();":              true,
 	} {
 		full := "<?php\n" + src + "\n"
 		offset := strings.Index(full, "|")
 		full = full[:offset] + full[offset+1:]
 		pos := protocol.Position{Line: strings.Count(full[:offset], "\n"), Character: offset - strings.LastIndex(full[:offset], "\n") - 1}
-		if got := Analyze("file:///a.php", full, pos, phpparser.OnlyGrammar(token.Latest)).Called; got != want {
+		if got := analyzeText("file:///a.php", full, pos, phpparser.OnlyGrammar(token.Latest)).Called; got != want {
 			t.Errorf("%s: Called = %v, want %v", src, got, want)
 		}
 	}
@@ -137,7 +161,7 @@ func TestMemberAccessReadsTheFormOfTheAccess(t *testing.T) {
 		offset := strings.Index(full, "|")
 		full = full[:offset] + full[offset+1:]
 		pos := protocol.Position{Line: strings.Count(full[:offset], "\n"), Character: offset - strings.LastIndex(full[:offset], "\n") - 1}
-		if got := Analyze("file:///a.php", full, pos, phpparser.OnlyGrammar(token.Latest)).MemberAccess(); got != want {
+		if got := analyzeText("file:///a.php", full, pos, phpparser.OnlyGrammar(token.Latest)).MemberAccess(); got != want {
 			t.Errorf("%s: MemberAccess = %v, want %v", src, got, want)
 		}
 	}
@@ -181,13 +205,106 @@ func TestCalledVariableAtFindsOnlyAVariableBeingCalled(t *testing.T) {
 	}
 }
 
+func TestCalledReadsTheCodeInsideAString(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want bool
+	}{
+		{"echo \"{$r->ar|ea()}\";", true},
+		{"echo \"{$r->ar|ea}()\";", false},
+		{"echo \"$r->ar|ea()\";", false},
+		{"echo <<<EOT\n  x\n  {$r->ar|ea(1)}\n  EOT;", true},
+		{"echo \"ar|ea()\";", false},
+	} {
+		src := "<?php\n" + tc.src + "\n"
+		offset := strings.Index(src, "|")
+		src = src[:offset] + src[offset+1:]
+		pos := protocol.Position{Line: strings.Count(src[:offset], "\n"), Character: offset - strings.LastIndex(src[:offset], "\n") - 1}
+		if ctx := Analyze(symbols.NewIndex(), "file:///a.php", src, pos); ctx == nil || ctx.Called != tc.want {
+			t.Errorf("%q: Called = %v, want %v", tc.src, ctx != nil && ctx.Called, tc.want)
+		}
+	}
+}
+
 func TestCallAtFindsANamedCallee(t *testing.T) {
 	src := "<?php\narea(1, f(2), "
-	callee, argument, ok := CallAt("file:///t.php", src, protocol.Position{Line: 1, Character: len("area(1, f(2), ")}, phpparser.OnlyGrammar(token.Latest))
-	if !ok || callee == nil || argument != 2 {
-		t.Fatalf("got callee %v argument %d ok %v, want area's third argument", callee, argument, ok)
+	call, ok := CallAt("file:///t.php", src, protocol.Position{Line: 1, Character: len("area(1, f(2), ")}, phpparser.OnlyGrammar(token.Latest))
+	if !ok || call.Callee == nil || call.Argument != 2 {
+		t.Fatalf("got %+v ok %v, want area's third argument", call, ok)
 	}
-	if _, _, ok := CallAt("file:///t.php", "<?php\n$fn(1, ", protocol.Position{Line: 1, Character: len("$fn(1, ")}, phpparser.OnlyGrammar(token.Latest)); ok {
+	if _, ok := CallAt("file:///t.php", "<?php\n$fn(1, ", protocol.Position{Line: 1, Character: len("$fn(1, ")}, phpparser.OnlyGrammar(token.Latest)); ok {
 		t.Error("a variable being called has no named callee")
+	}
+	if _, ok := CallAt("file:///t.php", "(", protocol.Position{Line: 0, Character: 1}, phpparser.OnlyGrammar(token.Latest)); ok {
+		t.Error("a parenthesis with nothing before it is no call")
+	}
+}
+
+func TestCallAtFindsAnAnonymousClassBeingConstructed(t *testing.T) {
+	for _, src := range []string{"<?php\n$x = new class(1, ", "<?php\n$x = new readonly class(1, "} {
+		pos := protocol.Position{Line: 1, Character: len(src) - len("<?php\n")}
+		src += ") {};\n"
+		call, ok := CallAt("file:///t.php", src, pos, phpparser.OnlyGrammar(token.Latest))
+		if !ok || call.Callee != nil || !parser.IsAnonymousClass(call.AnonymousClass) || call.Argument != 1 {
+			t.Errorf("%q: got %+v ok %v, want the anonymous class's second argument", src, call, ok)
+		}
+	}
+}
+
+func TestDeclaredMarksTheNameAFunctionOrMethodDeclares(t *testing.T) {
+	cases := []struct {
+		src  string
+		want bool
+	}{
+		{"function ar|ea() {}", true},
+		{"function &ar|ea() {}", true},
+		{"class R { public function co|unt(): int { return 0; } }", true},
+		{"class R { abstract protected static function re|set(); }", true},
+		{"ar|ea(1);", false},
+		{"$this->ar|ea();", false},
+		{"new Ar|ea();", false},
+		{"$f = function () use ($ar|ea) {};", false},
+		{"/** function ar|ea() */", false},
+		{"echo \"function {$f->ar|ea()}\";", false},
+		{"echo <<<TXT\nfunction {$f->ar|ea()}\nTXT;", false},
+		{"class R { public function en|um() {} }", true},
+		{"class R { public function li|st() {} }", true},
+		{"use function App\\ar|ea;", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.src, func(t *testing.T) {
+			src := "<?php\n" + tc.src + "\n"
+			offset := strings.Index(src, "|")
+			src = src[:offset] + src[offset+1:]
+			line := strings.Count(src[:offset], "\n")
+			char := offset - strings.LastIndex(src[:offset], "\n") - 1
+			ctx := analyzeText("file:///a.php", src, protocol.Position{Line: line, Character: char}, phpparser.OnlyGrammar(token.Latest))
+			if ctx == nil {
+				t.Fatal("expected cursor context")
+			}
+			if ctx.Declared != tc.want {
+				t.Errorf("Declared = %v, want %v", ctx.Declared, tc.want)
+			}
+		})
+	}
+}
+
+func TestCalledReadsAStringOverSeveralLines(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want bool
+	}{
+		{"echo \"ab\ncd {$r->ar|ea()}\";", true},
+		{"echo \"ab {$r->ar|ea()}\ncd\";", true},
+		{"echo \"ab\ncd ar|ea()\";", false},
+		{"echo 'ab\ncd ar|ea()';", false},
+	} {
+		src := "<?php\n" + tc.src + "\n"
+		offset := strings.Index(src, "|")
+		src = src[:offset] + src[offset+1:]
+		pos := protocol.Position{Line: strings.Count(src[:offset], "\n"), Character: offset - strings.LastIndex(src[:offset], "\n") - 1}
+		if ctx := Analyze(symbols.NewIndex(), "file:///a.php", src, pos); ctx == nil || ctx.Called != tc.want {
+			t.Errorf("%q: Called = %v, want %v", tc.src, ctx != nil && ctx.Called, tc.want)
+		}
 	}
 }

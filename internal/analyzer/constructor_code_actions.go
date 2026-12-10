@@ -1,39 +1,58 @@
 package analyzer
 
 import (
+	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 )
 
-func (a *Analyzer) generateConstructorCodeAction(uri, source string, result *parser.ParseResult, only []protocol.CodeActionKind, pos protocol.Position) *protocol.CodeAction {
-	if result == nil || !protocol.CodeActionRefactor.In(only) {
+// constructorClass is what generating a constructor needs to know about a
+// class: its properties, and where its first property and method are.
+type constructorClass struct {
+	nameLine       int
+	properties     []constructorProperty
+	methodLine     int
+	hasConstructor bool
+}
+
+type constructorProperty struct {
+	name       string
+	typ        string
+	line       int
+	static     bool
+	hasDefault bool
+}
+
+func (a *Analyzer) generateConstructorCodeAction(uri string, toks codeTokens, tree *ast.File, only []protocol.CodeActionKind, pos protocol.Position) *protocol.CodeAction {
+	if tree == nil || !protocol.CodeActionRefactor.In(only) {
 		return nil
 	}
 
-	classDef, ok := classDefAtLine(result.Classes, pos.Line)
-	if !ok || hasConstructor(classDef.Methods) {
+	decl, ok := classDeclNamedOnLine(toks, tree, pos.Line)
+	if !ok {
+		return nil
+	}
+	class := constructorClassOf(toks, decl)
+	if class.hasConstructor {
 		return nil
 	}
 
-	props := constructorEligibleProperties(classDef.Properties)
+	props := constructorEligibleProperties(class.properties)
 	if len(props) == 0 {
 		return nil
 	}
 
-	openTok, closeTok, ok := classBodyTokens(result, classDef)
+	insertPos, ok := classBodyEnd(toks, decl)
 	if !ok {
 		return nil
 	}
 
-	lines := strings.Split(source, "\n")
-	insertPos, memberIndent, indentUnit, ok := constructorInsertPosition(lines, classDef, openTok, closeTok)
-	if !ok {
-		return nil
-	}
-
-	newText := renderGeneratedConstructor(classDef, props, memberIndent, indentUnit, closeTok.Line == classDef.Line)
+	memberIndent, indentUnit := constructorIndent(toks, class)
+	newText := renderGeneratedConstructor(props, memberIndent, indentUnit)
 	return &protocol.CodeAction{
 		Title: "Generate Constructor",
 		Kind:  protocol.CodeActionRefactor,
@@ -48,28 +67,72 @@ func (a *Analyzer) generateConstructorCodeAction(uri, source string, result *par
 	}
 }
 
-func classDefAtLine(classes []parser.ClassDef, line int) (parser.ClassDef, bool) {
-	for _, classDef := range classes {
-		if classDef.Line == line {
-			return classDef, true
-		}
+// classDeclNamedOnLine finds the class whose name is on line, entering only
+// the nodes that reach that line.
+func classDeclNamedOnLine(toks codeTokens, tree *ast.File, line int) (*ast.ClassDecl, bool) {
+	if line < 0 || line >= len(toks.lines) {
+		return nil, false
 	}
-	return parser.ClassDef{}, false
+	start, end := toks.lines[line], uint32(toks.lineEnd(line))
+	var found *ast.ClassDecl
+	ast.Walk(tree, func(n ast.Node) bool {
+		if found != nil {
+			return false
+		}
+		span := n.Bounds()
+		if span.End < start || span.Start > end {
+			return false
+		}
+		if decl, ok := n.(*ast.ClassDecl); ok && decl.Name != nil && start <= decl.Name.Start && decl.Name.Start <= end {
+			found = decl
+			return false
+		}
+		return true
+	})
+	return found, found != nil
 }
 
-func hasConstructor(methods []parser.MethodDef) bool {
-	for _, method := range methods {
-		if strings.EqualFold(method.Name, "__construct") {
-			return true
+func constructorClassOf(toks codeTokens, decl *ast.ClassDecl) constructorClass {
+	class := constructorClass{nameLine: toks.lineOf(decl.Name.Start), methodLine: -1}
+	for _, member := range decl.Members {
+		switch m := member.(type) {
+		case *ast.Method:
+			if m.Name != nil && strings.EqualFold(m.Name.Text(toks.src), "__construct") {
+				class.hasConstructor = true
+			}
+			if class.methodLine < 0 && m.Name != nil {
+				class.methodLine = toks.lineOf(m.Name.Start)
+			}
+		case *ast.Property:
+			static := false
+			for _, mod := range m.Modifiers {
+				static = static || mod.Kind == token.Static
+			}
+			typ := ""
+			if m.Type != nil {
+				typ = m.Type.Bounds().Text(toks.src)
+			}
+			for _, item := range m.Items {
+				if item.Var == nil {
+					continue
+				}
+				class.properties = append(class.properties, constructorProperty{
+					name:       item.Var.Text(toks.src),
+					typ:        typ,
+					line:       toks.lineOf(item.Var.Start),
+					static:     static,
+					hasDefault: item.Default != nil,
+				})
+			}
 		}
 	}
-	return false
+	return class
 }
 
-func constructorEligibleProperties(properties []parser.PropertyDef) []parser.PropertyDef {
-	eligible := make([]parser.PropertyDef, 0, len(properties))
+func constructorEligibleProperties(properties []constructorProperty) []constructorProperty {
+	eligible := make([]constructorProperty, 0, len(properties))
 	for _, prop := range properties {
-		if prop.IsStatic || prop.HasDefault {
+		if prop.static || prop.hasDefault {
 			continue
 		}
 		eligible = append(eligible, prop)
@@ -77,68 +140,33 @@ func constructorEligibleProperties(properties []parser.PropertyDef) []parser.Pro
 	return eligible
 }
 
-func classBodyTokens(result *parser.ParseResult, classDef parser.ClassDef) (parser.Token, parser.Token, bool) {
-	tokens := result.Tokens
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i].Kind != parser.TokenClass || tokens[i].Line != classDef.Line {
-			continue
-		}
-
-		nameMatched := false
-		for j := i + 1; j < len(tokens); j++ {
-			tok := tokens[j]
-			if tok.Kind == parser.TokenIdentifier && tok.Value == classDef.Name {
-				nameMatched = true
+// classBodyEnd is where the class's closing brace is, found by matching the
+// first brace after its name, so a class whose body is never closed has none.
+func classBodyEnd(toks codeTokens, decl *ast.ClassDecl) (protocol.Position, bool) {
+	i := sort.Search(len(toks.all), func(i int) bool { return toks.all[i].Start >= decl.Name.End })
+	for ; i < len(toks.all); i++ {
+		switch toks.all[i].Kind {
+		case token.LeftBrace:
+			end := lexer.MatchingClose(toks.all, i)
+			if end < 0 {
+				return protocol.Position{}, false
 			}
-			if tok.Kind == parser.TokenOpenBrace {
-				if !nameMatched {
-					break
-				}
-				depth := 1
-				for k := j + 1; k < len(tokens); k++ {
-					switch tokens[k].Kind {
-					case parser.TokenOpenBrace:
-						depth++
-					case parser.TokenCloseBrace:
-						depth--
-						if depth == 0 {
-							return tok, tokens[k], true
-						}
-					}
-				}
-				return parser.Token{}, parser.Token{}, false
-			}
-			if tok.Kind == parser.TokenSemicolon {
-				break
-			}
+			return toks.position(toks.all[end].Start), true
+		case token.Semicolon:
+			return protocol.Position{}, false
 		}
 	}
-	return parser.Token{}, parser.Token{}, false
+	return protocol.Position{}, false
 }
 
-func constructorInsertPosition(lines []string, classDef parser.ClassDef, _ parser.Token, closeTok parser.Token) (protocol.Position, string, string, bool) {
-	if closeTok.Line < 0 || closeTok.Line >= len(lines) || classDef.Line < 0 || classDef.Line >= len(lines) {
-		return protocol.Position{}, "", "", false
+func constructorIndent(toks codeTokens, class constructorClass) (memberIndent, indentUnit string) {
+	classIndent := leadingWhitespace(toks.line(class.nameLine))
+	memberIndent = leadingWhitespace(toks.line(class.properties[0].line))
+	if memberIndent == "" && class.methodLine >= 0 {
+		memberIndent = leadingWhitespace(toks.line(class.methodLine))
 	}
 
-	classIndent := leadingWhitespace(lines[classDef.Line])
-	memberIndent := ""
-	for _, prop := range classDef.Properties {
-		if prop.Line >= 0 && prop.Line < len(lines) {
-			memberIndent = leadingWhitespace(lines[prop.Line])
-			break
-		}
-	}
-	if memberIndent == "" {
-		for _, method := range classDef.Methods {
-			if method.Line >= 0 && method.Line < len(lines) {
-				memberIndent = leadingWhitespace(lines[method.Line])
-				break
-			}
-		}
-	}
-
-	indentUnit := "    "
+	indentUnit = "    "
 	if strings.HasPrefix(memberIndent, classIndent) && len(memberIndent) > len(classIndent) {
 		indentUnit = memberIndent[len(classIndent):]
 	}
@@ -148,15 +176,14 @@ func constructorInsertPosition(lines []string, classDef parser.ClassDef, _ parse
 		}
 		memberIndent = classIndent + indentUnit
 	}
-
-	return protocol.Position{Line: closeTok.Line, Character: closeTok.Column}, memberIndent, indentUnit, true
+	return memberIndent, indentUnit
 }
 
-func renderGeneratedConstructor(classDef parser.ClassDef, props []parser.PropertyDef, memberIndent, indentUnit string, closingOnClassLine bool) string {
+// renderGeneratedConstructor writes the constructor on its own lines. It goes
+// before the class's closing brace, after at least one property.
+func renderGeneratedConstructor(props []constructorProperty, memberIndent, indentUnit string) string {
 	var b strings.Builder
-	if closingOnClassLine || len(classDef.Properties)+len(classDef.Methods)+len(classDef.Constants)+len(classDef.Traits) > 0 {
-		b.WriteByte('\n')
-	}
+	b.WriteByte('\n')
 
 	b.WriteString(memberIndent)
 	b.WriteString("public function __construct(")
@@ -164,11 +191,11 @@ func renderGeneratedConstructor(classDef parser.ClassDef, props []parser.Propert
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		if prop.Type != "" {
-			b.WriteString(prop.Type)
+		if prop.typ != "" {
+			b.WriteString(prop.typ)
 			b.WriteByte(' ')
 		}
-		b.WriteString(prop.Name)
+		b.WriteString(prop.name)
 	}
 	b.WriteString(")\n")
 	b.WriteString(memberIndent)
@@ -176,12 +203,12 @@ func renderGeneratedConstructor(classDef parser.ClassDef, props []parser.Propert
 
 	bodyIndent := memberIndent + indentUnit
 	for _, prop := range props {
-		name := strings.TrimPrefix(prop.Name, "$")
+		name := strings.TrimPrefix(prop.name, "$")
 		b.WriteString(bodyIndent)
 		b.WriteString("$this->")
 		b.WriteString(name)
 		b.WriteString(" = ")
-		b.WriteString(prop.Name)
+		b.WriteString(prop.name)
 		b.WriteString(";\n")
 	}
 

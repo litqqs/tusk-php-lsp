@@ -5,14 +5,12 @@
 package resolve
 
 import (
-	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/phparray"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
@@ -30,18 +28,11 @@ const maxResolveDepth = 32
 // concurrent use.
 type Engine struct {
 	Index *symbols.Index
-	// ChainResolver is an optional callback to resolve method chain expressions
-	// like "Category::first()" or "$foo->bar()->baz()". Set by the completion/hover
-	// provider that has access to the full chain resolution logic.
-	ChainResolver func(r *Resolver, expr string, source string, pos textpos.Position, file *parser.FileNode) string
-	// TypedChainResolver is like ChainResolver but returns a ResolvedType
-	// preserving generic parameters. Used for variable type inference that
-	// needs to carry generic context through assignments.
-	TypedChainResolver func(r *Resolver, expr string, source string, pos textpos.Position, file *parser.FileNode) ResolvedType
-	// ContainerCall, when set, gives the class a container call such as
-	// app('request') or $container->get(Foo::class) resolves to, "-" for one
-	// that gives a value rather than an object, or "" when it isn't one.
-	ContainerCall func(r *Resolver, callExpr, source string, file *parser.FileNode) string
+	// ContainerCall, when set, types a call the project's container answers,
+	// such as app('request') or $container->get(Foo::class); src is the
+	// source call's offsets are in. ok is false when it isn't such a call; an
+	// empty type with ok set is one that gives a value rather than an object.
+	ContainerCall func(r *Resolver, src string, file *parser.FileNode, call ast.Expr) (rt ResolvedType, ok bool)
 
 	// files holds the recently used files' lines, scopes and remembered
 	// answers, since one request asks about many variables of a file.
@@ -79,22 +70,6 @@ func (e *Engine) Resolver() *Resolver {
 // for callers that resolve once and keep no caches.
 func NewResolver(index *symbols.Index) *Resolver {
 	return NewEngine(index).Resolver()
-}
-
-// DelegateChains sets e's ChainResolver to fn, another provider's chain
-// resolution, which starts its own request: the calling Resolver is not
-// passed on, so fn must not call back into e.
-func (e *Engine) DelegateChains(fn func(expr string, source string, pos textpos.Position, file *parser.FileNode) string) {
-	e.ChainResolver = func(_ *Resolver, expr string, source string, pos textpos.Position, file *parser.FileNode) string {
-		return fn(expr, source, pos, file)
-	}
-}
-
-// DelegateTypedChains is DelegateChains for TypedChainResolver.
-func (e *Engine) DelegateTypedChains(fn func(expr string, source string, pos textpos.Position, file *parser.FileNode) ResolvedType) {
-	e.TypedChainResolver = func(_ *Resolver, expr string, source string, pos textpos.Position, file *parser.FileNode) ResolvedType {
-		return fn(expr, source, pos, file)
-	}
 }
 
 func (r *Resolver) enterResolution(key string) (func(), bool) {
@@ -140,27 +115,40 @@ func (r *Resolver) ResolveClassName(name string, file *parser.FileNode) string {
 
 func (r *Resolver) resolveOneClassName(name string, file *parser.FileNode) string {
 	if strings.HasPrefix(name, "\\") {
-		return strings.TrimPrefix(name, "\\")
+		return r.declaredClassName(strings.TrimPrefix(name, "\\"))
 	}
 	if strings.HasPrefix(name, "?") {
 		name = name[1:]
 	}
 	parts := strings.SplitN(name, "\\", 2)
 	for _, u := range file.Uses {
-		if u.Alias == parts[0] {
+		if symbols.EqualFold(u.Alias, parts[0]) {
 			if len(parts) > 1 {
-				return u.FullName + "\\" + parts[1]
+				return r.declaredClassName(u.FullName + "\\" + parts[1])
 			}
-			return u.FullName
+			return r.declaredClassName(u.FullName)
 		}
 	}
 	if file.Namespace != "" {
-		fqn := file.Namespace + "\\" + name
-		if r.Index.Lookup(fqn) != nil {
-			return fqn
+		if sym := r.classLike(file.Namespace + "\\" + name); sym != nil {
+			return sym.FQN
 		}
 	}
-	return name
+	return r.declaredClassName(name)
+}
+
+func (r *Resolver) declaredClassName(fqn string) string {
+	if sym := r.classLike(fqn); sym != nil {
+		return sym.FQN
+	}
+	return fqn
+}
+
+func (r *Resolver) classLike(fqn string) *symbols.Symbol {
+	if r.Index == nil {
+		return nil
+	}
+	return r.Index.LookupFold(fqn, (*symbols.Symbol).IsClassLike)
 }
 
 // classLike is the part of a class, trait, interface or enum that positions are
@@ -251,7 +239,13 @@ func FindEnclosingMethod(file *parser.FileNode, pos textpos.Position) *parser.Me
 // FindMember looks up a member (method, property, constant) on a class,
 // traversing the inheritance chain and traits via GetClassMembers.
 func (r *Resolver) FindMember(classFQN, memberName string) *symbols.Symbol {
-	if named := r.Index.ClassMembersNamed(classFQN, memberName); len(named) > 0 {
+	named := r.Index.ClassMembersNamed(classFQN, memberName)
+	for _, m := range named {
+		if namedExactly(m, memberName) {
+			return m
+		}
+	}
+	if len(named) > 0 {
 		return named[0]
 	}
 	return nil
@@ -289,9 +283,20 @@ func (a MemberAccess) reachesMagic() bool {
 	return a != ConstantAccess
 }
 
+func (a MemberAccess) answeredBy(m *symbols.Symbol, name string) bool {
+	return a == CallAccess || m.Kind != symbols.KindMethod || namedExactly(m, name)
+}
+
+func namedExactly(m *symbols.Symbol, name string) bool {
+	return m.Name == name || m.Name == "$"+name
+}
+
 func (r *Resolver) FindAccessedMember(classFQN, memberName string, access MemberAccess) *symbols.Symbol {
 	var fallback *symbols.Symbol
 	for _, m := range r.Index.ClassMembersNamed(classFQN, memberName) {
+		if !access.answeredBy(m, memberName) {
+			continue
+		}
 		if access.names(m) {
 			return m
 		}
@@ -309,55 +314,6 @@ func (r *Resolver) FindAccessedMember(classFQN, memberName string, access Member
 // It's MemberTypeForCall without the call's arguments.
 func (r *Resolver) MemberTypeResolved(member *symbols.Symbol, file *parser.FileNode, callerFQN string, typeContext []ResolvedType) ResolvedType {
 	return r.MemberTypeForCall(member, file, callerFQN, typeContext, nil)
-}
-
-// resolveTypeParam resolves a type name that could be static/self/$this,
-// a template parameter name (TModel), or a regular class name.
-func resolveTypeParam(r *Resolver, name, staticFQN string, templateSubst map[string]ResolvedType, file *parser.FileNode) string {
-	switch name {
-	case "static", "self", "$this":
-		return staticFQN
-	}
-	if sub, ok := templateSubst[name]; ok {
-		return sub.FQN
-	}
-	return r.ResolveClassName(name, file)
-}
-
-// resolveStaticOrClassName resolves "static"/"self"/"$this" to the caller FQN,
-// or resolves a regular class name through use statements.
-func resolveStaticOrClassName(r *Resolver, name, staticFQN string, file *parser.FileNode) string {
-	switch name {
-	case "static", "self", "$this":
-		return staticFQN
-	default:
-		return r.ResolveClassName(name, file)
-	}
-}
-
-// inferArgType resolves the type of a constructor/method argument expression.
-// It handles variables, array literals, and chain expressions.
-func (r *Resolver) inferArgType(argStr string, lines []string, pos textpos.Position, file *parser.FileNode, assignLine int) ResolvedType {
-	argStr = strings.TrimSpace(argStr)
-	// First arg only (split by comma, take first)
-	if commaIdx := IndexOutsideBrackets(argStr, ','); commaIdx >= 0 {
-		argStr = strings.TrimSpace(argStr[:commaIdx])
-	}
-	if argStr == "" {
-		return ResolvedType{}
-	}
-
-	// Array literal
-	if strings.HasPrefix(argStr, "[") {
-		return InferArrayLiteralType(argStr)
-	}
-
-	// Variable reference
-	if strings.HasPrefix(argStr, "$") {
-		return r.ResolveVariableTypeTyped(argStr, lines, pos, file)
-	}
-
-	return ResolvedType{}
 }
 
 func (r *Resolver) resolveDocType(raw string, file *parser.FileNode) ResolvedType {
@@ -416,58 +372,6 @@ func resolveDocParam(doc *parser.DocBlock, varName string) string {
 	return ""
 }
 
-func extractLeadingVariable(expr string) string {
-	if !strings.HasPrefix(expr, "$") {
-		return ""
-	}
-	end := 1
-	for end < len(expr) {
-		c := expr[end]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80) {
-			break
-		}
-		end++
-	}
-	if end == 1 {
-		return ""
-	}
-	return expr[:end]
-}
-
-// extractFunctionCallName returns the function name as written, qualification
-// included, if expr starts with a (optionally namespace-qualified) identifier
-// followed by `(`, otherwise "".
-// e.g. "get_class($x)" → "get_class", "\Some\ns\fn($x)" → "\Some\ns\fn".
-func extractFunctionCallName(expr string) string {
-	if expr == "" {
-		return ""
-	}
-	start := 0
-	if expr[0] == '\\' {
-		start = 1
-	}
-	if start >= len(expr) {
-		return ""
-	}
-	c := expr[start]
-	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80) {
-		return ""
-	}
-	end := start
-	for end < len(expr) {
-		ch := expr[end]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '\\' || c >= 0x80 {
-			end++
-			continue
-		}
-		break
-	}
-	if end >= len(expr) || expr[end] != '(' {
-		return ""
-	}
-	return expr[:end]
-}
-
 func (r *Resolver) resolveMethodParamTypeTyped(method *parser.MethodNode, varName string, file *parser.FileNode) ResolvedType {
 	for _, param := range method.Params {
 		if param.Name != varName {
@@ -479,7 +383,7 @@ func (r *Resolver) resolveMethodParamTypeTyped(method *parser.MethodNode, varNam
 				return rt
 			}
 		}
-		return ResolvedType{FQN: r.ResolveClassName(paramTypeName(param), file)}
+		return r.resolveDocType(paramTypeName(param), file)
 	}
 	return ResolvedType{}
 }
@@ -494,7 +398,7 @@ func (r *Resolver) resolveFunctionParamTypeTyped(fn *parser.FunctionNode, varNam
 				return rt
 			}
 		}
-		return ResolvedType{FQN: r.ResolveClassName(paramTypeName(param), file)}
+		return r.resolveDocType(paramTypeName(param), file)
 	}
 	return ResolvedType{}
 }
@@ -545,34 +449,6 @@ func (r *Resolver) inferConstructorGenerics(classFQN string, argType ResolvedTyp
 		return ResolvedType{}
 	}
 	return ResolvedType{FQN: classFQN, Params: params}
-}
-
-// indexOutsideBrackets finds the first occurrence of ch outside nested brackets/parens.
-func IndexOutsideBrackets(s string, ch byte) int {
-	depth := 0
-	inString := byte(0)
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inString != 0 {
-			if c == inString && (i == 0 || s[i-1] != '\\') {
-				inString = 0
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"':
-			inString = c
-		case '(', '[':
-			depth++
-		case ')', ']':
-			depth--
-		default:
-			if c == ch && depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
 }
 
 // MemberType returns the resolved type of a member symbol (property type or method return type).
@@ -628,7 +504,7 @@ func (r *Resolver) ResolveVariableTypeTyped(varName string, lines []string, pos 
 	if rt, ok := r.reachingType(varName, lines, pos, file, vs); ok {
 		return rt
 	}
-	key, memo := r.varMemoKeyAt(vs, varName, lines, pos)
+	key, memo := r.varMemoKeyAt(vs, varName, lines, pos, file)
 	// An answer a guard against cycles cut short isn't kept. Guards tripped
 	// by other requests at the same time only cost a missed cache entry.
 	cutsBefore := r.cuts
@@ -697,200 +573,22 @@ func (r *Resolver) resolveVariableTypeTypedBase(varName string, lines []string, 
 	varPrefix := "$" + bare
 
 	// Check foreach loop value bindings: foreach ($iterable as $v) or foreach ($iterable as $k => $v)
-	if rt := r.resolveForeachValueType(varPrefix, lines, pos, file, vs.firstLine); !rt.IsEmpty() {
+	if rt := r.resolveForeachValueType(varPrefix, lines, pos, file, vs); !rt.IsEmpty() {
 		return rt
 	}
 
-	// Look for assignments with chain expressions
+	tree := r.syntaxTree(lines, file)
 	for i := pos.Line; i >= vs.firstLine && i >= pos.Line-200; i-- {
 		if i >= len(lines) {
 			continue
 		}
-		rhs, firstLine, isAssignment := vs.assignmentValue(lines, i, varPrefix)
-		if !isAssignment {
+		a, ok := vs.assignedValue(tree, i, varPrefix)
+		if !ok {
 			continue
 		}
-		rhs, declaredType := assignedExpression(rhs)
-		if declaredType != "" {
-			return r.resolveDocType(declaredType, file)
-		}
-		rhs = strings.TrimPrefix(rhs, "&")
-		// /** @var Collection<int, User> $users */ above the assignment.
-		if declared := varDocAbove(lines, i, varName); declared != "" {
-			owner := FindEnclosingClass(file, pos)
-			if rt := r.resolveDocTypeIn(r.expandTypeAliases(declared, owner, file), owner, file); !rt.IsEmpty() {
-				return rt
-			}
-		}
-		exprCtx := ExprContext{Lines: lines, Pos: pos, File: file}
-		// $received = yield $value: what the generator is sent, its TSend.
-		if _, ok := cutKeyword(strings.TrimSpace(rhs)+" ", "yield"); ok {
-			if gen := r.enclosingReturnType(lines, pos, file); gen.FQN == "Generator" && len(gen.Params) >= 3 {
-				return gen.Params[2]
-			}
-		}
-		// $path = $dir . '/' . $name is a string.
-		if isConcatenation(strings.TrimSuffix(strings.TrimSpace(rhs), ";")) {
-			return ResolvedType{FQN: "string"}
-		}
-		// $class = Foo::class is a class-string<Foo>.
-		if trimmed := strings.TrimSuffix(strings.TrimSpace(rhs), ";"); classConstantRe.MatchString(trimmed) {
-			if rt := r.ExpressionType(trimmed, exprCtx); !rt.IsEmpty() {
-				return rt
-			}
-		}
-
-		// $var = [...$other] — keeps the elements of what it spreads.
-		if spread := spreadOnlyVariable(rhs); spread != "" && spread != varName {
-			if rt := r.ResolveVariableTypeTyped(spread, lines, pos, file); !rt.IsEmpty() {
-				return rt
-			}
-		}
-
-		// $var = new ClassName(...) — with constructor generic inference
-		if strings.HasPrefix(rhs, "new ") && !newHasChain(rhs) {
-			className := strings.TrimSpace(rhs[4:])
-			argStr := ""
-			if idx := strings.IndexByte(className, '('); idx >= 0 {
-				// Extract the constructor argument(s) between ( and )
-				rest := className[idx+1:]
-				className = className[:idx]
-				if closeIdx := strings.LastIndexByte(rest, ')'); closeIdx >= 0 {
-					argStr = strings.TrimSpace(rest[:closeIdx])
-				}
-			}
-			className = strings.TrimSpace(className)
-			if className == "" {
-				break
-			}
-			if strings.HasPrefix(className, "$") {
-				if rt := r.NewExpressionType(className, argStr, exprCtx); !rt.IsEmpty() {
-					return rt
-				}
-				break
-			}
-			classFQN, isKeyword := r.ClassKeywordFQN(className, pos, file)
-			if !isKeyword {
-				classFQN = r.ResolveClassName(className, file)
-			}
-
-			// Bind the class's templates from the constructor's arguments.
-			if argStr != "" {
-				if rt := r.NewExpressionType(className, argStr, exprCtx); rt.FQN == classFQN && len(rt.Params) > 0 {
-					return rt
-				}
-				argRT := r.inferArgType(argStr, lines, pos, file, i)
-				if !argRT.IsEmpty() && (argRT.IsGeneric() || argRT.Shape != "") {
-					if rt := r.inferConstructorGenerics(classFQN, argRT); !rt.IsEmpty() {
-						return rt
-					}
-				}
-				// Try class-string<T> binding from @template + @param annotations.
-				if rt := r.inferClassStringBinding(classFQN, argStr, lines, pos, file); !rt.IsEmpty() {
-					return rt
-				}
-			}
-			return ResolvedType{FQN: classFQN}
-		}
-
-		// $var = [...] — array literal with shape inference
-		if strings.HasPrefix(rhs, "[") {
-			// Collect the full multi-line array literal
-			arrayLiteral := phparray.CollectArrayLiteral(lines, i)
-			if arrayLiteral != "" {
-				rt := InferArrayLiteralType(arrayLiteral)
-				if !rt.IsEmpty() {
-					return rt
-				}
-			}
-		}
-
-		// $var = $other[index] — array element access
-		if bracketIdx := strings.Index(rhs, "["); bracketIdx > 0 && strings.HasPrefix(rhs, "$") {
-			arrayVar := strings.TrimSpace(rhs[:bracketIdx])
-			if steps, origin, ok := parseChain(strings.TrimSuffix(rhs, ";")); ok && origin.kind == '$' && len(steps) > 0 {
-				// $data['user'], $map[$key], $rows[0]['id'] and the like.
-				allOffsets := true
-				for _, st := range steps {
-					if st.op != "[" {
-						allOffsets = false
-					}
-				}
-				if allOffsets {
-					cur := r.ResolveVariableTypeTyped(origin.text, lines, pos, file)
-					for _, st := range steps {
-						cur = r.OffsetType(cur, st.offset)
-					}
-					if !cur.IsEmpty() {
-						return cur
-					}
-				}
-			}
-			// Only for a plain $other[index]: anything after the brackets, as in
-			// $rows[0]->last(), is a chain the typed resolver follows below.
-			if closeIdx := strings.LastIndexByte(rhs, ']'); closeIdx > bracketIdx && strings.TrimSpace(strings.TrimSuffix(rhs[closeIdx+1:], ";")) == "" {
-				arrayType := r.ResolveVariableTypeTyped(arrayVar, lines, pos, file)
-				if arrayType.FQN == "array" && len(arrayType.Params) >= 2 {
-					// array<TKey, TValue>[index] → TValue
-					return arrayType.Params[1]
-				}
-			}
-		}
-
-		// $var = $other — preserve the referenced variable's resolved type.
-		if otherVar := extractLeadingVariable(rhs); otherVar != "" && otherVar == strings.TrimSpace(rhs) && otherVar != varName {
-			if rt := r.ResolveVariableTypeTyped(otherVar, lines, pos, file); !rt.IsEmpty() {
-				return rt
-			}
-		}
-
-		// $var = fn (int $i): Foo => …, or function () use (…): Foo { …: a
-		// Closure with that signature, so calling $var gives a Foo.
-		if closure := strings.TrimSuffix(strings.TrimSpace(rhs), ";"); isClosureExpr(closure) {
-			return r.ExpressionType(closure, exprCtx)
-		}
-
-		// $var = $fn(…): what calling it gives; $fn(...) is a Closure of it.
-		if rt, ok := r.invokedVariableType(rhs, varName, exprCtx); ok {
+		if rt, ok := r.assignedType(varName, tree, a, lines, pos, file); ok {
 			return rt
 		}
-
-		// $var = funcName(...): the function's return type, with its templates
-		// bound from the arguments.
-		// A call followed by ->member, ::member or [offset] is a chain: what the
-		// function returns is only its start, so the chain resolvers below
-		// decide it.
-		if extractFunctionCallName(rhs) != "" && r.Index != nil {
-			if steps, origin, ok := parseChain(strings.TrimSuffix(rhs, ";")); ok && len(steps) == 0 && origin.kind == 'f' {
-				if rt := r.FunctionCallType(origin.text, origin.args, exprCtx); !rt.IsEmpty() {
-					return rt
-				}
-			}
-		}
-
-		// Use typed chain resolver if available. If a chain over several lines can't
-		// be followed to its end, what the first line gives is the best guess.
-		if strings.Contains(rhs, "->") || strings.Contains(rhs, "::") {
-			if rt := r.ChainType(rhs, r.JoinLines(lines), pos, file); !rt.IsEmpty() {
-				return rt
-			}
-			// Only when the text itself is cut short, as with unbalanced
-			// parentheses: a complete chain that can't be followed, say through
-			// a magic method, isn't what its first line is.
-			if first := strings.TrimSuffix(firstLine, ";"); first != rhs && strings.Count(rhs, "(") != strings.Count(rhs, ")") {
-				if rt := r.ChainType(first, r.JoinLines(lines), pos, file); !rt.IsEmpty() {
-					return rt
-				}
-			}
-		}
-
-		// Fall back to standard chain resolver
-		if r.ChainResolver != nil && (strings.Contains(rhs, "->") || strings.Contains(rhs, "::")) {
-			if t := r.ChainResolver(r, rhs, r.JoinLines(lines), pos, file); t != "" {
-				return ResolvedType{FQN: t}
-			}
-		}
-
 		break
 	}
 
@@ -982,85 +680,30 @@ func (r *Resolver) resolveVariableTypePlain(varName string, lines []string, pos 
 	varPrefix := "$" + bare
 
 	// 3. Look for $var = new ClassName(...) and literal assignments
+	tree := r.syntaxTree(lines, file)
 	for i := pos.Line; i >= vs.firstLine && i >= pos.Line-200; i-- {
 		if i >= len(lines) {
 			continue
 		}
-		rhs, _, isAssignment := vs.assignmentValue(lines, i, varPrefix)
-		if !isAssignment {
+		a, ok := vs.assignedValue(tree, i, varPrefix)
+		if !ok {
 			continue
 		}
-		rhs, declaredType := assignedExpression(rhs)
-		if declaredType != "" {
-			return r.resolveDocType(declaredType, file).String()
+		typ, stop := r.assignedPlainType(tree, tree.valueOf(a))
+		if typ != "" {
+			return typ
 		}
-		// $var = new ClassName(...)
-		if strings.HasPrefix(rhs, "new ") && !newHasChain(rhs) {
-			className := strings.TrimSpace(rhs[4:])
-			if idx := strings.IndexByte(className, '('); idx >= 0 {
-				className = className[:idx]
-			}
-			className = strings.TrimSuffix(className, ";")
-			className = strings.TrimSpace(className)
-			if fqn, isKeyword := r.ClassKeywordFQN(className, pos, file); isKeyword {
-				return fqn
-			}
-			if className != "" {
-				return r.ResolveClassName(className, file)
-			}
-		}
-		// $var = expr; — infer literal type
-		rhs = strings.TrimSuffix(rhs, ";")
-		rhs = strings.TrimPrefix(rhs, "&")
-		rhs = strings.TrimSpace(rhs)
-		if t := InferLiteralType(rhs); t != "" {
-			return t
-		}
-		if otherVar := extractLeadingVariable(rhs); otherVar != "" && otherVar == strings.TrimSpace(rhs) && otherVar != varName {
-			if t := r.ResolveVariableType(otherVar, lines, pos, file); t != "" {
-				return t
-			}
-		}
-		// $var = funcName(...) — look up function return type in symbol index
-		if funcName := extractFunctionCallName(rhs); funcName != "" && r.Index != nil {
-			if IsFirstClassCallable(rhs) || isPartialApplicationCall(rhs) {
-				return "Closure" // strlen(...) and f(?, 1) make a Closure, they don't call
-			}
-			if fn := r.CalledFunction(funcName, file.NamespaceAt(pos.Line, pos.Character)); fn != nil && fn.ReturnType != "" {
-				return fn.ReturnType
-			}
-		}
-		// $var = ClassName::method() or $var = $foo->bar()->baz()
-		if r.ChainResolver != nil && (strings.Contains(rhs, "->") || strings.Contains(rhs, "::")) {
-			if t := r.ChainResolver(r, rhs, r.JoinLines(lines), pos, file); t != "" {
-				return t
-			}
+		if stop {
 			break
 		}
 	}
 
-	// 4. Check @var annotations: /** @var ClassName $var */
-	for i := pos.Line; i >= 0 && i >= pos.Line-5; i-- {
-		if i >= len(lines) {
-			continue
-		}
-		line := lines[i]
-		varIdx := strings.Index(line, "@var ")
-		if varIdx < 0 {
-			continue
-		}
-		rest := strings.TrimSpace(line[varIdx+5:])
-		fields := strings.Fields(rest)
-		if len(fields) >= 2 && fields[1] == varPrefix {
-			return r.ResolveClassName(fields[0], file)
-		}
+	// 4. An inline `@var Type $var` on a statement before the read.
+	if rt, ok := r.varAssertion(varName, pos, file, tree, tree.offset(textpos.Position{Line: vs.firstLine}), tree.offset(pos)); ok {
+		return rt.String()
 	}
-
 	return ""
 }
-
-// InferLiteralType returns the PHP type for a literal expression value.
-var classConstantRe = regexp.MustCompile(`^\\?[A-Za-z_][A-Za-z0-9_\\]*::class$`)
 
 // ClassKeywordFQN resolves self, static and parent (any letter case) to the
 // class they stand for at pos. ok is false when name isn't one of them; fqn is
@@ -1080,65 +723,6 @@ func (r *Resolver) ClassKeywordFQN(name string, pos textpos.Position, file *pars
 	return "", false
 }
 
-func InferLiteralType(expr string) string {
-	if expr == "" {
-		return ""
-	}
-	if expr[0] == '\'' || expr[0] == '"' {
-		return "string"
-	}
-	if t := castType(expr); t != "" {
-		return t
-	}
-	lower := strings.ToLower(expr)
-	if lower == "true" || lower == "false" {
-		return "bool"
-	}
-	if lower == "null" {
-		return "null"
-	}
-	if expr[0] == '[' || strings.HasPrefix(lower, "array(") {
-		return "array"
-	}
-	// Foo::class, self::class, static::class are class-name strings.
-	if strings.HasSuffix(lower, "::class") && classConstantRe.MatchString(expr) {
-		return "string"
-	}
-	if expr[0] >= '0' && expr[0] <= '9' || expr[0] == '-' {
-		if strings.ContainsAny(expr, ".eE") {
-			return "float"
-		}
-		return "int"
-	}
-	return ""
-}
-
-// castType returns the type an expression like `(int) $x` is cast to.
-func castType(expr string) string {
-	if expr[0] != '(' {
-		return ""
-	}
-	end := strings.IndexByte(expr, ')')
-	if end < 0 {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(expr[1:end])) {
-	case "int", "integer":
-		return "int"
-	case "float", "double":
-		return "float"
-	case "string":
-		return "string"
-	case "bool", "boolean":
-		return "bool"
-	case "array":
-		return "array"
-	case "object":
-		return "object"
-	}
-	return ""
-}
-
 // BuildFQN combines a namespace and name into a fully qualified name.
 func BuildFQN(namespace, name string) string {
 	if namespace == "" {
@@ -1156,78 +740,6 @@ func IsWordChar(ch byte) bool {
 }
 func IsWordCharRune(ch rune) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '\\' || (ch >= 0x80 && ch < 0x2000 || ch > 0x2CFF && ch < 0x3000 || ch > 0x303F && ch < 0xFF00)
-}
-
-// JoinChainLines joins the current line with preceding continuation lines
-// that form a method chain. When a line's meaningful content starts with
-// -> or ::, the previous line is prepended (trimmed) to form a single
-// expression. This allows AccessChainClass to walk multi-line chains.
-// Returns the joined line and the adjusted character offset within it.
-func JoinChainLines(lines []string, lineNum, character int) (string, int) {
-	if lineNum < 0 || lineNum >= len(lines) {
-		return "", character
-	}
-	cur := lines[lineNum]
-	// How many brackets closed before the cursor were opened on earlier
-	// lines, kept up to date as lines are prepended, so the walk is linear
-	// however long the argument list is.
-	open, _ := bracketBalance(cur[:min(character, len(cur))])
-	need := -open
-	first := cur
-	var parts []string
-	offset := character
-	for i := lineNum - 1; i >= 0 && lineNum-i <= maxChainJoinLines; i-- {
-		trimmed := strings.TrimSpace(first)
-		continuation := strings.HasPrefix(trimmed, "->") || strings.HasPrefix(trimmed, "::") || strings.HasPrefix(trimmed, "?->")
-		if !continuation && need <= 0 {
-			break
-		}
-		prev := strings.TrimRight(lines[i], " \t")
-		_, net := bracketBalance(prev)
-		need -= net
-		offset += len(prev)
-		parts = append(parts, prev)
-		first = prev
-	}
-	if len(parts) == 0 {
-		return cur, offset
-	}
-	slices.Reverse(parts)
-	parts = append(parts, cur)
-	return strings.Join(parts, ""), offset
-}
-
-// maxChainJoinLines bounds how far JoinChainLines walks back, so a stray
-// closing bracket cannot pull in a whole file. Seeders and config arrays
-// passed to Collection::make([...]) run to hundreds of lines.
-const maxChainJoinLines = 2000
-
-// bracketBalance reads the `(` and `[` brackets in s, skipping quoted
-// strings. lowest is the lowest the depth gets from 0, so -lowest brackets
-// close ones opened before s; net is opened minus closed.
-func bracketBalance(s string) (lowest, net int) {
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == '\\' {
-				i++
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"':
-			quote = c
-		case '(', '[':
-			net++
-		case ')', ']':
-			net--
-			lowest = min(lowest, net)
-		}
-	}
-	return lowest, net
 }
 
 // SplitLines splits source into lines. Use this once per request,
@@ -1293,49 +805,6 @@ func GetWordAt(source string, pos textpos.Position) string {
 	return WordAt(SplitLines(source), pos)
 }
 
-// ExtractContainerCallArg extracts the string/class argument from a container
-// resolution expression like app('request'), app(Request::class), resolve('cache').
-// Returns the cleaned argument or empty string if not a container call.
-func ExtractContainerCallArg(expr string) string {
-	t := strings.TrimSpace(expr)
-	if !strings.HasSuffix(t, ")") {
-		return ""
-	}
-	depth := 0
-	openIdx := -1
-	for i := len(t) - 1; i >= 0; i-- {
-		if t[i] == ')' {
-			depth++
-		} else if t[i] == '(' {
-			depth--
-			if depth == 0 {
-				openIdx = i
-				break
-			}
-		}
-	}
-	if openIdx < 0 {
-		return ""
-	}
-	funcPart := strings.TrimSpace(t[:openIdx])
-	isContainerCall := false
-	for _, suffix := range []string{"app", "resolve", "->get", "->make"} {
-		if strings.HasSuffix(funcPart, suffix) {
-			isContainerCall = true
-			break
-		}
-	}
-	if !isContainerCall {
-		return ""
-	}
-	arg := strings.TrimSpace(t[openIdx+1 : len(t)-1])
-	if commaIdx := strings.Index(arg, ","); commaIdx >= 0 {
-		arg = strings.TrimSpace(arg[:commaIdx])
-	}
-	arg = strings.Trim(arg, "'\"")
-	return arg
-}
-
 // ParamDocSummary returns the summary of the doc comment written on the
 // parameter varName (PHP 8.6) of the method or function enclosing pos, or ""
 // when it has none.
@@ -1361,4 +830,20 @@ func ParamDocSummary(file *parser.FileNode, pos textpos.Position, varName string
 		}
 	}
 	return ""
+}
+
+// paramTypeName returns a parameter's declared type, or else the class its
+// PHP 8.1 `= new Foo()` default creates.
+func paramTypeName(param parser.ParamNode) string {
+	if param.Type.Name != "" {
+		return param.Type.Name
+	}
+	rest, ok := cutKeyword(param.DefaultValue, "new")
+	if !ok {
+		return ""
+	}
+	if open := strings.IndexByte(rest, '('); open >= 0 {
+		rest = rest[:open]
+	}
+	return strings.TrimSpace(rest)
 }

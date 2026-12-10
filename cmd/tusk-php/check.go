@@ -18,6 +18,8 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/session"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
 )
 
@@ -78,7 +80,7 @@ func runCheck(args []string, stdout, stderr io.Writer) (int, error) {
 	}
 
 	start := time.Now()
-	sess, err := session.Open(context.Background(), root, session.Options{})
+	sess, err := session.Open(context.Background(), root, session.Options{Logger: commandLogger(stderr, "tusk-php check")})
 	if err != nil {
 		return 2, fmt.Errorf("building workspace: %w", err)
 	}
@@ -94,12 +96,12 @@ func runCheck(args []string, stdout, stderr io.Writer) (int, error) {
 
 	var all []finding
 	for _, path := range files {
-		data, err := os.ReadFile(path)
+		text, err := textpos.ReadText(path)
 		if err != nil {
 			continue
 		}
 		rel := relativePath(root, path)
-		for _, d := range sess.AnalyzeAll("file://"+path, string(data)) {
+		for _, d := range sess.AnalyzeAll(symbols.PathToURI(path), text) {
 			all = append(all, finding{
 				Path:     rel,
 				Line:     d.Range.Start.Line + 1,

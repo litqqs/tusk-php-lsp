@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
@@ -27,12 +28,12 @@ class Handler
     }
 }`
 
-	ctx := Analyze("file:///handler.php", source, protocol.Position{Line: 11, Character: 14}, phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///handler.php", source, protocol.Position{Line: 11, Character: 14}, phpparser.OnlyGrammar(token.Latest))
 	if ctx == nil {
 		t.Fatal("expected cursor context")
 	}
-	if ctx.Namespace != "App\\Services" {
-		t.Fatalf("Namespace = %q, want %q", ctx.Namespace, "App\\Services")
+	if ctx.File.Namespace != "App\\Services" {
+		t.Fatalf("Namespace = %q, want %q", ctx.File.Namespace, "App\\Services")
 	}
 	if ctx.SymbolText != "name" {
 		t.Fatalf("SymbolText = %q, want %q", ctx.SymbolText, "name")
@@ -43,14 +44,14 @@ class Handler
 	if ctx.AccessKind != AccessInstance {
 		t.Fatalf("AccessKind = %q, want %q", ctx.AccessKind, AccessInstance)
 	}
-	if ctx.SubjectExpr != "$user            ->profile()" {
-		t.Fatalf("SubjectExpr = %q", ctx.SubjectExpr)
+	if _, ok := ctx.Member.Access.(*ast.MethodCall); !ok || !ctx.Member.Call || ctx.Member.Filter != "" {
+		t.Fatalf("Member = %#v, want the name() call with no filter", ctx.Member)
 	}
 	if ctx.EnclosingFQN != "App\\Services\\Handler" {
 		t.Fatalf("EnclosingFQN = %q", ctx.EnclosingFQN)
 	}
-	if len(ctx.Uses) != 1 || ctx.Uses[0].Alias != "User" {
-		t.Fatalf("Uses = %#v, want aliased User import", ctx.Uses)
+	if len(ctx.File.Uses) != 1 || ctx.File.Uses[0].Alias != "User" {
+		t.Fatalf("Uses = %#v, want aliased User import", ctx.File.Uses)
 	}
 	if ctx.Scope == nil || ctx.Scope.MethodName != "run" {
 		t.Fatalf("Scope = %#v, want run method scope", ctx.Scope)
@@ -71,30 +72,46 @@ func TestWordAtHandlesVariableCursorOnDollar(t *testing.T) {
 	}
 }
 
-func TestDetectMemberContext(t *testing.T) {
+func TestAnalyzeReadsTheMemberAccessFromTheTree(t *testing.T) {
 	tests := []struct {
 		name   string
-		input  string
-		prefix string
-		filter string
+		source string
 		kind   AccessKind
+		filter string
+		call   bool
 	}{
-		{name: "instance", input: "$user->pro", prefix: "$user->", filter: "pro", kind: AccessInstance},
-		{name: "nullsafe", input: "$user?->pro", prefix: "$user?->", filter: "pro", kind: AccessNullsafe},
-		{name: "static", input: "User::cre", prefix: "User::", filter: "cre", kind: AccessStatic},
+		{name: "instance", source: "$user->pro|", kind: AccessInstance, filter: "pro"},
+		{name: "nullsafe", source: "$user?->pro|", kind: AccessNullsafe, filter: "pro"},
+		{name: "nullsafe call", source: "$user?->pro|();", kind: AccessNullsafe, filter: "pro", call: true},
+		{name: "static", source: "User::cre|", kind: AccessStatic, filter: "cre"},
+		{name: "static property", source: "User::$ins|", kind: AccessStatic, filter: "$ins"},
+		{name: "static call", source: "User::cre|ate();", kind: AccessStatic, filter: "cre", call: true},
+		{name: "missing name", source: "$user->|", kind: AccessInstance},
+		{name: "missing static name before a closing brace", source: "function f() {\n    User::|\n}", kind: AccessStatic},
+		{name: "cursor in the middle of a call's name", source: "$user->pro|file();", kind: AccessInstance, filter: "pro", call: true},
+		{name: "cursor before a name on the next line", source: "$user->|\n    profile();", kind: AccessInstance},
+		{name: "chain across lines and a comment", source: "$user\n    // ->x\n    ->profile()\n    ->na|", kind: AccessInstance, filter: "na"},
+		{name: "inside the call's arguments", source: "$user->profile($a|);", kind: AccessNone},
+		{name: "on the receiver", source: "$us|er->profile();", kind: AccessNone},
+		{name: "in a comment", source: "// $user->pro|", kind: AccessNone},
+		{name: "in a string", source: "'$user->pro|';", kind: AccessNone},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := DetectMemberContext(tt.input)
-			if !ok {
-				t.Fatal("expected member context")
-			}
-			if got.Prefix != tt.prefix || got.Filter != tt.filter || got.AccessKind != tt.kind {
-				t.Fatalf("DetectMemberContext() = %#v", got)
+			source, pos := cursorIn("<?php\n" + tt.source)
+			ctx := analyzeText("file:///a.php", source, pos, phpparser.OnlyGrammar(token.Latest))
+			if ctx.AccessKind != tt.kind || ctx.Member.Filter != tt.filter || ctx.Member.Call != tt.call {
+				t.Fatalf("AccessKind %q, Member %#v; want %q, filter %q, call %v", ctx.AccessKind, ctx.Member, tt.kind, tt.filter, tt.call)
 			}
 		})
 	}
+}
+
+func cursorIn(marked string) (string, protocol.Position) {
+	at := strings.Index(marked, "|")
+	before := marked[:at]
+	line := strings.Count(before, "\n")
+	return before + marked[at+1:], protocol.Position{Line: line, Character: at - strings.LastIndex(before, "\n") - 1}
 }
 
 func TestAnalyzeBuildsFunctionScopeOutsideClass(t *testing.T) {
@@ -109,12 +126,12 @@ function formatUser(User $user): string
 }
 `
 
-	ctx := Analyze("file:///helpers.php", source, protocol.Position{Line: 7, Character: 18}, phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///helpers.php", source, protocol.Position{Line: 7, Character: 18}, phpparser.OnlyGrammar(token.Latest))
 	if ctx == nil {
 		t.Fatal("expected cursor context")
 	}
-	if ctx.Namespace != "App\\Helpers" {
-		t.Fatalf("Namespace = %q, want %q", ctx.Namespace, "App\\Helpers")
+	if ctx.File.Namespace != "App\\Helpers" {
+		t.Fatalf("Namespace = %q, want %q", ctx.File.Namespace, "App\\Helpers")
 	}
 	if ctx.Scope == nil {
 		t.Fatal("expected function scope")
@@ -142,7 +159,7 @@ class Handler
 }
 `
 
-	ctx := Analyze("file:///handler.php", source, protocol.Position{Line: 8, Character: 31}, phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///handler.php", source, protocol.Position{Line: 8, Character: 31}, phpparser.OnlyGrammar(token.Latest))
 	if ctx == nil {
 		t.Fatal("expected cursor context")
 	}
@@ -174,7 +191,7 @@ class Handler
 }
 `
 
-	ctx := Analyze("file:///handler.php", source, protocol.Position{Line: 8, Character: 49}, phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///handler.php", source, protocol.Position{Line: 8, Character: 49}, phpparser.OnlyGrammar(token.Latest))
 	if ctx == nil {
 		t.Fatal("expected cursor context")
 	}
@@ -213,26 +230,26 @@ namespace App\Two {
 }
 `
 
-	firstCtx := Analyze("file:///multi.php", source, protocol.Position{Line: 5, Character: 21}, phpparser.OnlyGrammar(token.Latest))
+	firstCtx := analyzeText("file:///multi.php", source, protocol.Position{Line: 5, Character: 21}, phpparser.OnlyGrammar(token.Latest))
 	if firstCtx == nil {
 		t.Fatal("expected first cursor context")
 	}
-	if firstCtx.Namespace != "App\\One" {
-		t.Fatalf("first namespace = %q, want %q", firstCtx.Namespace, "App\\One")
+	if firstCtx.File.Namespace != "App\\One" {
+		t.Fatalf("first namespace = %q, want %q", firstCtx.File.Namespace, "App\\One")
 	}
-	if len(firstCtx.Uses) != 1 || firstCtx.Uses[0].Alias != "Thing" {
-		t.Fatalf("first uses = %#v, want Thing import", firstCtx.Uses)
+	if len(firstCtx.File.Uses) != 1 || firstCtx.File.Uses[0].Alias != "Thing" {
+		t.Fatalf("first uses = %#v, want Thing import", firstCtx.File.Uses)
 	}
 
-	secondCtx := Analyze("file:///multi.php", source, protocol.Position{Line: 13, Character: 20}, phpparser.OnlyGrammar(token.Latest))
+	secondCtx := analyzeText("file:///multi.php", source, protocol.Position{Line: 13, Character: 20}, phpparser.OnlyGrammar(token.Latest))
 	if secondCtx == nil {
 		t.Fatal("expected second cursor context")
 	}
-	if secondCtx.Namespace != "App\\Two" {
-		t.Fatalf("second namespace = %q, want %q", secondCtx.Namespace, "App\\Two")
+	if secondCtx.File.Namespace != "App\\Two" {
+		t.Fatalf("second namespace = %q, want %q", secondCtx.File.Namespace, "App\\Two")
 	}
-	if len(secondCtx.Uses) != 1 || secondCtx.Uses[0].Alias != "Tool" {
-		t.Fatalf("second uses = %#v, want Tool import", secondCtx.Uses)
+	if len(secondCtx.File.Uses) != 1 || secondCtx.File.Uses[0].Alias != "Tool" {
+		t.Fatalf("second uses = %#v, want Tool import", secondCtx.File.Uses)
 	}
 	if secondCtx.EnclosingFQN != "App\\Two\\Handler" {
 		t.Fatalf("EnclosingFQN = %q, want %q", secondCtx.EnclosingFQN, "App\\Two\\Handler")
@@ -251,12 +268,12 @@ class BeforeImports
 use App\Later\Thing;
 `
 
-	ctx := Analyze("file:///imports.php", source, protocol.Position{Line: 4, Character: 20}, phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///imports.php", source, protocol.Position{Line: 4, Character: 20}, phpparser.OnlyGrammar(token.Latest))
 	if ctx == nil {
 		t.Fatal("expected cursor context")
 	}
-	if len(ctx.Uses) != 0 {
-		t.Fatalf("Uses = %#v, want no active imports before declaration", ctx.Uses)
+	if len(ctx.File.Uses) != 0 {
+		t.Fatalf("Uses = %#v, want no active imports before declaration", ctx.File.Uses)
 	}
 }
 func TestWordAt(t *testing.T) {
@@ -308,10 +325,10 @@ $f = function ($a) use ($b) {
 };
 $after = 1;
 `
-	if ctx := Analyze("file:///c.php", source, positionAfter(t, source, "return $"), phpparser.OnlyGrammar(token.Latest)); ctx.Scope == nil || ctx.Scope.Kind != ScopeClosure || ctx.Scope.StartLine != 1 || ctx.Scope.EndLine != 3 {
+	if ctx := analyzeText("file:///c.php", source, positionAfter(t, source, "return $"), phpparser.OnlyGrammar(token.Latest)); ctx.Scope == nil || ctx.Scope.Kind != ScopeClosure || ctx.Scope.StartLine != 1 || ctx.Scope.EndLine != 3 {
 		t.Errorf("inside the closure body: Scope = %#v, want a closure on lines 1-3", ctx.Scope)
 	}
-	if ctx := Analyze("file:///c.php", source, positionAfter(t, source, "$aft"), phpparser.OnlyGrammar(token.Latest)); ctx.Scope != nil {
+	if ctx := analyzeText("file:///c.php", source, positionAfter(t, source, "$aft"), phpparser.OnlyGrammar(token.Latest)); ctx.Scope != nil {
 		t.Errorf("after the closure: Scope = %#v, want none", ctx.Scope)
 	}
 }
@@ -326,13 +343,13 @@ func TestAnalyzeArrowFunctionScopeEndsWhereItsExpressionDoes(t *testing.T) {
 		{"running to the end of the file", "<?php\n$f = fn($x) => $x / 4", "/ ", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if ctx := Analyze("file:///a.php", tc.source, positionAfter(t, tc.source, tc.inside), phpparser.OnlyGrammar(token.Latest)); ctx.Scope == nil || ctx.Scope.Kind != ScopeClosure {
+			if ctx := analyzeText("file:///a.php", tc.source, positionAfter(t, tc.source, tc.inside), phpparser.OnlyGrammar(token.Latest)); ctx.Scope == nil || ctx.Scope.Kind != ScopeClosure {
 				t.Errorf("inside the arrow function: Scope = %#v, want a closure", ctx.Scope)
 			}
 			if tc.outside == "" {
 				return
 			}
-			if ctx := Analyze("file:///a.php", tc.source, positionAfter(t, tc.source, tc.outside), phpparser.OnlyGrammar(token.Latest)); ctx.Scope != nil && ctx.Scope.Kind == ScopeClosure {
+			if ctx := analyzeText("file:///a.php", tc.source, positionAfter(t, tc.source, tc.outside), phpparser.OnlyGrammar(token.Latest)); ctx.Scope != nil && ctx.Scope.Kind == ScopeClosure {
 				t.Errorf("after the arrow function: Scope = %#v, want no closure", ctx.Scope)
 			}
 		})
@@ -347,26 +364,26 @@ use const App\Support\LIMIT;
 use App\Models\User as Account;
 $x = 1;
 `
-	ctx := Analyze("file:///u.php", source, positionAfter(t, source, "$x"), phpparser.OnlyGrammar(token.Latest))
+	ctx := analyzeText("file:///u.php", source, positionAfter(t, source, "$x"), phpparser.OnlyGrammar(token.Latest))
 	want := []parser.UseNode{
 		{FullName: "App\\Support\\helper", Alias: "helper", Kind: "function", StartLine: 2, StartCol: 13},
 		{FullName: "App\\Support\\LIMIT", Alias: "LIMIT", Kind: "const", StartLine: 3, StartCol: 10},
 		{FullName: "App\\Models\\User", Alias: "Account", Kind: "class", StartLine: 4, StartCol: 4},
 	}
-	if !reflect.DeepEqual(ctx.Uses, want) {
-		t.Errorf("Uses = %#v, want %#v", ctx.Uses, want)
+	if !reflect.DeepEqual(ctx.File.Uses, want) {
+		t.Errorf("Uses = %#v, want %#v", ctx.File.Uses, want)
 	}
 }
 
 func TestAnalyzeLeavesOutAnImportLaterOnTheCursorsLine(t *testing.T) {
 	source := "<?php\nnamespace App;\nuse Lib\\First;\nnew Thing(); use Lib\\Thing;\n"
-	ctx := Analyze("file:///u.php", source, positionAfter(t, source, "new Th"), phpparser.OnlyGrammar(token.Latest))
-	if len(ctx.Uses) != 1 || ctx.Uses[0].FullName != `Lib\First` {
-		t.Errorf("Uses at the first Thing = %+v, want only Lib\\First", ctx.Uses)
+	ctx := analyzeText("file:///u.php", source, positionAfter(t, source, "new Th"), phpparser.OnlyGrammar(token.Latest))
+	if len(ctx.File.Uses) != 1 || ctx.File.Uses[0].FullName != `Lib\First` {
+		t.Errorf("Uses at the first Thing = %+v, want only Lib\\First", ctx.File.Uses)
 	}
-	ctx = Analyze("file:///u.php", source, positionAfter(t, source, "use Lib\\Th"), phpparser.OnlyGrammar(token.Latest))
-	if len(ctx.Uses) != 2 || ctx.Uses[1].FullName != `Lib\Thing` {
-		t.Errorf("Uses on the import itself = %+v, want both imports", ctx.Uses)
+	ctx = analyzeText("file:///u.php", source, positionAfter(t, source, "use Lib\\Th"), phpparser.OnlyGrammar(token.Latest))
+	if len(ctx.File.Uses) != 2 || ctx.File.Uses[1].FullName != `Lib\Thing` {
+		t.Errorf("Uses on the import itself = %+v, want both imports", ctx.File.Uses)
 	}
 }
 
@@ -386,6 +403,34 @@ func BenchmarkNewDocument(b *testing.B) {
 	}
 }
 
+func TestAnalyzeAdjacentClassesEndAtTheirClosingBrace(t *testing.T) {
+	source := "<?php\nnamespace App;\nclass A {\n    public function a() {}\n}\nclass B {\n    public function b() { return $this; }\n}\nclass C {}  class D { public function d() {} }\n"
+	for _, c := range []struct {
+		name      string
+		pos       protocol.Position
+		enclosing string
+		method    string
+	}{
+		{"the first line of the next class", protocol.Position{Line: 5, Character: 2}, "App\\B", ""},
+		{"a method of the next class", protocol.Position{Line: 6, Character: 32}, "App\\B", "b"},
+		{"the closing brace of the first class", protocol.Position{Line: 4, Character: 0}, "App\\A", ""},
+		{"a class after another on the same line", protocol.Position{Line: 8, Character: 43}, "App\\D", "d"},
+		{"between two classes on one line", protocol.Position{Line: 8, Character: 11}, "", ""},
+	} {
+		ctx := analyzeText("file:///classes.php", source, c.pos, phpparser.OnlyGrammar(token.Latest))
+		if ctx.EnclosingFQN != c.enclosing {
+			t.Errorf("%s: EnclosingFQN = %q, want %q", c.name, ctx.EnclosingFQN, c.enclosing)
+		}
+		method := ""
+		if ctx.Scope != nil {
+			method = ctx.Scope.MethodName
+		}
+		if method != c.method {
+			t.Errorf("%s: method scope %q, want %q", c.name, method, c.method)
+		}
+	}
+}
+
 func TestDocumentOutsideItsLines(t *testing.T) {
 	source := "<?php\nnamespace App;\nclass Shop {}\n"
 	doc := NewDocument("file:///a.php", source, phpparser.OnlyGrammar(token.Latest))
@@ -395,15 +440,100 @@ func TestDocumentOutsideItsLines(t *testing.T) {
 	if doc.URI() != "file:///a.php" {
 		t.Errorf("the document's URI is the one it was made with, got %q", doc.URI())
 	}
-	if name := Analyze("file:///a.php", source, protocol.Position{Line: 2, Character: 7}, phpparser.OnlyGrammar(token.Latest)).Name(); name == nil || name.SymbolText != "Shop" {
+	if name := analyzeText("file:///a.php", source, protocol.Position{Line: 2, Character: 7}, phpparser.OnlyGrammar(token.Latest)).Name(); name == nil || name.SymbolText != "Shop" {
 		t.Errorf("the name under the cursor is Shop, got %+v", name)
 	}
 	for _, pos := range []protocol.Position{{Line: -1}, {Line: 10}} {
 		if ctx := doc.At(pos); ctx != nil {
 			t.Errorf("At(%v) = %+v, want nil", pos, ctx)
 		}
-		if name := Analyze("file:///a.php", source, pos, phpparser.OnlyGrammar(token.Latest)).Name(); name != nil {
-			t.Errorf("Analyze(%v).Name() = %+v, want nil", pos, name)
+		if name := analyzeText("file:///a.php", source, pos, phpparser.OnlyGrammar(token.Latest)).Name(); name != nil {
+			t.Errorf("analyzeText(%v).Name() = %+v, want nil", pos, name)
 		}
+	}
+}
+
+func TestTheLineAfterAClassIsOutsideIt(t *testing.T) {
+	src := "<?php\nnamespace App;\nclass Bag {}\nfunction filter(): void {}\ninterface Sized {\n    public function size(): int;\n}\nfunction weigh(): void {}\n"
+	for _, line := range []int{3, 7} {
+		ctx := analyzeText("file:///a.php", src, protocol.Position{Line: line, Character: 10}, phpparser.OnlyGrammar(token.Latest))
+		if ctx == nil || ctx.EnclosingFQN != "" {
+			t.Errorf("line %d follows the class-like and is outside it: %+v", line, ctx)
+		}
+	}
+	if ctx := analyzeText("file:///a.php", src, protocol.Position{Line: 5, Character: 22}, phpparser.OnlyGrammar(token.Latest)); ctx == nil || ctx.EnclosingFQN != `App\Sized` {
+		t.Errorf("a line inside the interface is inside it: %+v", ctx)
+	}
+}
+
+func TestAnalyzeNamespaceOperatorIsNotADeclaration(t *testing.T) {
+	source := "<?php\nnamespace App;\nuse App\\Models\\User;\nnamespace\\foo();\nfunction bar() {}\n"
+	ctx := analyzeText("file:///ns.php", source, protocol.Position{Line: 4, Character: 10}, phpparser.OnlyGrammar(token.Latest))
+	if ctx.File.Namespace != "App" {
+		t.Errorf("Namespace after namespace\\foo() = %q, want App", ctx.File.Namespace)
+	}
+	if len(ctx.File.Uses) != 1 || ctx.File.Uses[0].FullName != "App\\Models\\User" {
+		t.Errorf("Uses after namespace\\foo() = %#v, want the User import", ctx.File.Uses)
+	}
+	if ctx.Scope == nil || ctx.Scope.Kind != ScopeFunction || ctx.Scope.Name != "bar" {
+		t.Errorf("Scope = %#v, want function bar", ctx.Scope)
+	}
+}
+
+func TestAnalyzeCursorAfterAFileLevelArrowFunctionIsInNoScope(t *testing.T) {
+	for _, source := range []string{
+		"<?php\nmap(fn($x) => $x + 1); $later;\n",
+		"<?php\n$double = fn($x) => $x * 2;\n$later;\n",
+	} {
+		lines := strings.Split(source, "\n")
+		inside := protocol.Position{Line: 1, Character: strings.Index(lines[1], "$x ") + 1}
+		if ctx := analyzeText("file:///a.php", source, inside, phpparser.OnlyGrammar(token.Latest)); ctx.Scope == nil || ctx.Scope.Kind != ScopeClosure {
+			t.Errorf("%q: inside the arrow function, Scope = %#v, want a closure", source, ctx.Scope)
+		}
+		line := len(lines) - 2
+		after := protocol.Position{Line: line, Character: strings.Index(lines[line], "$later") + 2}
+		if ctx := analyzeText("file:///a.php", source, after, phpparser.OnlyGrammar(token.Latest)); ctx.Scope != nil {
+			t.Errorf("%q: after the arrow function, Scope = %#v, want none", source, ctx.Scope)
+		}
+	}
+}
+
+func TestAnalyzeCursorInsideInterfaceTraitAndEnumMethods(t *testing.T) {
+	source := `<?php
+namespace App;
+interface Shape {
+    public function area(int $scale = SCALE);
+}
+trait Named {
+    public function name() { return NAME; }
+}
+enum Suit {
+    case Hearts;
+    public function color() { return COLOR; }
+}
+`
+	for _, tc := range []struct{ needle, class, method string }{
+		{"SCALE", `App\Shape`, "area"},
+		{"NAME", `App\Named`, "name"},
+		{"COLOR", `App\Suit`, "color"},
+	} {
+		ctx := analyzeText("file:///shapes.php", source, positionAfter(t, source, tc.needle), phpparser.OnlyGrammar(token.Latest))
+		if ctx.EnclosingFQN != tc.class || ctx.Scope == nil || ctx.Scope.Kind != ScopeMethod || ctx.Scope.ClassFQN != tc.class || ctx.Scope.MethodName != tc.method {
+			t.Errorf("at %s: class %q, scope %+v; want %s::%s", tc.needle, ctx.EnclosingFQN, ctx.Scope, tc.class, tc.method)
+		}
+	}
+}
+
+func TestAnalyzeWhileTypingADeclarationsName(t *testing.T) {
+	unnamedMethod := "<?php\nnamespace App;\nclass Shop {\n    public function () {\n        return TOTAL;\n    }\n}\n"
+	ctx := analyzeText("file:///a.php", unnamedMethod, positionAfter(t, unnamedMethod, "TOTAL"), phpparser.OnlyGrammar(token.Latest))
+	if ctx.Scope == nil || ctx.Scope.Kind != ScopeMethod || ctx.Scope.ClassFQN != `App\Shop` || ctx.Scope.MethodName != "" || ctx.Scope.StartLine != 3 {
+		t.Errorf("in a method without a name yet: scope %+v, want an unnamed method of App\\Shop starting on line 3", ctx.Scope)
+	}
+
+	unnamedInterface := "<?php\nnamespace App;\nfunction make() {\n    interface {\n        const X = LIMIT;\n    }\n}\n"
+	ctx = analyzeText("file:///b.php", unnamedInterface, positionAfter(t, unnamedInterface, "LIMIT"), phpparser.OnlyGrammar(token.Latest))
+	if ctx.Scope != nil {
+		t.Errorf("in an interface without a name yet: scope %+v, want none", ctx.Scope)
 	}
 }

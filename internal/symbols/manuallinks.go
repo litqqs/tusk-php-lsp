@@ -49,7 +49,7 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 
 	switch sym.Kind {
 	case KindFunction:
-		slug := strings.ReplaceAll(strings.ToLower(sym.Name), "_", "-")
+		slug := strings.ReplaceAll(FoldName(sym.Name), "_", "-")
 		return base + "function." + slug + ".php"
 
 	case KindClass, KindInterface, KindTrait, KindEnum:
@@ -61,7 +61,7 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 			return ""
 		}
 		ownerSlug := classSlug(fqnOrName(owner))
-		method := strings.ToLower(sym.Name)
+		method := FoldName(sym.Name)
 		method = strings.TrimPrefix(method, "__")
 		return base + ownerSlug + "." + method + ".php"
 
@@ -70,23 +70,22 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 			return ""
 		}
 		ownerSlug := classSlug(fqnOrName(owner))
-		prop := strings.ToLower(strings.TrimPrefix(sym.Name, "$"))
+		prop := FoldName(strings.TrimPrefix(sym.Name, "$"))
 		return base + "class." + ownerSlug + ".php#" + ownerSlug + ".props." + prop
 
 	case KindConstant:
 		if owner != nil {
 			// Class constant
 			ownerSlug := classSlug(fqnOrName(owner))
-			constName := strings.ToLower(sym.Name)
+			constName := FoldName(sym.Name)
 			return base + "class." + ownerSlug + ".php#" + ownerSlug + ".constants." + constName
 		}
-		// Predefined constant — derive extension from URI
-		ext := extensionFromURI(sym.URI)
-		nameSlug := strings.ReplaceAll(strings.ToLower(sym.Name), "_", "-")
-		if ext != "" {
-			return base + ext + ".constants.php#constant." + nameSlug
+		page, ok := constantManualPage(constantExtension(sym))
+		if !ok {
+			return ""
 		}
-		return base + "reserved.constants.php#constant." + nameSlug
+		slug := constantSlug.Replace(FoldName(fqnOrName(sym)))
+		return base + page + ".constants.php#constant." + slug
 	}
 
 	return ""
@@ -105,7 +104,38 @@ func fqnOrName(sym *Symbol) string {
 // then remaining backslashes are replaced with hyphens and the result is lowercased.
 func classSlug(fqn string) string {
 	fqn = strings.TrimLeft(fqn, "\\")
-	return strings.ReplaceAll(strings.ToLower(fqn), "\\", "-")
+	return strings.ReplaceAll(FoldName(fqn), "\\", "-")
+}
+
+func constantExtension(sym *Symbol) string {
+	if found := builtinConstantNamed(fqnOrName(sym)); sym.URI == builtinRegistryURI && len(found) == 1 {
+		return found[0].Extension
+	}
+	if ext := extensionFromURI(sym.URI); ext != "" {
+		return ext
+	}
+	return "core"
+}
+
+var constantSlug = strings.NewReplacer("_", "-", "\\", "-")
+
+var constantManualPages = map[string]string{
+	"core":     "reserved",
+	"date":     "datetime",
+	"gd":       "image",
+	"sysvmsg":  "sem",
+	"standard": "",
+	"brotli":   "",
+	"zstd":     "",
+	"pdo_odbc": "",
+}
+
+func constantManualPage(ext string) (string, bool) {
+	page, ok := constantManualPages[ext]
+	if !ok {
+		return ext, true
+	}
+	return page, page != ""
 }
 
 // extensionFromURI extracts the extension name from a stub URI of the form

@@ -376,6 +376,7 @@ func (p *parser) member() ast.Member {
 	case token.Use:
 		return p.traitUse(start, doc)
 	case token.Case:
+		p.requires(token.PHP81, p.start(), "enum cases")
 		p.next()
 		c := &ast.EnumCase{Attrs: attrs, Doc: doc, Name: p.memberName()}
 		if p.accept(token.Equals) {
@@ -558,7 +559,7 @@ func (p *parser) adaptation() *ast.TraitAdaptation {
 			a.Modifier = &ast.Modifier{Span: ast.Span{Start: t.Start, End: t.End}, Kind: k}
 			p.checkModifiers([]*ast.Modifier{a.Modifier}, onMethod)
 		}
-		if a.Modifier == nil || isSemiReserved(p.peek()) {
+		if a.Modifier == nil || p.peek().IsSemiReserved() {
 			a.Alias = p.memberName()
 		}
 	}

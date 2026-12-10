@@ -5,7 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 // TestEloquentStaticCallsRightAfterStartup asks about an Eloquent model the
@@ -25,12 +26,11 @@ func TestEloquentStaticCallsRightAfterStartup(t *testing.T) {
 		t.Skip("testdata/laravel isn't available")
 	}
 	src := string(data)
-	uri := "file://" + path
+	uri := symbols.PathToURI(path)
 
 	h := newHarness(t)
 	defer h.close()
-	h.readResponse(h.send("initialize", map[string]interface{}{"rootUri": "file://" + root, "capabilities": map[string]interface{}{}}))
-	h.notify("initialized", map[string]interface{}{})
+	h.initialize(root)
 	h.notify("textDocument/didOpen", map[string]interface{}{
 		"textDocument": map[string]interface{}{"uri": uri, "languageId": "php", "version": 1, "text": src},
 	})
@@ -52,13 +52,7 @@ func TestEloquentStaticCallsRightAfterStartup(t *testing.T) {
 	// the server reports itself ready, then ask straight away. The model
 	// analysis that injects relation properties starts only then, in the
 	// background, so it hasn't run yet.
-	deadline := time.Now().Add(20 * time.Second)
-	for !h.server.index.Ready() {
-		if time.Now().After(deadline) {
-			t.Fatal("the index never became ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.await("indexing", h.server.indexed)
 
 	// The same positions as the benchmark's Eloquent cases.
 	if got := responseText(h.readResponse(h.send("textDocument/completion", at("Category::first();", 10)))); !strings.Contains(got, `"label":"where"`) || !strings.Contains(got, `"label":"orderBy"`) {
@@ -91,17 +85,10 @@ func TestEloquentLocalScopesThroughTheServer(t *testing.T) {
 	}
 	h := newHarness(t)
 	defer h.close()
-	h.readResponse(h.send("initialize", map[string]interface{}{"rootUri": "file://" + root, "capabilities": map[string]interface{}{}}))
-	h.notify("initialized", map[string]interface{}{})
-	deadline := time.Now().Add(20 * time.Second)
-	for !h.server.index.Ready() {
-		if time.Now().After(deadline) {
-			t.Fatal("the index never became ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.initialize(root)
+	h.await("indexing", h.server.indexed)
 
-	modelURI := "file://" + filepath.Join(root, "app/Models/ScopedPost.php")
+	modelURI := symbols.PathToURI(filepath.Join(root, "app/Models/ScopedPost.php"))
 	model := `<?php
 namespace App\Models;
 
@@ -119,7 +106,7 @@ class ScopedPost extends Model
     protected function popular(Builder $query): void {}
 }
 `
-	useURI := "file://" + filepath.Join(root, "app/Http/Controllers/ScopedPostController.php")
+	useURI := symbols.PathToURI(filepath.Join(root, "app/Http/Controllers/ScopedPostController.php"))
 	use := `<?php
 namespace App\Http\Controllers;
 

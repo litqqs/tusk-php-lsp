@@ -3,8 +3,6 @@ package container
 import (
 	"cmp"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -117,15 +115,11 @@ func (ca *ContainerAnalyzer) extractFacadeAccessor(classFQN string) string {
 		if m.Name != "getFacadeAccessor" {
 			continue
 		}
-		if m.URI == "" || m.URI == "builtin" {
-			continue
-		}
-		path := symbols.URIToPath(m.URI)
-		content, err := os.ReadFile(path)
+		content, err := symbols.ReadURIText(m.URI)
 		if err != nil {
 			continue
 		}
-		return parseFacadeAccessorReturn(string(content), ca.index.GrammarOf(m.URI))
+		return parseFacadeAccessorReturn(content, ca.index.GrammarOf(m.URI))
 	}
 	return ""
 }
@@ -182,10 +176,9 @@ func (ca *ContainerAnalyzer) AnalyzeConstructorInjection(classFQN string) []Inje
 	// The Autowire list is indexed by parameter position (0-based) so it is
 	// independent of whether the AST parser correctly captures param names.
 	var autowireList []autowireAttr
-	if ca.framework == "symfony" && sym.URI != "" && sym.URI != "builtin" {
-		path := symbols.URIToPath(sym.URI)
-		if data, err := os.ReadFile(path); err == nil {
-			autowireList = constructorAutowire(string(data), sym.FQN, ca.index.GrammarOf(sym.URI))
+	if ca.framework == "symfony" {
+		if data, err := symbols.ReadURIText(sym.URI); err == nil {
+			autowireList = constructorAutowire(data, sym.FQN, ca.index.GrammarOf(sym.URI))
 		}
 	}
 
@@ -315,7 +308,7 @@ var laravelDefaults = []ServiceBinding{
 
 func (ca *ContainerAnalyzer) parseLaravelProvider(path string, content string) providerBindings {
 	var bindings providerBindings
-	calls := newConfigCalls(content, ca.index.Grammars())
+	calls := newConfigCalls(content, ca.index.GrammarOf(symbols.PathToURI(path)))
 	for _, call := range calls.named("bind", "singleton") {
 		if len(call.args) == 0 || compactExpr(calls.text(call.owner)) != "$this->app" {
 			continue
@@ -438,7 +431,7 @@ func parseSymfonyServicesYAML(path, content string) serviceDefinitions {
 
 func (ca *ContainerAnalyzer) parseSymfonyPHPConfigFile(path, content string) serviceDefinitions {
 	var defs serviceDefinitions
-	calls := newConfigCalls(content, ca.index.Grammars())
+	calls := newConfigCalls(content, ca.index.GrammarOf(symbols.PathToURI(path)))
 	parameterBags := calls.parameterBags()
 	for _, call := range calls.named("set", "alias") {
 		if len(call.args) == 0 || calls.isParameterBag(call.owner, parameterBags) {
@@ -574,20 +567,101 @@ func compactExpr(s string) string {
 	}, s)
 }
 
-func (ca *ContainerAnalyzer) parseSymfonyClasses(path string, content string) classBindings {
-	file := parser.ParseFileIn(content, ca.index.Grammars())
+const asAliasFQN = `Symfony\Component\DependencyInjection\Attribute\AsAlias`
+
+func (ca *ContainerAnalyzer) parseSymfonyClasses(path string, content string) (attributeAliases, classBindings) {
+	uri := symbols.PathToURI(path)
+	calls := newConfigCalls(content, ca.index.GrammarOf(uri))
 	var bindings classBindings
-	ns := file.Namespace
-	uri := pathToFileURI(path)
-	for _, cls := range file.Classes {
-		fqn := cls.FullName
-		bindings = append(bindings, ServiceBinding{Abstract: fqn, Concrete: fqn, Singleton: true, Source: path, DefinitionURI: uri})
-		for _, iface := range cls.Implements {
-			ifaceFQN := parser.ResolveImportedName(iface, ns, file.Uses, "class")
-			bindings = append(bindings, ServiceBinding{Abstract: ifaceFQN, Concrete: fqn, Singleton: true, Source: path, DefinitionURI: uri})
+	for _, cls := range calls.file.Classes {
+		bindings = append(bindings, ServiceBinding{Abstract: cls.FullName, Concrete: cls.FullName, Singleton: true, Source: path, DefinitionURI: uri})
+		for _, iface := range calls.interfacesOf(cls) {
+			bindings = append(bindings, ServiceBinding{Abstract: iface, Concrete: cls.FullName, Singleton: true, Source: path, DefinitionURI: uri})
 		}
 	}
-	return bindings
+	return calls.asAliases(path), bindings
+}
+
+func (c configCalls) interfacesOf(cls parser.ClassNode) []string {
+	interfaces := make([]string, len(cls.Implements))
+	for i, iface := range cls.Implements {
+		interfaces[i] = parser.ResolveImportedName(iface, c.file.Namespace, c.file.Uses, "class")
+	}
+	return interfaces
+}
+
+func (c configCalls) asAliases(path string) attributeAliases {
+	var aliases attributeAliases
+	ast.Walk(c.tree, func(n ast.Node) bool {
+		decl, ok := n.(*ast.ClassDecl)
+		if !ok || decl.Name == nil {
+			return true
+		}
+		cls := c.classAt(decl.Name.Start)
+		if cls == nil {
+			return true
+		}
+		for _, group := range decl.Attrs {
+			for _, attr := range group.Attrs {
+				if attr.Name == nil || !strings.EqualFold(cls.Namespace.ResolveClassName(c.text(attr.Name)), asAliasFQN) {
+					continue
+				}
+				if id := c.asAliasID(attr, cls); id != "" {
+					aliases = append(aliases, serviceDefinition{id: id, source: path, at: c.position(attr), class: cls.FullName, alias: cls.FullName})
+				}
+			}
+		}
+		return true
+	})
+	return aliases
+}
+
+func (c configCalls) asAliasID(attr *ast.Attribute, cls *parser.ClassNode) string {
+	if c.argument(attr.Args, "when", 2) != nil {
+		return ""
+	}
+	if target := c.argument(attr.Args, "target", 3); target != nil && !c.isNull(target) {
+		return ""
+	}
+	id := c.argument(attr.Args, "id", 0)
+	if id != nil && !c.isNull(id) {
+		return c.serviceName(id)
+	}
+	interfaces := c.interfacesOf(*cls)
+	if cls.Extends != "" || len(interfaces) != 1 {
+		return ""
+	}
+	return interfaces[0]
+}
+
+func (c configCalls) classAt(offset uint32) *parser.ClassNode {
+	line, col := c.lines.Position(offset)
+	for i := range c.file.Classes {
+		if cls := &c.file.Classes[i]; cls.StartLine == line && cls.StartCol == col {
+			return cls
+		}
+	}
+	return nil
+}
+
+func (c configCalls) argument(list *ast.ArgList, name string, position int) ast.Expr {
+	if list == nil {
+		return nil
+	}
+	for _, arg := range list.Args {
+		if arg.Name != nil && c.text(arg.Name) == name {
+			return arg.Value
+		}
+	}
+	if position < len(list.Args) && list.Args[position].Name == nil && !list.Args[position].Unpack {
+		return list.Args[position].Value
+	}
+	return nil
+}
+
+func (c configCalls) isNull(e ast.Expr) bool {
+	fetch, ok := e.(*ast.ConstFetch)
+	return ok && fetch.Name != nil && strings.EqualFold(c.text(fetch.Name), "null")
 }
 
 func leadingIndent(s string) int {
@@ -654,8 +728,4 @@ func parseInlineYAMLList(value string) []string {
 	}
 	sort.Strings(items)
 	return items
-}
-
-func pathToFileURI(path string) string {
-	return "file://" + filepath.ToSlash(path)
 }

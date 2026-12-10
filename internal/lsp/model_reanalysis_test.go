@@ -5,7 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 // TestModelMembersSurviveOpeningTheModel opens a model file, then edits it,
@@ -24,14 +25,13 @@ func TestModelMembersSurviveOpeningTheModel(t *testing.T) {
 		t.Skip("testdata/laravel isn't available")
 	}
 	modelSrc := string(data)
-	modelURI := "file://" + modelPath
+	modelURI := symbols.PathToURI(modelPath)
 
 	h := newHarness(t)
 	defer h.close()
-	h.readResponse(h.send("initialize", map[string]interface{}{"rootUri": "file://" + root, "capabilities": map[string]interface{}{}}))
-	h.notify("initialized", map[string]interface{}{})
+	h.initialize(root)
 
-	useURI := "file://" + filepath.Join(root, "app/Http/Controllers/ProductProbeController.php")
+	useURI := symbols.PathToURI(filepath.Join(root, "app/Http/Controllers/ProductProbeController.php"))
 	useSrc := `<?php
 namespace App\Http\Controllers;
 
@@ -65,13 +65,9 @@ class ProductProbeController
 		return out
 	}
 
-	// Model analysis runs in the background once indexing is done.
-	deadline := time.Now().Add(30 * time.Second)
-	for len(missing(members(), columns...)) > 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("model analysis never added Product's columns: missing %v", missing(members(), columns...))
-		}
-		time.Sleep(20 * time.Millisecond)
+	h.await("model analysis", h.server.modelsAnalyzed)
+	if m := missing(members(), columns...); len(m) > 0 {
+		t.Fatalf("model analysis didn't add Product's columns: missing %v", m)
 	}
 
 	h.notify("textDocument/didOpen", map[string]interface{}{

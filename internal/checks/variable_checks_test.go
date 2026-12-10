@@ -409,6 +409,13 @@ func TestUnusedVariableCountsComparisonAsRead(t *testing.T) {
 	}
 }
 
+func TestUnusedVariableCountsBracedNameInStringAsRead(t *testing.T) {
+	source := "<?php\nfunction f() {\n    $x = 1;\n    return \"${x}\";\n}\n"
+	if findings := checkUnusedVariables(source, nil); len(findings) != 0 {
+		t.Errorf("unexpected findings: %+v", findings)
+	}
+}
+
 func TestUndefinedVariableNotFlagged(t *testing.T) {
 	cases := map[string]string{
 		"array key on write":        "function f($a) { $k = 1; $a[$k] = 2; $this->h[$k] = 3; return $a; }",
@@ -424,6 +431,9 @@ func TestUndefinedVariableNotFlagged(t *testing.T) {
 		"out argument of a method":  "function f($q) { $q->fetch($o); Foo::fetch($p); new Foo($r); return [$o, $p, $r]; }",
 		"out variadic argument":     "function g($a, &...$o) {} function f() { g(1, $o, $p); return [$o, $p]; }",
 		"out argument of unknown":   "function f() { unknown_function($o); return $o; }",
+		"by-reference closure use":  "function g($cb, $x) {} function f() { g(function () use (&$e) { $e = 1; }, $e); return $e; }",
+		// A shell string is a string: what it interpolates isn't read as code.
+		"read in a shell string": "function f() { return `ls $dir`; }",
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -448,6 +458,9 @@ func TestUndefinedVariableStillFlagged(t *testing.T) {
 		"class name of new":               "function f() { return new $missing(1); }",
 		"class name property of new":      "function f() { return new $missing->cls(); }",
 		"subscript read":                  "function f() { return $missing[0]; }",
+		"after a by-value closure use":    "function f() { $cb = function () use (&$e, $missing) { return $e; }; return $missing; }",
+		// && is one operator, not two ampersands before a reference.
+		"after a logical and": "function f($ok) { return $ok && $missing; }",
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -517,7 +530,7 @@ func TestUndefinedVariableBuiltinOutArguments(t *testing.T) {
 		}
 	}
 
-	for _, call := range []string{"count($o)", "preg_match($o, $s)", "str_replace($o, $s, $s)"} {
+	for _, call := range []string{"count($o)", "preg_match($o, $s)", "str_replace($o, $s, $s)", "rawurlencode($o)", "\\rawurlencode($o)"} {
 		source := "<?php\nfunction f($s) { return " + call + "; }\n"
 		if findings := (&UndefinedVariableRule{}).Check(parser.ParseFile(source, token.Latest), source, index); len(findings) != 1 {
 			t.Errorf("%s: want $o reported, got %+v", call, findings)
@@ -590,7 +603,7 @@ function walk() {
 	}
 }
 
-// Rules given one Shared parse the file once between them and find the same
+// Rules given one Shared read the file once between them and find the same
 // things as rules that parse it themselves.
 func TestSharedParseGivesTheSameFindings(t *testing.T) {
 	source := "<?php\nfunction run() {\n    $unused = 1;\n    echo $missing;\n    return;\n    echo 'never';\n}\n"
@@ -606,7 +619,7 @@ func TestSharedParseGivesTheSameFindings(t *testing.T) {
 			t.Errorf("%v: alone %v, with Shared %v", pair[0].Codes(), alone, together)
 		}
 	}
-	if first := shared.parse(source); first != shared.parse(source) {
-		t.Error("the same source should be parsed once")
+	if first := shared.codeTokens(source); first != shared.codeTokens(source) {
+		t.Error("the same source should be read once")
 	}
 }

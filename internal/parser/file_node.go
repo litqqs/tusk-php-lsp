@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/strict"
@@ -68,7 +69,7 @@ func FileNodeWithClassDecls(src string, tree *ast.File) (file *FileNode, decls [
 			file, decls = nil, nil
 		}
 	}()
-	b := &fileNodeBuilder{src: src, lines: ast.NewLines(src), file: &FileNode{Grammar: tree.Version}}
+	b := &fileNodeBuilder{src: src, lines: ast.NewLines(src), file: &FileNode{Source: src, Tree: tree, Grammar: tree.Version, Clean: tree.Clean()}}
 	b.enterNamespace(&NamespaceNode{})
 	for _, stmt := range tree.Stmts {
 		b.visit(stmt, scopeFile)
@@ -118,6 +119,13 @@ func (b *fileNodeBuilder) enterNamespace(ns *NamespaceNode) {
 	b.file.Namespaces = append(b.file.Namespaces, ns)
 }
 
+func (b *fileNodeBuilder) closesBlock(n *ast.Namespace) bool {
+	if !n.Braced || n.End == 0 || b.src[n.End-1] != '}' {
+		return false
+	}
+	return len(n.Stmts) == 0 || n.End > n.Stmts[len(n.Stmts)-1].Bounds().End
+}
+
 func (b *fileNodeBuilder) qualify(name string) string {
 	if b.ns.Name != "" {
 		return b.ns.Name + "\\" + name
@@ -134,6 +142,10 @@ func (b *fileNodeBuilder) visit(n ast.Node, scope declScope) {
 		for _, stmt := range n.Stmts {
 			b.visit(stmt, scope)
 		}
+		if b.closesBlock(n) {
+			line, col := b.position(n.End)
+			b.enterNamespace(&NamespaceNode{StartLine: line, StartCol: col})
+		}
 		return
 	case *ast.Use:
 		b.uses(n)
@@ -145,27 +157,29 @@ func (b *fileNodeBuilder) visit(n ast.Node, scope declScope) {
 		return
 	case *ast.FunctionDecl:
 		if scope.declaresFunctions() {
-			b.file.Functions = append(b.file.Functions, b.function(n))
+			if n.Name != nil {
+				b.file.Functions = append(b.file.Functions, b.function(n))
+			}
 			scope = scopeFunction
 		}
 	case *ast.ClassDecl:
-		if scope.declaresClasses() {
+		if scope.declaresClasses() && n.Name != nil {
 			b.file.Classes = append(b.file.Classes, b.class(n, scope == scopeBlock))
 			b.classDecls = append(b.classDecls, n)
 		}
 		scope = scopeClass
 	case *ast.InterfaceDecl:
-		if scope.declaresClasses() {
+		if scope.declaresClasses() && n.Name != nil {
 			b.file.Interfaces = append(b.file.Interfaces, b.iface(n))
 		}
 		scope = scopeClass
 	case *ast.TraitDecl:
-		if scope.declaresClasses() {
+		if scope.declaresClasses() && n.Name != nil {
 			b.file.Traits = append(b.file.Traits, b.trait(n))
 		}
 		scope = scopeClass
 	case *ast.EnumDecl:
-		if scope.declaresClasses() {
+		if scope.declaresClasses() && n.Name != nil {
 			b.file.Enums = append(b.file.Enums, b.enum(n))
 		}
 		scope = scopeClass
@@ -185,6 +199,10 @@ func (b *fileNodeBuilder) visit(n ast.Node, scope declScope) {
 	case *ast.Closure, *ast.ArrowFunction:
 		if scope != scopeClass {
 			scope = scopeFunction
+		}
+	case *ast.Call:
+		if define, ok := b.define(n); ok {
+			b.file.Defines = append(b.file.Defines, define)
 		}
 	}
 	if scope == scopeFile {
@@ -227,16 +245,82 @@ func (b *fileNodeBuilder) globalConstants(c *ast.Const) {
 		if item.Name == nil {
 			continue
 		}
-		b.file.Constants = append(b.file.Constants, b.constant(item, c.Doc, nil, "", nil))
+		constant := b.constant(item, c.Doc, nil, "", nil)
+		constant.FullName = b.qualify(constant.Name)
+		b.file.Constants = append(b.file.Constants, constant)
 	}
+}
+
+func (b *fileNodeBuilder) define(call *ast.Call) (ConstantNode, bool) {
+	callee, ok := call.Callee.(*ast.ConstFetch)
+	if !ok || call.Args == nil || !b.callsGlobalDefine(b.nameText(callee.Name)) {
+		return ConstantNode{}, false
+	}
+	nameArg, valueArg := b.argument(call.Args, 0, "constant_name"), b.argument(call.Args, 1, "value")
+	lit, ok := nameArg.(*ast.Literal)
+	if !ok || lit.Kind != token.ConstantString || valueArg == nil {
+		return ConstantNode{}, false
+	}
+	fullName, ok := lexer.Unquote(b.text(lit))
+	if !ok || !isQualifiedName(fullName) {
+		return ConstantNode{}, false
+	}
+	name := fullName[strings.LastIndexByte(fullName, '\\')+1:]
+	line, col := b.position(lit.End - 1 - uint32(len(name)))
+	return ConstantNode{Name: name, FullName: fullName, Namespace: b.ns, Value: b.compact(valueArg), StartLine: line, StartCol: col}, true
+}
+
+func (b *fileNodeBuilder) callsGlobalDefine(callee string) bool {
+	if fullyQualified, ok := strings.CutPrefix(callee, "\\"); ok {
+		return strings.EqualFold(fullyQualified, "define")
+	}
+	for _, u := range b.ns.Uses {
+		if u.Kind == "function" && strings.EqualFold(u.Alias, callee) {
+			return strings.EqualFold(u.FullName, "define")
+		}
+	}
+	return strings.EqualFold(callee, "define")
+}
+
+func (b *fileNodeBuilder) argument(args *ast.ArgList, position int, name string) ast.Expr {
+	for i, arg := range args.Args {
+		switch {
+		case arg.Unpack || arg.Placeholder:
+			return nil
+		case arg.Name == nil && i == position, arg.Name != nil && b.text(arg.Name) == name:
+			return arg.Value
+		}
+	}
+	return nil
+}
+
+func isQualifiedName(s string) bool {
+	segmentStart := true
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c == '\\':
+			if segmentStart {
+				return false
+			}
+			segmentStart = true
+		case !IsIdentByte(c), segmentStart && c >= '0' && c <= '9':
+			return false
+		default:
+			segmentStart = false
+		}
+	}
+	return !segmentStart
 }
 
 func (b *fileNodeBuilder) constant(item *ast.ConstItem, doc ast.Span, typ ast.Type, visibility string, attrs []*ast.AttributeGroup) ConstantNode {
 	line, col := b.position(item.Name.Start)
+	value := b.compact(item.Value)
 	return ConstantNode{
 		Name:       b.text(item.Name),
 		Namespace:  b.ns,
-		Value:      b.compact(item.Value),
+		Value:      value,
+		ValueType:  b.literalType(item.Value, value),
 		Type:       TypeNode{Name: b.typeText(typ)},
 		Visibility: visibility,
 		Attributes: b.attributes(attrs),
@@ -282,14 +366,13 @@ func (b *fileNodeBuilder) function(fn *ast.FunctionDecl) FunctionNode {
 		Attributes: b.attributes(fn.Attrs),
 		EndLine:    b.endLine(fn.Span),
 		ReturnType: TypeNode{Name: b.typeText(fn.ReturnType)},
+		ByRef:      fn.ByRef,
 		DocComment: b.doc(fn.Doc),
 		Params:     b.params(fn.Params),
 	}
-	if fn.Name != nil {
-		node.Name = b.text(fn.Name)
-		node.FullName = b.qualify(node.Name)
-		node.StartLine, node.StartCol = b.position(fn.Name.Start)
-	}
+	node.Name = b.text(fn.Name)
+	node.FullName = b.qualify(node.Name)
+	node.StartLine, node.StartCol = b.position(fn.Name.Start)
 	return node
 }
 
@@ -299,11 +382,13 @@ func (b *fileNodeBuilder) params(params []*ast.Param) []ParamNode {
 		if p.Var == nil {
 			continue
 		}
+		def := b.compact(p.Default)
 		nodes = append(nodes, ParamNode{
 			Name:         b.text(p.Var),
 			Attributes:   b.attributes(p.Attrs),
 			Type:         TypeNode{Name: b.typeText(p.Type)},
-			DefaultValue: b.compact(p.Default),
+			DefaultValue: def,
+			DefaultType:  b.literalType(p.Default, def),
 			IsVariadic:   p.Variadic,
 			IsReference:  p.ByRef,
 			DocComment:   b.doc(p.Doc),
@@ -368,6 +453,9 @@ func (b *fileNodeBuilder) body(members []ast.Member, readonly bool) classBody {
 	for _, member := range members {
 		switch m := member.(type) {
 		case *ast.Method:
+			if m.Name == nil {
+				continue
+			}
 			method := b.method(m)
 			body.methods = append(body.methods, method)
 			if strings.EqualFold(method.Name, "__construct") {
@@ -452,13 +540,12 @@ func (b *fileNodeBuilder) method(m *ast.Method) MethodNode {
 		IsStatic:   mods.static,
 		IsAbstract: mods.abstract,
 		IsFinal:    mods.final,
+		ByRef:      m.ByRef,
 		DocComment: b.doc(m.Doc),
 		EndLine:    b.endLine(m.Span),
 	}
-	if m.Name != nil {
-		node.Name = b.text(m.Name)
-		node.StartLine, node.StartCol = b.position(m.Name.Start)
-	}
+	node.Name = b.text(m.Name)
+	node.StartLine, node.StartCol = b.position(m.Name.Start)
 	return node
 }
 
@@ -557,11 +644,9 @@ func (b *fileNodeBuilder) class(c *ast.ClassDecl, conditional bool) ClassNode {
 		TraitUseDoc: body.traitUseDoc,
 		TraitRules:  body.traitRules,
 	}
-	if c.Name != nil {
-		node.Name = b.text(c.Name)
-		node.FullName = b.qualify(node.Name)
-		node.StartLine, node.StartCol = b.position(c.Name.Start)
-	}
+	node.Name = b.text(c.Name)
+	node.FullName = b.qualify(node.Name)
+	node.StartLine, node.StartCol = b.position(c.Name.Start)
 	return node
 }
 
@@ -639,11 +724,9 @@ func (b *fileNodeBuilder) iface(i *ast.InterfaceDecl) InterfaceNode {
 		EndLine:    b.endLine(i.Span),
 		DocComment: b.doc(i.Doc),
 	}
-	if i.Name != nil {
-		node.Name = b.text(i.Name)
-		node.FullName = b.qualify(node.Name)
-		node.StartLine, node.StartCol = b.position(i.Name.Start)
-	}
+	node.Name = b.text(i.Name)
+	node.FullName = b.qualify(node.Name)
+	node.StartLine, node.StartCol = b.position(i.Name.Start)
 	return node
 }
 
@@ -661,11 +744,9 @@ func (b *fileNodeBuilder) trait(t *ast.TraitDecl) TraitNode {
 		TraitUseDoc: body.traitUseDoc,
 		TraitRules:  body.traitRules,
 	}
-	if t.Name != nil {
-		node.Name = b.text(t.Name)
-		node.FullName = b.qualify(node.Name)
-		node.StartLine, node.StartCol = b.position(t.Name.Start)
-	}
+	node.Name = b.text(t.Name)
+	node.FullName = b.qualify(node.Name)
+	node.StartLine, node.StartCol = b.position(t.Name.Start)
 	return node
 }
 
@@ -685,11 +766,9 @@ func (b *fileNodeBuilder) enum(e *ast.EnumDecl) EnumNode {
 		EndLine:    b.endLine(e.Span),
 		DocComment: b.doc(e.Doc),
 	}
-	if e.Name != nil {
-		node.Name = b.text(e.Name)
-		node.FullName = b.qualify(node.Name)
-		node.StartLine, node.StartCol = b.position(e.Name.Start)
-	}
+	node.Name = b.text(e.Name)
+	node.FullName = b.qualify(node.Name)
+	node.StartLine, node.StartCol = b.position(e.Name.Start)
 	return node
 }
 
@@ -742,6 +821,17 @@ func (b *fileNodeBuilder) scalar(e ast.Expr) string {
 		return b.text(e)
 	}
 	return ""
+}
+
+func (b *fileNodeBuilder) literalType(e ast.Expr, compact string) string {
+	if e == nil {
+		return ""
+	}
+	t := LiteralExprType(e, b.src)
+	if t == compact {
+		return compact
+	}
+	return strings.Clone(t)
 }
 
 func (b *fileNodeBuilder) compact(n ast.Node) string {

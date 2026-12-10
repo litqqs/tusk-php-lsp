@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 func TestHandleInitializeWiresGenericResolvers(t *testing.T) {
@@ -16,7 +17,7 @@ func TestHandleInitializeWiresGenericResolvers(t *testing.T) {
 	s := NewServer(strings.NewReader(""), &out, log.New(io.Discard, "", 0))
 
 	params, err := json.Marshal(map[string]interface{}{
-		"rootUri":      "file://" + testdataPath(),
+		"rootUri":      symbols.PathToURI(testdataPath()),
 		"capabilities": map[string]interface{}{},
 		"processId":    nil,
 	})
@@ -29,9 +30,6 @@ func TestHandleInitializeWiresGenericResolvers(t *testing.T) {
 
 	if s.completion == nil || s.hover == nil {
 		t.Fatal("expected completion and hover providers to be initialized")
-	}
-	if rt := s.completion.ResolveExpressionTypeTyped("", "", protocol.Position{}, nil); !rt.IsEmpty() {
-		t.Fatalf("expected empty generic expression result, got %#v", rt)
 	}
 
 	source := `<?php

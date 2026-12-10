@@ -1,13 +1,15 @@
 package parser
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 )
 
 func TestParseIncompleteClass(t *testing.T) {
-	// Missing closing brace — should still parse the class and subsequent code
+	// Missing closing brace: the class still reads, with what it declares
+	// before the error, and the error is reported.
 	source := `<?php
 namespace App;
 
@@ -19,18 +21,15 @@ class Baz {
     public function qux(): int {}
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result for incomplete class")
 	}
-	if len(result.Classes) < 2 {
-		t.Fatalf("expected 2 classes, got %d", len(result.Classes))
+	if len(result.Classes) == 0 || result.Classes[0].Name != "Foo" {
+		t.Fatalf("expected class 'Foo', got %+v", result.Classes)
 	}
-	if result.Classes[0].Name != "Foo" {
-		t.Errorf("expected first class 'Foo', got %q", result.Classes[0].Name)
-	}
-	if result.Classes[1].Name != "Baz" {
-		t.Errorf("expected second class 'Baz', got %q", result.Classes[1].Name)
+	if methods := result.Classes[0].Methods; len(methods) == 0 || methods[0].Name != "bar" {
+		t.Errorf("expected Foo to keep method 'bar', got %+v", methods)
 	}
 	if len(result.Errors) == 0 {
 		t.Error("expected parse errors for missing brace")
@@ -47,7 +46,7 @@ class Foo {
     public function baz(): void {}
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -78,7 +77,7 @@ class Foo {
     public function bar(): void {}
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -94,7 +93,7 @@ class Foo {
     public function bar(): void {}
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -111,7 +110,7 @@ func TestParseUnterminatedDocComment(t *testing.T) {
 /** this doc comment is never closed
 class Foo {}
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -121,7 +120,7 @@ class Foo {}
 }
 
 func TestParseEmptySource(t *testing.T) {
-	result := New().Parse("")
+	result := ParseFile("", token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result for empty source")
 	}
@@ -145,7 +144,7 @@ class Service {
     }
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -253,7 +252,8 @@ class Foo {
 }
 
 func TestParseMissingBraceBeforeInterface(t *testing.T) {
-	// Missing closing brace before interface — should recover
+	// Missing closing brace before an interface: the class keeps its
+	// members and the error is reported where the interface starts.
 	source := `<?php
 class Foo {
     public function bar(): void {}
@@ -262,18 +262,15 @@ interface Bar {
     public function baz(): string;
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
-	if len(result.Classes) < 1 {
-		t.Fatal("expected at least 1 class")
+	if len(result.Classes) != 1 || len(result.Classes[0].Methods) == 0 || result.Classes[0].Methods[0].Name != "bar" {
+		t.Fatalf("expected class Foo with method bar, got %+v", result.Classes)
 	}
-	if len(result.Interfaces) < 1 {
-		t.Fatal("expected at least 1 interface — recovery should have detected the missing brace")
-	}
-	if result.Interfaces[0].Name != "Bar" {
-		t.Errorf("expected interface 'Bar', got %q", result.Interfaces[0].Name)
+	if len(result.Errors) == 0 || result.Errors[0].Line != 4 {
+		t.Errorf("expected the first error on the interface's line, got %+v", result.Errors)
 	}
 }
 
@@ -289,7 +286,7 @@ class Foo {
     public function baz(): void {}
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -301,7 +298,7 @@ class Foo {
 func TestParseProgressGuardPreventsHang(t *testing.T) {
 	// Garbage input should not cause infinite loop — parser should terminate
 	source := `<?php @@@ $$$ %%% ^^^ &&& *** ))) ((( !!! ~~~`
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result for garbage input")
 	}
@@ -425,9 +422,6 @@ func TestParseDocBlockEmptyDeprecated(t *testing.T) {
 }
 
 func TestParseVariadicParams(t *testing.T) {
-	// The tokenizer emits "..." as three consecutive TokenUnknown "." tokens,
-	// so IsVariadic must be detected via the triple-dot sequence, not a single
-	// "..." token value comparison.
 	tests := []struct {
 		name         string
 		source       string
@@ -490,7 +484,7 @@ function f(string $prefix, int ...$nums) {}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result := New().Parse(tc.source)
+			result := ParseFile(tc.source, token.Latest)
 			if result == nil {
 				t.Fatal("expected non-nil parse result")
 			}
@@ -505,7 +499,7 @@ function f(string $prefix, int ...$nums) {}
 			if param.Name != tc.wantName {
 				t.Errorf("param name: got %q, want %q", param.Name, tc.wantName)
 			}
-			if param.Type != tc.wantType {
+			if param.Type.Name != tc.wantType {
 				t.Errorf("param type: got %q, want %q", param.Type, tc.wantType)
 			}
 			if param.IsVariadic != tc.wantVariadic {
@@ -527,7 +521,7 @@ class Foo {
     public function normal(): int { return 0; }
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -575,7 +569,7 @@ class Builder {
     }
 }
 `
-	result := New().Parse(source)
+	result := ParseFile(source, token.Latest)
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -645,12 +639,12 @@ func TestParseDocBlockPropertyAndMethod(t *testing.T) {
 	}
 
 	m0 := doc.Methods[0]
-	if m0.ReturnType != "Collection" || m0.Name != "all" || m0.Params != "" {
+	if m0.ReturnType != "Collection" || m0.Name != "all" || len(m0.Params) != 0 {
 		t.Errorf("unexpected method 0: %+v", m0)
 	}
 
 	m1 := doc.Methods[1]
-	if m1.ReturnType != "bool" || m1.Name != "save" || m1.Params != "array $options" {
+	if m1.ReturnType != "bool" || m1.Name != "save" || !slices.Equal(m1.Params, []DocMethodParam{{Type: "array", Name: "$options"}}) {
 		t.Errorf("unexpected method 1: %+v", m1)
 	}
 	if m1.Description != "Save the model" {
@@ -661,8 +655,45 @@ func TestParseDocBlockPropertyAndMethod(t *testing.T) {
 	if m2.ReturnType != "void" || m2.Name != "setName" {
 		t.Errorf("unexpected method 2: %+v", m2)
 	}
-	if m2.Params != "string $name, bool $force = false" {
-		t.Errorf("unexpected method 2 params: %q", m2.Params)
+	if want := []DocMethodParam{{Type: "string", Name: "$name"}, {Type: "bool", Name: "$force", Default: "false"}}; !slices.Equal(m2.Params, want) {
+		t.Errorf("unexpected method 2 params: %+v", m2.Params)
+	}
+}
+
+func TestParseDocBlockMethodWithoutParentheses(t *testing.T) {
+	doc := ParseDocBlock("/**\n * @method Collection getCollection the items\n * @method getName\n */")
+	if len(doc.Methods) != 2 {
+		t.Fatalf("expected 2 methods, got %d", len(doc.Methods))
+	}
+	if m := doc.Methods[0]; m.ReturnType != "Collection" || m.Name != "getCollection" || m.Description != "the items" || m.ParsedType == nil {
+		t.Errorf("unexpected method 0: %+v", m)
+	}
+	if m := doc.Methods[1]; m.ReturnType != "" || m.Name != "getName" {
+		t.Errorf("unexpected method 1: %+v", m)
+	}
+}
+
+func TestParseDocBlockMethodNeedsAnIdentifier(t *testing.T) {
+	for _, tag := range []string{"?", "-x", "()", "int -x", "int -x()", "1abc()", "int foo-bar()", "static ?"} {
+		if doc := ParseDocBlock("/**\n * @method " + tag + "\n */"); len(doc.Methods) != 0 {
+			t.Errorf("@method %s: got methods %+v, want none", tag, doc.Methods)
+		}
+	}
+	doc := ParseDocBlock("/**\n * @method ?\n * @method int _ok()\n * @method \u00e9t\u00e9\n */")
+	var names []string
+	for _, m := range doc.Methods {
+		names = append(names, m.Name)
+	}
+	if want := []string{"_ok", "\u00e9t\u00e9"}; !slices.Equal(names, want) {
+		t.Errorf("method names = %q, want %q", names, want)
+	}
+}
+
+func TestIsIdentifier(t *testing.T) {
+	for s, want := range map[string]bool{"": false, "a": true, "_": true, "a1": true, "1a": false, "foo-bar": false, "?": false, "\u00e9": true, "a b": false} {
+		if got := IsIdentifier(s); got != want {
+			t.Errorf("IsIdentifier(%q) = %v, want %v", s, got, want)
+		}
 	}
 }
 

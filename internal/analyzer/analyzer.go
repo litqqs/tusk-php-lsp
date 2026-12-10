@@ -2,7 +2,6 @@ package analyzer
 
 import (
 	"encoding/json"
-	"os"
 	"sort"
 	"strings"
 
@@ -11,6 +10,9 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/lsp/internal/php/lexer"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/scope"
@@ -52,19 +54,7 @@ func NewAnalyzer(index *symbols.Index, ca *container.ContainerAnalyzer) *Analyze
 	if ca != nil {
 		framework = ca.Framework()
 	}
-	a := &Analyzer{index: index, container: ca, engine: resolve.NewEngine(index), framework: framework}
-	if ca != nil {
-		a.engine.ContainerCall = a.resolveContainerCallType
-	}
-	return a
-}
-
-func (a *Analyzer) SetChainResolver(fn func(expr string, source string, pos protocol.Position, file *parser.FileNode) string) {
-	a.engine.DelegateChains(fn)
-}
-
-func (a *Analyzer) SetTypedChainResolver(fn func(expr string, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType) {
-	a.engine.DelegateTypedChains(fn)
+	return &Analyzer{index: index, container: ca, engine: container.NewEngine(index, ca), framework: framework}
 }
 
 func (a *Analyzer) SetTranslationResolver(resolver *frameworklaravel.TranslationResolver) {
@@ -184,52 +174,24 @@ type definitionTarget struct {
 
 // resolveDefinitionSymbol resolves the symbol at the cursor position.
 func (a *Analyzer) resolveDefinitionSymbol(r *resolve.Resolver, uri, source string, pos protocol.Position) definitionTarget {
-	if a.framework == "symfony" {
-		if routeName, _, ok := frameworksymfony.RouteNameAtPosition(source, pos); ok {
-			if route := frameworksymfony.FindRoute(a.index, routeName); route != nil {
-				return definitionTarget{loc: &protocol.Location{URI: route.URI, Range: route.DeclRange}}
-			}
-		}
-		if a.symfonyCommands != nil {
-			if l := a.definitionForSymfonyCommand(r, uri, source, pos); l != nil {
-				return definitionTarget{loc: l}
-			}
-		}
-		if a.symfonyTranslations != nil {
-			if l := a.definitionForSymfonyTranslationKey(source, pos); l != nil {
-				return definitionTarget{loc: l}
-			}
-		}
-	}
-	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
 	if ctx == nil {
 		return definitionTarget{}
 	}
-	if l := a.frameworkDefinition(r, source, ctx); l != nil {
+	if l := a.frameworkDefinition(r, ctx); l != nil {
 		return definitionTarget{loc: l}
 	}
 	return a.symbolTarget(r, uri, source, ctx)
 }
 
-func (a *Analyzer) frameworkDefinition(r *resolve.Resolver, source string, ctx *sourcectx.CursorContext) *protocol.Location {
-	line, pos := ctx.Line, ctx.Position
+func (a *Analyzer) frameworkDefinition(r *resolve.Resolver, ctx *sourcectx.CursorContext) *protocol.Location {
+	if arg, ok := ctx.CallArg(); ok {
+		if l := a.definitionForCallArg(r, arg, ctx.File); l != nil {
+			return l
+		}
+	}
 	if a.container != nil {
-		if l := a.definitionForContainerArg(r, line, pos, source, ctx.File, false); l != nil {
-			return l
-		}
-	}
-	if a.framework == "laravel" && a.views != nil {
-		if l := a.definitionForLaravelView(line, pos.Character); l != nil {
-			return l
-		}
-	}
-	if a.translations != nil {
-		if l := a.definitionForTranslationKey(line, pos.Character); l != nil {
-			return l
-		}
-	}
-	if a.framework == "laravel" && a.routes != nil {
-		if l := a.definitionForRouteName(line, pos.Character); l != nil {
+		if l := a.definitionForContainerArg(r, ctx, false); l != nil {
 			return l
 		}
 	}
@@ -258,7 +220,7 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 	}
 
 	if ctx.Callback != nil {
-		owner, method := callbackMethod(r, &ctx.NameContext, source)
+		owner, method := callbackMethod(r, &ctx.NameContext)
 		if method == nil {
 			return definitionTarget{}
 		}
@@ -267,7 +229,7 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 
 	// Check for -> or :: access (method/property on a class)
 	if ctx.AccessKind != sourcectx.AccessNone {
-		owner := r.AccessOwnerType(ctx.JoinedLine, ctx.JoinedWordStart, source, pos, file)
+		owner := r.ReceiverTypeAt(source, pos, file)
 		classFQN := owner.BaseFQN()
 		if classFQN == "" {
 			return definitionTarget{}
@@ -298,7 +260,7 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 
 	// Resolve via use statements
 	if file != nil {
-		for _, u := range ctx.Uses {
+		for _, u := range file.Uses {
 			if u.Alias == word {
 				if s := a.index.Lookup(u.FullName); s != nil {
 					return definitionTarget{sym: s, loc: symbolLocation(s)}
@@ -306,11 +268,8 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 			}
 		}
 		// Try as class name in current namespace
-		fqn := r.ResolveClassName(word, file)
-		if fqn != word {
-			if s := a.index.Lookup(fqn); s != nil {
-				return definitionTarget{sym: s, loc: symbolLocation(s)}
-			}
+		if s := a.index.Lookup(r.ResolveClassName(word, file)); s != nil {
+			return definitionTarget{sym: s, loc: symbolLocation(s)}
 		}
 	}
 
@@ -325,100 +284,50 @@ func (a *Analyzer) symbolTarget(r *resolve.Resolver, uri, source string, ctx *so
 	return definitionTarget{sym: best, loc: symbolLocation(best)}
 }
 
-func (a *Analyzer) definitionForTranslationKey(line string, character int) *protocol.Location {
-	ctx := frameworklaravel.DetectTranslationContext(line, character)
-	if ctx == nil {
+func (a *Analyzer) definitionForCallArg(r *resolve.Resolver, arg ast.CallArg, file *parser.FileNode) *protocol.Location {
+	if arg.Value != ast.ArgString || arg.Text == "" {
 		return nil
 	}
-	return translationLocation(a.translations.Definition(ctx.Key))
-}
-
-func (a *Analyzer) definitionForRouteName(line string, character int) *protocol.Location {
-	name, ok := frameworklaravel.FindRouteNameReference(line, character)
-	if !ok {
-		return nil
-	}
-	route := a.routes.Find(name)
-	if route == nil {
-		return nil
-	}
-	return &protocol.Location{URI: route.URI, Range: route.Range}
-}
-
-func (a *Analyzer) definitionForLaravelView(line string, character int) *protocol.Location {
-	ctx, ok := frameworklaravel.ExtractViewDefinitionContext(line, character)
-	if !ok {
-		return nil
-	}
-	view := a.views.Find(ctx.Name)
-	if view == nil {
-		return nil
-	}
-	return &protocol.Location{
-		URI: view.URI,
-		Range: protocol.Range{
-			Start: protocol.Position{Line: 0, Character: 0},
-			End:   protocol.Position{Line: 0, Character: 0},
-		},
-	}
-}
-
-// definitionForSymfonyTranslationKey resolves a translation key to its source file
-// when the cursor is inside a Symfony translation call.
-// definitionForSymfonyCommand returns the command a console application's
-// find(), get() or has() names at pos.
-func (a *Analyzer) definitionForSymfonyCommand(r *resolve.Resolver, uri, source string, pos protocol.Position) *protocol.Location {
-	line, ok := sourceLine(source, pos.Line)
-	if !ok || a.engine.ChainResolver == nil {
-		return nil
-	}
-	receiver, name, ok := frameworksymfony.CommandNameAt(line, pos.Character)
-	if !ok {
-		return nil
-	}
-	cmd := a.symfonyCommands.Find(name)
-	if cmd == nil {
-		return nil
-	}
-	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
-	if !frameworksymfony.IsConsoleApplication(a.index, a.engine.ChainResolver(r, receiver, source, pos, file)) {
-		return nil
-	}
-	return &protocol.Location{URI: cmd.URI, Range: cmd.Range}
-}
-
-// sourceLine returns line n of source without splitting the whole text.
-func sourceLine(source string, n int) (string, bool) {
-	if n < 0 {
-		return "", false
-	}
-	for ; n > 0; n-- {
-		i := strings.IndexByte(source, '\n')
-		if i < 0 {
-			return "", false
+	if a.framework == "laravel" && a.routes != nil && frameworklaravel.IsRouteNameArg(arg) {
+		if route := a.routes.Find(arg.Text); route != nil {
+			return &protocol.Location{URI: route.URI, Range: route.Range}
 		}
-		source = source[i+1:]
 	}
-	if i := strings.IndexByte(source, '\n'); i >= 0 {
-		source = source[:i]
+	if ctx, ok := frameworklaravel.ViewNameArg(arg); ok && a.framework == "laravel" && a.views != nil {
+		if view := a.views.Find(ctx.Name); view != nil {
+			return &protocol.Location{URI: view.URI}
+		}
 	}
-	return strings.TrimSuffix(source, "\r"), true
+	if ctx, ok := frameworklaravel.TranslationKeyArg(arg); ok && a.translations != nil {
+		if l := translationLocation(a.translations.Definition(ctx.Key)); l != nil {
+			return l
+		}
+	}
+	if a.framework == "symfony" {
+		return a.symfonyCallArgDefinition(r, arg, file)
+	}
+	return nil
 }
 
-func (a *Analyzer) definitionForSymfonyTranslationKey(source string, pos protocol.Position) *protocol.Location {
-	lines := strings.Split(source, "\n")
-	if pos.Line < 0 || pos.Line >= len(lines) {
-		return nil
+func (a *Analyzer) symfonyCallArgDefinition(r *resolve.Resolver, arg ast.CallArg, file *parser.FileNode) *protocol.Location {
+	if frameworksymfony.IsRouteNameArg(arg) {
+		if route := frameworksymfony.FindRoute(a.index, arg.Text); route != nil {
+			return &protocol.Location{URI: route.URI, Range: route.DeclRange}
+		}
 	}
-	line := lines[pos.Line]
-	ctx := frameworksymfony.DetectSymfonyTranslationContext(line, pos.Character)
-	if ctx == nil {
-		return nil
+	if a.symfonyCommands != nil && frameworksymfony.IsCommandNameArg(arg) {
+		if cmd := a.symfonyCommands.Find(arg.Text); cmd != nil &&
+			frameworksymfony.IsConsoleApplication(a.index, resolve.PlainTypeName(r.NodeType(file, arg.Receiver))) {
+			return &protocol.Location{URI: cmd.URI, Range: cmd.Range}
+		}
 	}
-	if ctx.Domain != "" {
-		return symfonyTranslationLocation(a.symfonyTranslations.DefinitionInDomain(ctx.Key, ctx.Domain))
+	if ctx, ok := frameworksymfony.TranslationKeyArg(arg); ok && a.symfonyTranslations != nil {
+		if ctx.Domain != "" {
+			return symfonyTranslationLocation(a.symfonyTranslations.DefinitionInDomain(ctx.Key, ctx.Domain))
+		}
+		return symfonyTranslationLocation(a.symfonyTranslations.Definition(ctx.Key))
 	}
-	return symfonyTranslationLocation(a.symfonyTranslations.Definition(ctx.Key))
+	return nil
 }
 
 // definitionForVariable resolves a $variable to its type's definition.
@@ -439,94 +348,31 @@ func (a *Analyzer) definitionForVariable(r *resolve.Resolver, varName string, so
 	return nil
 }
 
-// definitionForContainerArg checks if the cursor is inside a container resolution
-// call argument (e.g. app('request'), app(Request::class)) and returns the
-// definition of the concrete class.
-func (a *Analyzer) definitionForContainerArg(r *resolve.Resolver, line string, pos protocol.Position, source string, file *parser.FileNode, preferType bool) *protocol.Location {
-	prefix := line[:min(pos.Character, len(line))]
-	// Check if we're inside a container call
-	patterns := []string{"app(", "resolve(", "->get(", "->make("}
-	insideCall := false
-	var argStart int
-	for _, pat := range patterns {
-		idx := strings.LastIndex(prefix, pat)
-		if idx < 0 {
-			continue
-		}
-		after := prefix[idx+len(pat):]
-		// If there's already a closing paren before cursor, we're past the call
-		if strings.Contains(after, ")") {
-			continue
-		}
-		insideCall = true
-		argStart = idx + len(pat)
-		break
-	}
-	if !insideCall {
+func (a *Analyzer) definitionForContainerArg(r *resolve.Resolver, ctx *sourcectx.CursorContext, preferType bool) *protocol.Location {
+	file := ctx.File
+	call, args := ast.CallAt(file.Tree, ctx.Offset)
+	if call == nil || len(args.Args) == 0 || container.ResolvingArgs(file.Source, call) == nil {
 		return nil
 	}
-
-	// Also grab everything after cursor to the closing paren on the same line
-	rest := line[min(pos.Character, len(line)):]
-	closeIdx := strings.Index(rest, ")")
-	var fullArg string
-	if closeIdx >= 0 {
-		fullArg = line[argStart : pos.Character+closeIdx]
-	} else {
-		fullArg = line[argStart:min(pos.Character, len(line))]
+	first := args.Args[0].Value
+	if span := first.Bounds(); ctx.Offset < span.Start || ctx.Offset > span.End {
+		return nil
 	}
-
-	arg := strings.TrimSpace(fullArg)
-	// Strip first arg only
-	if commaIdx := strings.Index(arg, ","); commaIdx >= 0 {
-		arg = strings.TrimSpace(arg[:commaIdx])
+	abstract, ok := container.AbstractOf(r, file.Source, file, first)
+	if !ok {
+		return nil
 	}
-	arg = strings.Trim(arg, "'\"")
-
-	wasClassConst := false
-	if strings.HasSuffix(arg, "::class") {
-		wasClassConst = true
-		className := strings.TrimSuffix(arg, "::class")
-		arg = r.ResolveClassName(className, file)
-	}
-
-	if !preferType && !wasClassConst {
-		if binding := a.container.LookupBinding(arg); binding != nil && binding.DefinitionURI != "" {
+	if !preferType && !abstract.Class {
+		if binding := a.container.LookupBinding(abstract.Name); binding != nil && binding.DefinitionURI != "" {
 			return &protocol.Location{URI: binding.DefinitionURI, Range: binding.Definition}
 		}
 	}
-
-	// Resolve via container bindings
-	if binding := a.container.ResolveDependency(arg); binding != nil {
+	if binding := a.container.ResolveDependency(abstract.Name); binding != nil {
 		if sym := a.index.Lookup(binding.Concrete); sym != nil {
 			return symbolLocation(sym)
 		}
 	}
-	// Direct FQN lookup
-	if sym := a.index.Lookup(arg); sym != nil {
-		return symbolLocation(sym)
-	}
-	return nil
-}
-
-// resolveContainerCallType resolves a container call expression to a concrete FQN.
-// Uses the shared ExtractContainerCallArg helper from the resolve package.
-func (a *Analyzer) resolveContainerCallType(r *resolve.Resolver, expr string, source string, file *parser.FileNode) string {
-	arg := resolve.ExtractContainerCallArg(expr)
-	if arg == "" {
-		return ""
-	}
-	if strings.HasSuffix(arg, "::class") {
-		className := strings.TrimSuffix(arg, "::class")
-		arg = r.ResolveClassName(className, file)
-	}
-	if binding := a.container.ResolveDependency(arg); binding != nil {
-		return binding.Concrete
-	}
-	if a.index.Lookup(arg) != nil {
-		return arg
-	}
-	return ""
+	return symbolLocation(a.index.Lookup(abstract.Name))
 }
 
 // translationLocation is where a Laravel translation entry is defined, or nil.
@@ -562,7 +408,7 @@ func singleLocation(loc *protocol.Location) []protocol.Location {
 
 func (a *Analyzer) FindTypeDefinition(uri, source string, pos protocol.Position) []protocol.Location {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
 	if ctx == nil {
 		return nil
 	}
@@ -574,7 +420,7 @@ func (a *Analyzer) FindTypeDefinition(uri, source string, pos protocol.Position)
 	file := ctx.File
 
 	if a.container != nil {
-		if loc := a.definitionForContainerArg(r, ctx.Line, pos, source, file, true); loc != nil {
+		if loc := a.definitionForContainerArg(r, ctx, true); loc != nil {
 			return singleLocation(loc)
 		}
 	}
@@ -584,11 +430,11 @@ func (a *Analyzer) FindTypeDefinition(uri, source string, pos protocol.Position)
 	}
 
 	if ctx.AccessKind != sourcectx.AccessNone {
-		classFQN := r.AccessOwnerType(ctx.JoinedLine, ctx.JoinedWordStart, source, pos, file).BaseFQN()
-		if classFQN == "" {
+		owner := r.ReceiverTypeAt(source, pos, file)
+		if owner.BaseFQN() == "" {
 			return nil
 		}
-		if member := r.FindMemberAnywhere(classFQN, word); member != nil {
+		if member := r.AccessedMemberOn(owner, word, ctx.MemberAccess()); member != nil {
 			return a.locationsForMemberType(r, member, file)
 		}
 		return nil
@@ -611,12 +457,12 @@ func (a *Analyzer) FindTypeDefinition(uri, source string, pos protocol.Position)
 
 func (a *Analyzer) FindImplementation(uri, source string, pos protocol.Position) []protocol.Location {
 	r := a.engine.Resolver()
-	word, _ := sourcectx.WordAt(source, pos)
-	if word == "" {
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
+	if ctx == nil || ctx.SymbolText == "" {
 		return nil
 	}
 
-	sym := a.resolveSymbolAt(r, sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri)).Name(), source)
+	sym := a.resolveSymbolAt(r, ctx.Name(), source)
 	if sym == nil {
 		return nil
 	}
@@ -715,7 +561,7 @@ func (a *Analyzer) FindAllReferences(uri, source string, pos protocol.Position, 
 // References is FindAllReferences with the sources the locations were found in.
 func (a *Analyzer) References(uri, source string, pos protocol.Position, readDocument func(string) string) References {
 	r := a.engine.Resolver()
-	ctx := sourcectx.NewDocument(uri, source, a.index.GrammarOf(uri)).NameAt(pos)
+	ctx := sourcectx.IndexedDocument(a.index, uri, source).NameAt(pos)
 	if ctx == nil || ctx.SymbolText == "" {
 		return References{}
 	}
@@ -738,7 +584,7 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 		return nil
 	}
 	if ctx.Callback != nil {
-		_, method := callbackMethod(r, ctx, source)
+		_, method := callbackMethod(r, ctx)
 		return method
 	}
 	word, file, pos := ctx.SymbolText, ctx.File, ctx.Position
@@ -756,7 +602,7 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	// the member, return nil — do not fall through to name-based lookups that
 	// would match unrelated symbols across the project.
 	if ctx.AccessKind != sourcectx.AccessNone {
-		owner := r.AccessOwnerType(ctx.JoinedLine, ctx.JoinedWordStart, source, pos, file)
+		owner := r.ReceiverTypeAt(source, pos, file)
 		if owner.BaseFQN() == "" {
 			return nil
 		}
@@ -771,7 +617,7 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	}
 
 	// Check if it's a class property declaration ($name on a property line)
-	if strings.HasPrefix(word, "$") && file != nil {
+	if strings.HasPrefix(word, "$") {
 		bare := strings.TrimPrefix(word, "$")
 		classFQN := resolve.FindEnclosingClass(file, pos)
 		if classFQN != "" {
@@ -799,14 +645,8 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	}
 
 	// Try resolving as a class/interface/enum/trait name
-	fqn := ""
-	if file != nil {
-		fqn = r.ResolveClassName(word, file)
-	}
-	if fqn != "" {
-		if sym := a.index.Lookup(fqn); sym != nil {
-			return sym
-		}
+	if sym := a.index.Lookup(r.ResolveClassName(word, file)); sym != nil {
+		return sym
 	}
 
 	// Try direct lookup
@@ -834,20 +674,19 @@ func (a *Analyzer) findVariableReferences(uri, source string, pos protocol.Posit
 		return nil
 	}
 	var locs []protocol.Location
-	for _, rng := range doc.Occurrences(binding) {
-		locs = append(locs, protocol.Location{URI: uri, Range: rng})
+	for _, occurrence := range doc.Occurrences(binding) {
+		locs = append(locs, protocol.Location{URI: uri, Range: occurrence.Range})
 	}
 	return locs
 }
 
 // readFileFromDisk reads a file from disk given its URI.
 func (a *Analyzer) readFileFromDisk(uri string) string {
-	path := symbols.URIToPath(uri)
-	content, err := os.ReadFile(path)
+	content, err := symbols.ReadURIText(uri)
 	if err != nil {
 		return ""
 	}
-	return string(content)
+	return content
 }
 
 // deduplicateLocations removes duplicate locations (same URI, line, character).
@@ -900,14 +739,14 @@ func highlightVariableOccurrences(source string, pos protocol.Position, varName 
 	if binding == nil || binding.Name != varName {
 		return nil
 	}
-	ranges := doc.Occurrences(binding)
-	highlights := make([]protocol.DocumentHighlight, 0, len(ranges))
-	for _, rng := range ranges {
+	occurrences := doc.Occurrences(binding)
+	highlights := make([]protocol.DocumentHighlight, 0, len(occurrences))
+	for _, occurrence := range occurrences {
 		kind := protocol.DocumentHighlightKindRead
-		if sameRange(rng, binding.Decl) {
+		if sameRange(occurrence.Range, binding.Decl) {
 			kind = protocol.DocumentHighlightKindWrite
 		}
-		highlights = append(highlights, protocol.DocumentHighlight{Range: rng, Kind: kind})
+		highlights = append(highlights, protocol.DocumentHighlight{Range: occurrence.Range, Kind: kind})
 	}
 	return deduplicateHighlights(highlights)
 }
@@ -954,7 +793,7 @@ func sameRange(a, b protocol.Range) bool {
 }
 
 func (a *Analyzer) GetDocumentSymbols(uri, source string) []protocol.DocumentSymbol {
-	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
+	file := sourcectx.IndexedFile(a.index, uri, source)
 	if file == nil {
 		return nil
 	}
@@ -1103,32 +942,59 @@ func (a *Analyzer) GetWorkspaceSymbols(query string) []protocol.SymbolInformatio
 }
 
 func (a *Analyzer) GetSignatureHelp(uri, source string, pos protocol.Position) *protocol.SignatureHelp {
-	doc := sourcectx.NewDocument(uri, source, a.index.GrammarOf(uri))
-	callee, activeParam, ok := doc.CallAt(pos)
+	doc := sourcectx.IndexedDocument(a.index, uri, source)
+	call, ok := doc.CallAt(pos)
 	if !ok {
 		return a.closureSignatureHelp(doc, pos)
 	}
-	sym := a.symbolTarget(a.engine.Resolver(), uri, source, callee).sym
+	sym := a.calledSymbol(uri, source, call)
 	if sym == nil {
 		return nil
 	}
-	sig := protocol.SignatureInformation{Label: sym.Name + formatParamLabel(sym)}
-	for _, p := range sym.Params {
-		l := ""
-		if p.Type != "" {
-			l = p.Type + " "
+	label, params := sym.Name+formatParamLabel(sym), sym.Params
+	if sym.Kind == symbols.KindClass {
+		label, params = sym.Name+"()", nil
+		if ctor := a.engine.Resolver().FindAccessedMember(sym.FQN, "__construct", resolve.CallAccess); ctor != nil {
+			label, params = sym.Name+formatParams(ctor), ctor.Params
 		}
-		l += p.Name
-		sig.Parameters = append(sig.Parameters, protocol.ParameterInformation{Label: l})
 	}
-	// Clamp activeParam so it never exceeds the last valid parameter index.
-	// e.g. a 2-parameter function must have activeParameter in [0, 1].
-	if maxParam := len(sym.Params) - 1; maxParam < 0 {
-		activeParam = 0
-	} else if activeParam > maxParam {
-		activeParam = maxParam
+	sig := protocol.SignatureInformation{Label: label, Parameters: make([]protocol.ParameterInformation, 0, len(params))}
+	for _, p := range params {
+		sig.Parameters = append(sig.Parameters, protocol.ParameterInformation{Label: paramLabel(p)})
 	}
-	return &protocol.SignatureHelp{Signatures: []protocol.SignatureInformation{sig}, ActiveParameter: activeParam}
+	return &protocol.SignatureHelp{Signatures: []protocol.SignatureInformation{sig}, ActiveParameter: activeParameter(params, call)}
+}
+
+func (a *Analyzer) calledSymbol(uri, source string, call sourcectx.Call) *symbols.Symbol {
+	if call.AnonymousClass != "" {
+		return a.index.Lookup(call.AnonymousClass)
+	}
+	return a.symbolTarget(a.engine.Resolver(), uri, source, call.Callee).sym
+}
+
+func activeParameter(params []symbols.ParamInfo, call sourcectx.Call) int {
+	last := len(params) - 1
+	if last < 0 {
+		return 0
+	}
+	if call.Named != "" {
+		for i, p := range params {
+			if p.Name == "$"+call.Named {
+				return i
+			}
+		}
+		if params[last].IsVariadic {
+			return last
+		}
+	}
+	return min(call.Argument, last)
+}
+
+func paramLabel(p symbols.ParamInfo) string {
+	if p.Type == "" {
+		return p.Name
+	}
+	return p.Type + " " + p.Name
 }
 
 // closureSignatureHelp is the signature of a closure held in a variable
@@ -1176,14 +1042,9 @@ func (a *Analyzer) closureSignatureHelp(doc *sourcectx.Document, pos protocol.Po
 // "(Type $a, $b)". Each parameter is rendered as "Type $name" when a type is
 // present, or just "$name" otherwise. The return type is not included.
 func formatParams(sym *symbols.Symbol) string {
-	var ps []string
+	ps := make([]string, 0, len(sym.Params))
 	for _, p := range sym.Params {
-		s := ""
-		if p.Type != "" {
-			s = p.Type + " "
-		}
-		s += p.Name
-		ps = append(ps, s)
+		ps = append(ps, paramLabel(p))
 	}
 	return "(" + strings.Join(ps, ", ") + ")"
 }
@@ -1208,7 +1069,7 @@ type ReferenceVariant struct {
 // resolvable named symbol.
 func (a *Analyzer) CopyReference(uri, source string, pos protocol.Position) []ReferenceVariant {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
 	sym := a.resolveSymbolAt(r, ctx.Name(), source)
 	if sym == nil {
 		return nil
@@ -1305,7 +1166,7 @@ func getWordRangeAt(source string, pos protocol.Position) (string, protocol.Rang
 // the range and current name as a placeholder.
 func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *protocol.PrepareRenameResult {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
 	if ctx == nil {
 		return nil
 	}
@@ -1402,7 +1263,7 @@ func isPrepareRenameVariableBindingSupported(binding *scope.Binding, word string
 // readDocument is used to read file contents for files not open in the editor.
 func (a *Analyzer) Rename(uri, source string, pos protocol.Position, newName string, readDocument func(string) string) *protocol.WorkspaceEdit {
 	r := a.engine.Resolver()
-	ctx := sourcectx.Analyze(uri, source, pos, a.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(a.index, uri, source, pos)
 	if ctx == nil {
 		return nil
 	}
@@ -1412,7 +1273,7 @@ func (a *Analyzer) Rename(uri, source string, pos protocol.Position, newName str
 	}
 
 	if a.mayBeLocalVariable(ctx.Name()) {
-		if edit := a.renameVariable(uri, source, pos, word, newName); edit != nil {
+		if edit := a.renameVariable(uri, source, pos, word, newName, readDocument); edit != nil {
 			return edit
 		}
 	}
@@ -1428,8 +1289,9 @@ func (a *Analyzer) Rename(uri, source string, pos protocol.Position, newName str
 	return nil
 }
 
-// renameVariable renames a variable within its enclosing function scope.
-func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, oldName, newName string) *protocol.WorkspaceEdit {
+// renameVariable renames a variable within its enclosing function scope, and
+// a function's or method's parameter in the named arguments that pass it.
+func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, oldName, newName string, readDocument func(string) string) *protocol.WorkspaceEdit {
 	if !strings.HasPrefix(newName, "$") {
 		newName = "$" + newName
 	}
@@ -1440,16 +1302,18 @@ func (a *Analyzer) renameVariable(uri, source string, pos protocol.Position, old
 	}
 
 	var edits []protocol.TextEdit
-	for _, rng := range doc.Occurrences(binding) {
-		edits = append(edits, protocol.TextEdit{Range: rng, NewText: newName})
+	for _, occurrence := range doc.Occurrences(binding) {
+		edits = append(edits, protocol.TextEdit{Range: occurrence.Range, NewText: occurrence.Spelling(newName)})
 	}
 
 	if len(edits) == 0 {
 		return nil
 	}
-	return &protocol.WorkspaceEdit{
-		Changes: map[string][]protocol.TextEdit{uri: edits},
+	changes := map[string][]protocol.TextEdit{uri: edits}
+	if owner := a.parameterOwner(uri, binding); owner != nil {
+		mergeEdits(changes, a.namedArgumentEdits(owner, oldName, newName, readDocument, uri, source))
 	}
+	return &protocol.WorkspaceEdit{Changes: changes}
 }
 
 // renameSymbol renames a class, method, property, function, interface, enum, or trait
@@ -1485,6 +1349,9 @@ func (a *Analyzer) renameSymbol(r *resolve.Resolver, sym *symbols.Symbol, newNam
 			Range:   loc.Range,
 			NewText: replaceText,
 		})
+	}
+	if ctor := a.promotedParameterOwner(sym, uri, source); ctor != nil {
+		mergeEdits(changes, a.namedArgumentEdits(ctor, sym.Name, newName, readDocument, uri, source))
 	}
 
 	return &protocol.WorkspaceEdit{Changes: changes}
@@ -1526,35 +1393,32 @@ func findWordEdits(line string, lineNum int, oldWord, newWord string) []protocol
 
 // --- Code actions ---
 
-// GetCodeActions returns available code actions for the given range.
+// GetCodeActions returns available code actions for the given range. It
+// builds only the kinds params.Context.Only asks for (all of them when it is
+// empty), and its callers don't filter the result again, so a new action must
+// check its kind with CodeActionKind.In before it is built.
 func (a *Analyzer) GetCodeActions(uri, source string, params protocol.CodeActionParams) []protocol.CodeAction {
 	actions := make([]protocol.CodeAction, 0)
 
-	parseResult := parser.New().Parse(source)
-	if parseResult == nil {
-		return actions
-	}
+	tree, file := sourcectx.IndexedTree(a.index, uri, source)
 
-	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
-	if file == nil {
-		return actions
-	}
-
-	actions = append(actions, a.unknownClassCodeActions(uri, source, file, params)...)
+	actions = append(actions, a.unknownClassCodeActions(uri, source, tree, file, params)...)
 	actions = append(actions, a.importUnusedImportQuickFixes(uri, source, params)...)
 	actions = append(actions, IgnoreDiagnosticActions(uri, source, params)...)
-	if action := a.generateConstructorCodeAction(uri, source, parseResult, params.Context.Only, params.Range.Start); action != nil {
+	lexed := lexer.Lex(source, token.Latest)
+	toks := newCodeTokens(source, lexed)
+	if action := a.generateConstructorCodeAction(uri, toks, tree, params.Context.Only, params.Range.Start); action != nil {
 		actions = append(actions, *action)
 	}
-	actions = append(actions, a.generateGetterSetterCodeActions(uri, source, parseResult, params.Context.Only, params.Range.Start)...)
-	actions = append(actions, a.implementMissingMethodsCodeActions(uri, source, parseResult, params.Context.Only, params.Range.Start)...)
-	if action := a.extractVariableCodeAction(uri, source, params); action != nil {
+	actions = append(actions, a.generateGetterSetterCodeActions(uri, source, file, params.Context.Only, params.Range.Start)...)
+	actions = append(actions, a.implementMissingMethodsCodeActions(uri, source, file, params.Context.Only, params.Range.Start)...)
+	if action := a.extractVariableCodeAction(uri, toks, params); action != nil {
 		actions = append(actions, *action)
 	}
-	if action := a.inlineVariableCodeAction(uri, source, params); action != nil {
+	if action := a.inlineVariableCodeAction(uri, toks, params); action != nil {
 		actions = append(actions, *action)
 	}
-	if action := a.importOrganizeImportsAction(uri, source, file, params.Context.Only); action != nil {
+	if action := a.importOrganizeImportsAction(uri, toks, tree, file, lexed, params.Context.Only); action != nil {
 		actions = append(actions, *action)
 	}
 
@@ -1677,7 +1541,7 @@ func (a *Analyzer) GetCodeActions(uri, source string, params protocol.CodeAction
 // GetFileNamespace returns the FQN of the primary class/interface/enum in a file,
 // or the namespace if no named type exists.
 func (a *Analyzer) GetFileNamespace(uri, source string) string {
-	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
+	file := sourcectx.IndexedFile(a.index, uri, source)
 	if file == nil {
 		return ""
 	}
@@ -1707,7 +1571,7 @@ func (a *Analyzer) GetFileNamespace(uri, source string) string {
 // the namespace declaration, all use imports across the workspace, FQN references,
 // and computing the new file path per PSR-4 autoload mappings.
 func (a *Analyzer) MoveToNamespace(uri, source, targetNS string, autoloadEntries []composer.AutoloadEntry, readDocument func(string) string) *protocol.WorkspaceEdit {
-	file := parser.ParseFileIn(source, a.index.GrammarOf(uri))
+	file := sourcectx.IndexedFile(a.index, uri, source)
 	if file == nil {
 		return nil
 	}
@@ -1926,13 +1790,12 @@ func (a *Analyzer) MoveToNamespace(uri, source, targetNS string, autoloadEntries
 	// 3. Compute file move via PSR-4
 	newPath := composer.FQNToPath(newFQN, autoloadEntries)
 	if newPath != "" {
-		oldPath := symbols.URIToPath(uri)
-		if newPath != oldPath {
+		if oldPath, err := symbols.URIToPath(uri); err == nil && newPath != oldPath {
 			edit.DocumentChanges = append(edit.DocumentChanges, protocol.DocumentChange{
 				RenameFile: &protocol.RenameFile{
 					Kind:   "rename",
 					OldURI: uri,
-					NewURI: "file://" + newPath,
+					NewURI: symbols.PathToURI(newPath),
 				},
 			})
 		}

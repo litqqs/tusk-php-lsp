@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/symbols/symboltest"
 )
 
 func TestNewContainerAnalyzer(t *testing.T) {
@@ -376,5 +377,101 @@ return static function ($c) {
 	}
 	if len(set.bindings) != 6 {
 		t.Errorf("only plain-string services are registered, never parameters, chained or not: %+v", set.bindings)
+	}
+}
+
+func TestSymfonyBindingsPointAtTheFileThatDefinesThem(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "my app")
+	yamlPath := filepath.Join(dir, "config", "services.yaml")
+	classPath := filepath.Join(dir, "src", "Service", "Mailer.php")
+	for path, content := range map[string]string{
+		yamlPath:  "services:\n    Psr\\Log\\LoggerInterface:\n        class: App\\Log\\Logger\n",
+		classPath: "<?php\nnamespace App\\Service;\nuse App\\Contract\\SendsMail;\nclass Mailer implements SendsMail {}\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ca := NewContainerAnalyzer(symbols.NewIndex(), dir, "symfony")
+	ca.Analyze()
+
+	for _, tc := range []struct{ service, file string }{
+		{`Psr\Log\LoggerInterface`, yamlPath},
+		{`App\Service\Mailer`, classPath},
+		{`App\Contract\SendsMail`, classPath},
+	} {
+		b := ca.LookupBinding(tc.service)
+		if b == nil {
+			t.Errorf("no binding for %s", tc.service)
+			continue
+		}
+		if want := symbols.PathToURI(tc.file); b.DefinitionURI != want {
+			t.Errorf("%s is defined at %q, want %q", tc.service, b.DefinitionURI, want)
+		}
+	}
+}
+
+func TestSymfonyFilesAreReadWithTheIndexsGrammar(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		filepath.Join(dir, "config", "services.php"): `<?php
+namespace App\Config;
+
+#[Pinned] function pinned() {} use App\Billing\Notifier;
+
+return static function ($container): void {
+    $container->services()->set('app.notifier', Notifier::class);
+};
+`,
+		filepath.Join(dir, "src", "Service", "Mailer.php"): `<?php
+namespace App\Service;
+
+#[Pinned] function pinned() {} use App\Contract\SendsMail;
+
+class Mailer implements SendsMail {}
+`,
+	}
+	idx := symbols.NewIndex()
+	for path, source := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symboltest.PinToPHP74(t, idx, symbols.PathToURI(path), source)
+	}
+	ca := NewContainerAnalyzer(idx, dir, "symfony")
+	ca.Analyze()
+
+	if b := ca.LookupBinding("app.notifier"); b == nil || b.Concrete != `App\Config\Notifier` {
+		t.Errorf("app.notifier is bound to %+v, want the class PHP 7.4 reads, where the import is a comment", b)
+	}
+	if b := ca.LookupBinding(`App\Service\SendsMail`); b == nil || b.Concrete != `App\Service\Mailer` {
+		t.Errorf("Mailer's interface is bound as %+v, want the name PHP 7.4 reads, where the import is a comment", b)
+	}
+}
+
+func TestLaravelProvidersAreReadWithTheIndexsGrammar(t *testing.T) {
+	const path = "/app/Providers/AppServiceProvider.php"
+	const source = `<?php
+namespace App\Providers;
+
+#[Pinned] function pinned() {} use App\Billing\Notifier;
+
+class AppServiceProvider {
+    public function register(): void {
+        $this->app->bind('notifier', Notifier::class);
+    }
+}
+`
+	idx := symbols.NewIndex()
+	symboltest.PinToPHP74(t, idx, symbols.PathToURI(path), source)
+	set := applied(NewContainerAnalyzer(idx, "/app", "laravel").parseLaravelProvider(path, source))
+	if b := set.bindings["notifier"]; b == nil || b.Concrete != `App\Providers\Notifier` {
+		t.Errorf("notifier is bound to %+v, want the class PHP 7.4 reads, where the import is a comment", b)
 	}
 }

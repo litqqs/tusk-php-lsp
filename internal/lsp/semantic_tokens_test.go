@@ -2,11 +2,15 @@ package lsp
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Tusk-PHP/lsp/internal/document"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 func TestHandleSemanticTokensFull(t *testing.T) {
@@ -186,7 +190,7 @@ func TestHandleSemanticTokensFullAdvertisedInCapabilities(t *testing.T) {
 
 	root := testdataPath()
 	initID := h.send("initialize", map[string]interface{}{
-		"rootUri":      "file://" + root,
+		"rootUri":      symbols.PathToURI(root),
 		"capabilities": map[string]interface{}{},
 		"processId":    nil,
 	})
@@ -244,9 +248,10 @@ func TestSemanticTokensMarkEachNamespaceDeclarationsLastSegment(t *testing.T) {
 			[]at{{2, 14, len("Models")}, {4, 10, len("Lib")}}},
 		{"braced global block", "<?php\nnamespace App {\n}\nnamespace {\n}\n", []at{{1, 10, len("App")}}},
 		{"name at the end of the file", "<?php\nnamespace App\\Tail", []at{{1, 14, len("Tail")}}},
+		{"namespace operator", "<?php\nnamespace App\\Http;\nnamespace\\foo();\nfunction bar() {}\n", []at{{1, 14, len("Http")}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := buildSemanticTokens(parser.New().Parse(tc.source), document.NewColumns(tc.source, document.UTF16))
+			data := buildSemanticTokens(tc.source, parser.ParseTree(tc.source, token.Latest), document.NewColumns(tc.source, document.UTF16))
 			var got []at
 			line, char := 0, 0
 			for i := 0; i+4 < len(data); i += 5 {
@@ -264,5 +269,106 @@ func TestSemanticTokensMarkEachNamespaceDeclarationsLastSegment(t *testing.T) {
 				t.Errorf("namespace tokens = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildSemanticTokensReadsTheLexer(t *testing.T) {
+	source := "<?php\nnamespace App\\Http;\n\n#[ORM\\Entity]\nclass A {\n    public private(set) int $n = 0x1F;\n    function f() { $o->class = `ls`; return fn() => 1.5e3; }\n}\n"
+	got := decodedSemanticTokens(source)
+	for key, want := range map[string]uint32{
+		"3:ORM\\Entity":  semTokDecorator,
+		"4:class":        semTokKeyword,
+		"5:private(set)": semTokKeyword,
+		"5:0x1F":         semTokNumber,
+		"6:`ls`":         semTokString,
+		"6:fn":           semTokKeyword,
+		"6:1.5e3":        semTokNumber,
+		"6:$o":           semTokVariable,
+	} {
+		if tok, ok := got[key]; !ok || tok.tokenType != want {
+			t.Errorf("%q: type %d (found %v), want %d", key, tok.tokenType, ok, want)
+		}
+	}
+	if _, ok := got["6:class"]; ok {
+		t.Error("a member named class is not a keyword")
+	}
+}
+
+func decodedSemanticTokens(source string) map[string]semToken {
+	lines := strings.Split(source, "\n")
+	got := map[string]semToken{}
+	data := buildSemanticTokens(source, parser.ParseTree(source, token.Latest), document.NewColumns(source, document.UTF8))
+	line, char := 0, 0
+	for i := 0; i+4 < len(data); i += 5 {
+		if data[i] > 0 {
+			line += int(data[i])
+			char = 0
+		}
+		char += int(data[i+1])
+		got[strconv.Itoa(line)+":"+lines[line][char:char+int(data[i+2])]] = semToken{line: line, startChar: char, length: int(data[i+2]), tokenType: data[i+3], modifiers: data[i+4]}
+	}
+	return got
+}
+
+func TestBuildSemanticTokensDeclarationsFromTheSyntaxTree(t *testing.T) {
+	source := `<?php
+final class
+    Spaced { public function __construct(private int $id, int $plain) {} }
+interface Shape { public static function make(); }
+trait Greets { public string $greeting = 'hi'; public static function hi() {} }
+enum Suit { case Hearts; public static function wild(): self { return self::Hearts; } }
+function helper(
+    int $first,
+    string ...$rest,
+) {}
+$o = new class { public function anonymous() {} };
+function () { function nested() {} };
+`
+	declared := uint32(semModDeclaration)
+	static := declared | semModStatic
+	got := decodedSemanticTokens(source)
+	for key, want := range map[string][2]uint32{
+		"2:Spaced":     {semTokClass, declared},
+		"2:$id":        {semTokProperty, declared},
+		"3:Shape":      {semTokInterface, declared},
+		"3:make":       {semTokMethod, static},
+		"4:Greets":     {semTokClass, declared},
+		"4:$greeting":  {semTokProperty, declared},
+		"4:hi":         {semTokMethod, static},
+		"5:Suit":       {semTokEnum, declared},
+		"5:Hearts":     {semTokEnumMember, declared},
+		"5:wild":       {semTokMethod, static},
+		"6:helper":     {semTokFunction, declared},
+		"7:$first":     {semTokParameter, declared},
+		"8:$rest":      {semTokParameter, declared},
+		"10:anonymous": {semTokMethod, declared},
+		"11:nested":    {semTokFunction, declared},
+	} {
+		if tok, ok := got[key]; !ok || tok.tokenType != want[0] || tok.modifiers != want[1] {
+			t.Errorf("%q: %+v (found %v), want type %d modifiers %d", key, tok, ok, want[0], want[1])
+		}
+	}
+	if tok := got["2:$plain"]; tok.tokenType != semTokVariable {
+		t.Errorf("a parameter that is not promoted is not a property: %+v", tok)
+	}
+	for key := range got {
+		if strings.HasPrefix(key, "1:") && key != "1:final" && key != "1:class" {
+			t.Errorf("%q: a declaration is reported on the keyword's line", key)
+		}
+	}
+}
+
+func TestBuildSemanticTokensSkipsDeclarationsWithoutAName(t *testing.T) {
+	source := "<?php class A { public function () {} function __construct(private int) {} }\nfunction f(int"
+	got := decodedSemanticTokens(source)
+	for key, want := range map[string]uint32{"0:A": semTokClass, "0:__construct": semTokMethod, "1:f": semTokFunction} {
+		if tok, ok := got[key]; !ok || tok.tokenType != want {
+			t.Errorf("%q: %+v (found %v), want type %d", key, tok, ok, want)
+		}
+	}
+	for key, tok := range got {
+		if tok.tokenType == semTokProperty || tok.tokenType == semTokParameter {
+			t.Errorf("%q: a declaration without a name: %+v", key, tok)
+		}
 	}
 }

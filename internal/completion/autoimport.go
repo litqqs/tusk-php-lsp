@@ -5,6 +5,7 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
@@ -56,10 +57,10 @@ func importKindOf(kind string) importKind {
 // once per request so the file's names and the insertion line are worked
 // out once, not per item.
 type importPlanner struct {
-	source string
-	file   *parser.FileNode
-	index  *symbols.Index
-	style  string
+	file  *parser.FileNode
+	site  sourcectx.UseSite
+	index *symbols.Index
+	style string
 
 	// Per kind: lower-cased name brought in by a `use` → the FQN.
 	imported [importKinds]map[string]string
@@ -74,17 +75,14 @@ type importPlanner struct {
 	// namespace → their FQNs, filled from the index on first use.
 	sameNamespace       [importKinds]map[string]string
 	sameNamespaceLoaded bool
-
-	insertLine int // -1 until computed
 }
 
-func (p *Provider) newImportPlanner(source string, file *parser.FileNode) *importPlanner {
+func (p *Provider) newImportPlanner(file *parser.FileNode, site sourcectx.UseSite) *importPlanner {
 	pl := &importPlanner{
-		source:     source,
-		file:       file,
-		index:      p.index,
-		style:      p.autoImportAliasStyle(),
-		insertLine: -1,
+		file:  file,
+		site:  site,
+		index: p.index,
+		style: p.autoImportAliasStyle(),
 	}
 	if file == nil {
 		return pl
@@ -92,7 +90,7 @@ func (p *Provider) newImportPlanner(source string, file *parser.FileNode) *impor
 	for _, u := range file.Uses {
 		kind := importKindOf(u.Kind)
 		fqn := strings.TrimPrefix(u.FullName, "\\")
-		lower := strings.ToLower(fqn)
+		lower := symbols.FoldName(fqn)
 		name := u.Alias
 		if name == "" {
 			name = shortName(fqn)
@@ -102,7 +100,7 @@ func (p *Provider) newImportPlanner(source string, file *parser.FileNode) *impor
 			pl.importedAs[kind] = map[string]string{}
 			pl.importedShort[kind] = map[string]bool{}
 		}
-		pl.imported[kind][strings.ToLower(name)] = fqn
+		pl.imported[kind][symbols.FoldName(name)] = fqn
 		if _, ok := pl.importedAs[kind][lower]; !ok {
 			pl.importedAs[kind][lower] = name
 		}
@@ -115,7 +113,7 @@ func (p *Provider) newImportPlanner(source string, file *parser.FileNode) *impor
 		if pl.declared[kind] == nil {
 			pl.declared[kind] = map[string]bool{}
 		}
-		pl.declared[kind][strings.ToLower(name)] = true
+		pl.declared[kind][symbols.FoldName(name)] = true
 	}
 	for _, c := range file.Classes {
 		declare(importClass, c.Name)
@@ -156,15 +154,15 @@ func (pl *importPlanner) plan(kind importKind, fqn string) (string, []protocol.T
 	}
 	var buf [64]byte
 	// Already imported, maybe under an alias: use the name it has here.
-	if pl.importedShort[kind][string(foldKey(&buf, short))] {
-		if name, ok := pl.importedAs[kind][strings.ToLower(fqn)]; ok {
+	if pl.importedShort[kind][string(symbols.FoldKey(&buf, short))] {
+		if name, ok := pl.importedAs[kind][symbols.FoldName(fqn)]; ok {
 			return name, nil
 		}
 	}
 	// In the file's own namespace, the short name already resolves to it
 	// unless an import took that name.
-	if pl.file.Namespace != "" && strings.EqualFold(namespaceOf(fqn), pl.file.Namespace) {
-		if _, taken := pl.imported[kind][string(foldKey(&buf, short))]; !taken {
+	if pl.file.Namespace != "" && symbols.EqualFold(namespaceOf(fqn), pl.file.Namespace) {
+		if _, taken := pl.imported[kind][string(symbols.FoldKey(&buf, short))]; !taken {
 			return short, nil
 		}
 	} else if !pl.taken(kind, short, fqn) {
@@ -185,15 +183,15 @@ func (pl *importPlanner) plan(kind importKind, fqn string) (string, []protocol.T
 // PHP compares these names without regard to case.
 func (pl *importPlanner) taken(kind importKind, name, fqn string) bool {
 	var buf [64]byte
-	key := foldKey(&buf, name)
-	if other, ok := pl.imported[kind][string(key)]; ok && !strings.EqualFold(other, fqn) {
+	key := symbols.FoldKey(&buf, name)
+	if other, ok := pl.imported[kind][string(key)]; ok && !symbols.EqualFold(other, fqn) {
 		return true
 	}
 	if pl.declared[kind][string(key)] {
 		return true
 	}
 	other, ok := pl.namespaceMembers(kind)[string(key)]
-	return ok && !strings.EqualFold(other, fqn)
+	return ok && !symbols.EqualFold(other, fqn)
 }
 
 // namespaceMembers maps the lower-cased short names of the file's
@@ -218,7 +216,7 @@ func (pl *importPlanner) namespaceMembers(kind importKind) map[string]string {
 				if pl.sameNamespace[k] == nil {
 					pl.sameNamespace[k] = map[string]string{}
 				}
-				pl.sameNamespace[k][strings.ToLower(s.Name)] = s.FQN
+				pl.sameNamespace[k][symbols.FoldName(s.Name)] = s.FQN
 			}
 		}
 	}
@@ -271,65 +269,7 @@ func (pl *importPlanner) useEdit(kind importKind, fqn, alias string) []protocol.
 		b.WriteString(alias)
 	}
 	b.WriteString(";\n")
-	line := pl.useInsertLine()
-	return []protocol.TextEdit{{
-		Range: protocol.Range{
-			Start: protocol.Position{Line: line, Character: 0},
-			End:   protocol.Position{Line: line, Character: 0},
-		},
-		NewText: b.String(),
-	}}
-}
-
-// useInsertLine is the line a new `use` goes on: after the last one, else
-// after the namespace declaration with a blank line, else after `<?php`.
-func (pl *importPlanner) useInsertLine() int {
-	if pl.insertLine >= 0 {
-		return pl.insertLine
-	}
-	line := 0
-	if len(pl.file.Uses) > 0 {
-		line = pl.file.Uses[len(pl.file.Uses)-1].StartLine + 1
-	} else {
-		rest := pl.source
-		for i := 0; rest != ""; i++ {
-			cur := rest
-			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				cur, rest = rest[:nl], rest[nl+1:]
-			} else {
-				rest = ""
-			}
-			if strings.HasPrefix(strings.TrimSpace(cur), "namespace ") {
-				line = i + 2 // blank line after namespace
-				break
-			}
-		}
-		if line == 0 {
-			line = 1 // no namespace: after <?php
-		}
-	}
-	pl.insertLine = line
-	return line
-}
-
-// foldKey lower-cases an ASCII s into buf, so that a lookup such as
-// m[string(foldKey(&buf, s))] doesn't allocate. Longer or non-ASCII names
-// fall back to strings.ToLower.
-func foldKey(buf *[64]byte, s string) []byte {
-	if len(s) > len(buf) {
-		return []byte(strings.ToLower(s))
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x80 {
-			return []byte(strings.ToLower(s))
-		}
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	return buf[:len(s)]
+	return []protocol.TextEdit{pl.site.Insert(b.String())}
 }
 
 func shortName(fqn string) string {

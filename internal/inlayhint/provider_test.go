@@ -7,12 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tusk-PHP/lsp/internal/completion"
 	"github.com/Tusk-PHP/lsp/internal/config"
-	"github.com/Tusk-PHP/lsp/internal/container"
-	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
-	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
@@ -29,7 +25,7 @@ func localTestdata() string {
 }
 
 // readFile reads a file from the given absolute path, fataling the test on error.
-func readFile(t *testing.T, path string) string {
+func readFile(t testing.TB, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -41,7 +37,7 @@ func readFile(t *testing.T, path string) string {
 // setupProvider builds a Provider populated with the shared testdata/project
 // symbols (Monolog Logger, StreamHandler, Service) plus any extra sources
 // passed as (uri, source) pairs.
-func setupProvider(t *testing.T, extras ...string) *Provider {
+func setupProvider(t testing.TB, extras ...string) *Provider {
 	t.Helper()
 	root := projectRoot()
 
@@ -60,17 +56,7 @@ func setupProvider(t *testing.T, extras ...string) *Provider {
 		idx.IndexFile(extras[i], extras[i+1])
 	}
 
-	ca := container.NewContainerAnalyzer(idx, root, "none")
-	p := NewProvider(idx, ca)
-
-	// Wire the chain resolver through a completion provider, exactly as
-	// server.go does in handleInitialize.
-	cp := completion.NewProvider(idx, ca, "none")
-	p.SetTypedChainResolver(func(expr, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-		return cp.ResolveExpressionTypeTyped(expr, source, pos, file)
-	})
-
-	return p
+	return NewProvider(idx, nil)
 }
 
 // allCfg returns a fully enabled InlayHintsConfig.

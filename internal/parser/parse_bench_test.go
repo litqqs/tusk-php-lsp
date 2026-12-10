@@ -3,6 +3,8 @@ package parser
 import (
 	"strings"
 	"testing"
+
+	"github.com/Tusk-PHP/lsp/internal/php/token"
 )
 
 // benchSources are a plain class file and a template that mixes PHP with
@@ -31,25 +33,14 @@ final class Service%s extends Base implements Contract {
 `, 400),
 }
 
-func BenchmarkParse(b *testing.B) {
+func BenchmarkFileNodeOf(b *testing.B) {
 	for name, src := range benchSources {
-		b.Run(name, func(b *testing.B) {
-			b.SetBytes(int64(len(src)))
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				New().Parse(src)
-			}
-		})
-	}
-}
-
-func BenchmarkTokenize(b *testing.B) {
-	for name, src := range benchSources {
+		tree := ParseTree(src, token.Latest)
 		b.Run(name, func(b *testing.B) {
 			b.SetBytes(int64(len(src)))
 			b.ReportAllocs()
 			for b.Loop() {
-				Tokenize(src)
+				FileNodeOf(src, tree)
 			}
 		})
 	}

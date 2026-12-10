@@ -9,6 +9,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Tusk-PHP/lsp/internal/textpos"
+
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
@@ -21,16 +23,16 @@ type Refresh struct {
 }
 
 type Refreshed struct {
-	Files          []string
-	EditorOpened   []string
-	Failed         []string
-	Composer       bool
-	Config         *config.Config
-	Vendor         bool
-	VendorFiles    int
-	ProfileChanged bool
-	Profile        symbols.BuiltinProfile
-	ProfileSource  string
+	Files         []string
+	EditorOpened  []string
+	Failed        []string
+	Composer      bool
+	Config        *config.Config
+	Vendor        bool
+	VendorFiles   int
+	ProfileChange ProfileChange
+	Profile       symbols.BuiltinProfile
+	ProfileSource string
 }
 
 type ConfigError struct {
@@ -178,7 +180,7 @@ func (ws *Bootstrapped) refreshProfile(out *Refreshed) {
 	cfg := ws.Config()
 	timeout := time.Duration(cfg.PHPDetectTimeoutMs) * time.Millisecond
 	out.Profile, out.ProfileSource = ResolveBuiltinProfileWithConfig(ws.RootPath, cfg.PHPBinary, timeout, cfg, nil)
-	out.ProfileChanged = ws.SetProfile(out.Profile)
+	out.ProfileChange = ws.SetProfile(out.Profile)
 }
 
 func (r Refresh) editorOwns(path string) bool {
@@ -199,9 +201,11 @@ func (ws *Bootstrapped) sourcesAt(path string) ([]string, error) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		uris := ws.Index.FilesUnder(path)
-		paths := make([]string, len(uris))
-		for i, uri := range uris {
-			paths[i] = symbols.URIToPath(uri)
+		paths := make([]string, 0, len(uris))
+		for _, uri := range uris {
+			if file, err := symbols.URIToPath(uri); err == nil {
+				paths = append(paths, file)
+			}
 		}
 		return paths, nil
 	case err != nil:
@@ -219,7 +223,7 @@ func (ws *Bootstrapped) sourcesAt(path string) ([]string, error) {
 
 func (ws *Bootstrapped) refreshFile(path, uri string) (bool, error) {
 	vendor := ws.IsVendorFile(uri)
-	content, err := os.ReadFile(path)
+	content, err := textpos.ReadText(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		if !ws.Index.HasFile(uri) {
 			return false, nil
@@ -234,13 +238,13 @@ func (ws *Bootstrapped) refreshFile(path, uri string) (bool, error) {
 		return false, fmt.Errorf("re-index %s: %w", path, err)
 	}
 	if vendor {
-		ws.Index.IndexFileWithSource(uri, string(content), symbols.SourceVendor)
+		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
 		ws.forgetProjectFile(uri)
 		return true, nil
 	}
 	if !ws.Index.HasFile(uri) && !ws.projectFiles.admitCreated(path) {
 		return false, nil
 	}
-	ws.IndexFile(uri, string(content))
+	ws.IndexFile(uri, content)
 	return true, nil
 }

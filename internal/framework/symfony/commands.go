@@ -26,16 +26,16 @@ type CommandEntry struct {
 // safe for concurrent use: the server updates it as files change while
 // requests read it.
 type CommandIndex struct {
-	grammars phpparser.GrammarRange
-	mu       sync.RWMutex
-	byURI    map[string][]CommandEntry
-	entries  []CommandEntry // by name, one per name; rebuilt on change
+	grammarOf func(uri string) phpparser.GrammarRange
+	mu        sync.RWMutex
+	byURI     map[string][]CommandEntry
+	entries   []CommandEntry // by name, one per name; rebuilt on change
 }
 
-// NewCommandIndex returns an empty CommandIndex that reads files with the
-// project's PHP grammars.
-func NewCommandIndex(grammars phpparser.GrammarRange) *CommandIndex {
-	return &CommandIndex{grammars: grammars, byURI: map[string][]CommandEntry{}}
+// NewCommandIndex returns an empty CommandIndex that reads each file with
+// the grammars the index chose for it.
+func NewCommandIndex(grammarOf func(uri string) phpparser.GrammarRange) *CommandIndex {
+	return &CommandIndex{grammarOf: grammarOf, byURI: map[string][]CommandEntry{}}
 }
 
 // rebuildLocked recomputes the sorted entries from byURI. A name declared
@@ -69,7 +69,7 @@ func (ci *CommandIndex) UpdateFile(uri, source string) {
 	}
 	var found []CommandEntry
 	if mayDeclareCommand(source) {
-		found = discoverCommandsInFile(uri, source, ci.grammars)
+		found = discoverCommandsInFile(uri, source, ci.grammarOf(uri))
 	}
 	ci.mu.Lock()
 	defer ci.mu.Unlock()
@@ -151,7 +151,7 @@ const asCommandFQN = `Symfony\Component\Console\Attribute\AsCommand`
 // DiscoverCommands scans indexed project PHP sources for Symfony console commands,
 // recognising both #[AsCommand(...)] attributes and legacy $defaultName properties.
 func DiscoverCommands(index *symbols.Index) *CommandIndex {
-	ci := NewCommandIndex(index.Grammars())
+	ci := NewCommandIndex(index.GrammarOf)
 
 	for _, uri := range index.GetAllFileURIs() {
 		if strings.Contains(uri, "/vendor/") {
@@ -168,23 +168,22 @@ func DiscoverCommands(index *symbols.Index) *CommandIndex {
 
 	// Also scan project src/ directories directly for files not yet indexed
 	for _, root := range discoverSymfonyRoots(index) {
-		discoverCommandsFromDir(filepath.Join(root, "src"), ci.byURI, ci.grammars)
+		discoverCommandsFromDir(filepath.Join(root, "src"), ci.byURI, ci.grammarOf)
 	}
 
 	ci.rebuildLocked()
 	return ci
 }
 
-func discoverCommandsFromDir(dir string, byURI map[string][]CommandEntry, grammars phpparser.GrammarRange) {
+func discoverCommandsFromDir(dir string, byURI map[string][]CommandEntry, grammarOf func(uri string) phpparser.GrammarRange) {
 	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil || info.IsDir() || filepath.Ext(path) != ".php" {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		src, err := textpos.ReadText(path)
 		if err != nil {
 			return nil
 		}
-		src := string(data)
 		if !mayDeclareCommand(src) {
 			return nil
 		}
@@ -192,11 +191,11 @@ func discoverCommandsFromDir(dir string, byURI map[string][]CommandEntry, gramma
 		if a, err := filepath.Abs(path); err == nil {
 			abs = a
 		}
-		uri := "file://" + filepath.ToSlash(abs)
+		uri := symbols.PathToURI(abs)
 		if _, ok := byURI[uri]; ok {
 			return nil
 		}
-		if found := discoverCommandsInFile(uri, src, grammars); len(found) > 0 {
+		if found := discoverCommandsInFile(uri, src, grammarOf(uri)); len(found) > 0 {
 			byURI[uri] = found
 		}
 		return nil
@@ -302,101 +301,6 @@ const consoleApplicationFQN = "Symfony\\Component\\Console\\Application"
 // commandNameMethods are the console Application methods whose first
 // argument is a command name.
 var commandNameMethods = []string{"find", "get", "has"}
-
-// CommandNameCall reports whether prefix, a line up to the cursor, ends in
-// the first argument of `->find(`, `->get(` or `->has(`. It returns the
-// receiver's expression as written, which the caller must resolve to a
-// console application (see IsConsoleApplication) before treating the
-// argument as a command name: other classes have get() too. partial is the
-// name typed so far and quote the quote it opened with, "" before any.
-func CommandNameCall(prefix string) (receiver, partial, quote string, ok bool) {
-	open := -1
-	for _, m := range commandNameMethods {
-		pat := "->" + m + "("
-		if i := strings.LastIndex(prefix, pat); i >= 0 && i+len(pat) > open {
-			open = i + len(pat)
-			receiver = receiverBefore(strings.TrimSuffix(prefix[:i], "?"))
-		}
-	}
-	if open < 0 || receiver == "" {
-		return "", "", "", false
-	}
-	arg := strings.TrimLeft(prefix[open:], " \t")
-	if arg == "" {
-		return receiver, "", "", true
-	}
-	if arg[0] != '\'' && arg[0] != '"' {
-		return "", "", "", false
-	}
-	quote, partial = arg[:1], arg[1:]
-	if strings.ContainsAny(partial, quote+"\\$") {
-		return "", "", "", false // the string closed, or isn't a plain name
-	}
-	return receiver, partial, quote, true
-}
-
-// CommandNameAt returns the command name in the string under cursor on line
-// when that string is the first argument of `->find(`, `->get(` or `->has(`,
-// with the receiver's expression as written.
-func CommandNameAt(line string, cursor int) (receiver, name string, ok bool) {
-	if cursor < 0 || cursor > len(line) {
-		return "", "", false
-	}
-	receiver, partial, quote, ok := CommandNameCall(line[:cursor])
-	if !ok || quote == "" {
-		return "", "", false
-	}
-	end := strings.Index(line[cursor:], quote)
-	if end < 0 {
-		return "", "", false
-	}
-	name = partial + line[cursor:cursor+end]
-	if name == "" {
-		return "", "", false
-	}
-	return receiver, name, true
-}
-
-// receiverBefore returns the expression that ends at the end of s: a
-// variable, property or call chain such as `$this->app` or `$kernel->app()`.
-func receiverBefore(s string) string {
-	s = strings.TrimRight(s, " \t")
-	i := len(s)
-	for i > 0 {
-		c := s[i-1]
-		switch {
-		case c == '_' || c == '$' || c == '\\' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80:
-			i--
-		case c == '>' && i >= 2 && s[i-2] == '-':
-			i -= 2
-			if i > 0 && s[i-1] == '?' {
-				i--
-			}
-		case c == ':' && i >= 2 && s[i-2] == ':':
-			i -= 2
-		case c == ')':
-			depth := 0
-			j := i - 1
-			for ; j >= 0; j-- {
-				if s[j] == ')' {
-					depth++
-				} else if s[j] == '(' {
-					depth--
-					if depth == 0 {
-						break
-					}
-				}
-			}
-			if j < 0 {
-				return ""
-			}
-			i = j
-		default:
-			return s[i:]
-		}
-	}
-	return s[i:]
-}
 
 // IsConsoleApplication reports whether fqn is Symfony's console Application
 // or a class extending it, such as FrameworkBundle's.

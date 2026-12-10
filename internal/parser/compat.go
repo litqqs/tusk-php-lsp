@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/types"
@@ -96,6 +97,7 @@ type ParamNode struct {
 	Attributes   []AttributeDef
 	Type         TypeNode
 	DefaultValue string
+	DefaultType  string
 	IsVariadic   bool
 	IsReference  bool
 	// DocComment is the parameter's own doc comment (PHP 8.6), written
@@ -118,6 +120,11 @@ type PropertyNode struct {
 	Hooks         []PropertyHook // PHP 8.4 property hooks (get/set accessors)
 }
 
+// PropertyHook represents a single get or set accessor in a PHP 8.4 property hook block.
+type PropertyHook struct {
+	Kind string // "get" or "set"
+}
+
 type MethodNode struct {
 	Attributes []AttributeDef
 	Name       string
@@ -127,6 +134,7 @@ type MethodNode struct {
 	IsStatic   bool
 	IsAbstract bool
 	IsFinal    bool
+	ByRef      bool
 	DocComment string
 	StartLine  int
 	StartCol   int
@@ -135,8 +143,10 @@ type MethodNode struct {
 
 type ConstantNode struct {
 	Name       string
+	FullName   string
 	Namespace  *NamespaceNode
 	Value      string
+	ValueType  string
 	Type       TypeNode
 	Visibility string
 	Attributes []AttributeDef
@@ -244,12 +254,15 @@ type FunctionNode struct {
 	Namespace  *NamespaceNode
 	Params     []ParamNode
 	ReturnType TypeNode
+	ByRef      bool
 	StartLine  int
 	StartCol   int
 	DocComment string
 }
 
 type FileNode struct {
+	Source     string
+	Tree       *ast.File
 	Grammar    token.Version
 	Namespace  string
 	Namespaces []*NamespaceNode
@@ -263,7 +276,17 @@ type FileNode struct {
 	Enums            []EnumNode
 	Functions        []FunctionNode
 	Constants        []ConstantNode
+	Defines          []ConstantNode
 	Errors           []ParseError
+	Clean            bool
+}
+
+// ParseError is a syntax error the parser recovered from, at a 0-based line
+// and byte column.
+type ParseError struct {
+	Message string
+	Line    int
+	Column  int
 }
 
 type DocParam struct {
@@ -297,9 +320,17 @@ type DocMethod struct {
 	ReturnType  string
 	ParsedType  *types.TypeExpr
 	Name        string
-	Params      string
+	Params      []DocMethodParam
 	Description string
 	IsStatic    bool
+}
+
+type DocMethodParam struct {
+	Type        string
+	Name        string
+	Default     string
+	IsVariadic  bool
+	IsReference bool
 }
 
 // DocTemplate represents a @template tag: @template T of SomeClass
@@ -377,27 +408,19 @@ func ParseDocBlock(raw string) *DocBlock {
 	if trimmed == "" {
 		return &DocBlock{}
 	}
-	trimmed = strings.TrimPrefix(trimmed, "/**")
-	trimmed = strings.TrimSuffix(trimmed, "*/")
-	lines := strings.Split(trimmed, "\n")
-	doc := &DocBlock{Tags: make(map[string][]string)}
-	var tagged []docTag
 
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		line = strings.TrimPrefix(line, "*")
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "@") {
-			name, value := splitDocTag(line[1:])
-			doc.Tags[name] = append(doc.Tags[name], value)
-			tagged = append(tagged, docTag{name: name, value: value})
+	doc := &DocBlock{Tags: make(map[string][]string)}
+	var buf [8]DocTag
+	tagged := buf[:0]
+
+	for line := range docLines(trimmed) {
+		if line.isTag {
+			doc.Tags[line.tag.Name] = append(doc.Tags[line.tag.Name], line.tag.Value)
+			tagged = append(tagged, line.tag)
 			continue
 		}
 		if doc.Summary == "" {
-			doc.Summary = line
+			doc.Summary = line.text
 		}
 	}
 	applyDocTags(doc, tagged)
@@ -496,67 +519,86 @@ func parseDocProperty(value string, readOnly, writeOnly bool) DocProperty {
 // parseDocMethod parses "@method ReturnType name(params) Description" or
 // "@method name(params) Description" into structured DocMethod.
 func parseDocMethod(value string) DocMethod {
+	return readDocMethod(value, nil)
+}
+
+func readDocMethod(value string, typeAt func(start int)) DocMethod {
+	value = strings.TrimRight(value, " \t\r\n")
+	var at func(s string)
+	if typeAt != nil {
+		at = func(s string) { typeAt(len(value) - len(s)) }
+	}
 	m := DocMethod{}
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return m
-	}
-
-	// Check if there's a static keyword prefix
-	if strings.HasPrefix(value, "static ") {
+	rest := strings.TrimLeft(value, " \t\r\n")
+	if r, ok := strings.CutPrefix(rest, "static "); ok {
 		m.IsStatic = true
-		value = strings.TrimSpace(value[7:])
+		rest = strings.TrimLeft(r, " \t")
 	}
-
-	// Try to detect if first token is a return type or a method name.
-	// A method name will be followed by '(' while a type won't.
-	firstParen := strings.Index(value, "(")
-	if firstParen < 0 {
-		// No parens at all — malformed, just store as name
-		m.Name = value
+	if rest == "" {
 		return m
 	}
 
-	beforeParen := value[:firstParen]
-	parts := strings.Fields(beforeParen)
-
-	switch len(parts) {
-	case 0:
+	typ, afterType := types.ExtractDocTypeString(rest)
+	name, list, called := docMethodCall(rest)
+	if called && !types.IsCallableName(name) {
+		m.setCall(name, list, at)
 		return m
-	case 1:
-		// Either "name(" or might be a type if there's no space before (
-		m.Name = parts[0]
-	default:
-		// "ReturnType name(" — last part is name, everything before is return type
-		m.Name = parts[len(parts)-1]
-		m.ReturnType = strings.Join(parts[:len(parts)-1], " ")
-		m.ParsedType = parseDocTypeExprPtr(m.ReturnType)
 	}
-
-	// Extract params between ( and matching )
-	rest := value[firstParen:]
-	depth := 0
-	closeIdx := -1
-	for i, ch := range rest {
-		if ch == '(' {
-			depth++
-		} else if ch == ')' {
-			depth--
-			if depth == 0 {
-				closeIdx = i
-				break
-			}
-		}
+	if typedName, typedList, typedCall := docMethodCall(afterType); typedCall {
+		m.setReturnType(typ, rest, at)
+		m.setCall(typedName, typedList, at)
+		return m
 	}
-	if closeIdx >= 0 {
-		m.Params = rest[1:closeIdx]
-		remaining := strings.TrimSpace(rest[closeIdx+1:])
-		if remaining != "" {
-			m.Description = remaining
-		}
+	if called {
+		m.setCall(name, list, at)
+		return m
 	}
-
+	if typedName, description := docIdent(afterType); typedName != "" && (description == "" || description[0] == ' ' || description[0] == '\t') {
+		m.setReturnType(typ, rest, at)
+		m.Name = typedName
+		m.Description = strings.TrimSpace(description)
+		return m
+	}
+	if name, after := docIdent(rest); after == "" {
+		m.Name = name
+	}
 	return m
+}
+
+func (m *DocMethod) setReturnType(typ, from string, at func(string)) {
+	m.ReturnType = typ
+	m.ParsedType = parseDocTypeExprPtr(typ)
+	if at != nil {
+		at(from)
+	}
+}
+
+func (m *DocMethod) setCall(name, list string, at func(string)) {
+	m.Name = name
+	if params, description, ok := parseDocMethodParams(list, at); ok {
+		m.Params = params
+		m.Description = description
+	}
+}
+
+func docMethodCall(s string) (name, list string, ok bool) {
+	name, after := docIdent(s)
+	if name == "" {
+		return "", "", false
+	}
+	list, ok = strings.CutPrefix(strings.TrimLeft(after, " \t"), "(")
+	return name, list, ok
+}
+
+func docIdent(s string) (name, rest string) {
+	if s != "" && s[0] >= '0' && s[0] <= '9' {
+		return "", s
+	}
+	n := 0
+	for n < len(s) && IsIdentByte(s[n]) {
+		n++
+	}
+	return s[:n], s[n:]
 }
 
 func parseDocTypeAlias(value string) DocTypeAlias {

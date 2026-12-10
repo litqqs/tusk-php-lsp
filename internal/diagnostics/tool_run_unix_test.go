@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
 const workerLifetime = 2 * time.Second
@@ -50,7 +53,7 @@ func newToolFixture(t *testing.T, timeoutMs int) toolFixture {
 	cfg.PHPStanPath = writeBlockingTool(t, dir, "phpstan", phpstanFinding(file, "Parameter #1 expects string"))
 	cfg.PHPStanTimeoutMs = timeoutMs
 	p.SetConfig(&cfg)
-	return toolFixture{dir: dir, file: file, uri: "file://" + file, p: p}
+	return toolFixture{dir: dir, file: file, uri: symbols.PathToURI(file), p: p}
 }
 
 func (f toolFixture) block(t *testing.T) {
@@ -236,10 +239,10 @@ func TestToolsThatFailOrCannotStartReportNothingAndSayWhy(t *testing.T) {
 	}
 	pint := writeScript(t, dir, "pint", "echo 'config is broken' >&2\nexit 2\n")
 	p, logs := toolsProvider(t, filepath.Join(dir, "missing-phpstan"), pint)
-	if !p.RunTools("file://"+file, file) {
+	if !p.RunTools(symbols.PathToURI(file), file) {
 		t.Fatal("a run whose tools fail still ends")
 	}
-	if diags := p.Analyze("file://"+file, "<?php\nstrlen(1);\n"); len(filterBySource(diags, "phpstan")) != 0 || len(filterBySource(diags, "pint")) != 0 {
+	if diags := p.Analyze(symbols.PathToURI(file), "<?php\nstrlen(1);\n"); len(filterBySource(diags, "phpstan")) != 0 || len(filterBySource(diags, "pint")) != 0 {
 		t.Errorf("tools that fail report nothing, got %+v", diags)
 	}
 	if got := logs.String(); !strings.Contains(got, "PHPStan on "+file+" could not run") || !strings.Contains(got, "Pint on "+file+" failed (exit 2): config is broken") {
@@ -255,8 +258,8 @@ func TestAToolThatExitsCleanlyReportsItsOutput(t *testing.T) {
 	}
 	phpstan := writeScript(t, dir, "phpstan", "cat <<'JSON'\n"+phpstanFinding(file, "Parameter #1 expects string")+"\nJSON\n")
 	p, _ := toolsProvider(t, phpstan, "")
-	p.RunTools("file://"+file, file)
-	if stan := filterBySource(p.Analyze("file://"+file, "<?php\nstrlen(1);\n"), "phpstan"); len(stan) != 1 {
+	p.RunTools(symbols.PathToURI(file), file)
+	if stan := filterBySource(p.Analyze(symbols.PathToURI(file), "<?php\nstrlen(1);\n"), "phpstan"); len(stan) != 1 {
 		t.Errorf("the finding of a run that exits 0 is reported, got %+v", stan)
 	}
 }
@@ -281,5 +284,20 @@ func TestToolsAreFoundInVendorBinThenOnThePath(t *testing.T) {
 	}
 	if tool := newExternalTool("Psalm", "psalm", "psalmTimeoutMs", root, "", nil, time.Second, logger); tool.available() {
 		t.Errorf("a tool found nowhere is unavailable, got %+v", tool)
+	}
+}
+
+func TestAPHPStanFindingInAFileWithLoneCRsIsPlacedOnItsLine(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "Order.php")
+	if err := os.WriteFile(file, []byte("<?php\r    strlen(1);\r"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	phpstan := writeScript(t, dir, "phpstan", "cat <<'JSON'\n"+phpstanFinding(file, "Function strlen not found")+"\nJSON\n")
+	p, _ := toolsProvider(t, phpstan, "")
+	p.RunTools(symbols.PathToURI(file), file)
+	stan := filterBySource(p.Analyze(symbols.PathToURI(file), "<?php\n    strlen(1);\n"), "phpstan")
+	if len(stan) != 1 || stan[0].Range.Start != (textpos.Position{Line: 1, Character: 4}) || stan[0].Range.End != (textpos.Position{Line: 1, Character: 10}) {
+		t.Fatalf("the finding covers strlen on the file's second line: %+v", stan)
 	}
 }

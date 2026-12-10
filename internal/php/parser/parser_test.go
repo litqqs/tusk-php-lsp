@@ -580,6 +580,11 @@ var programs = []string{
 	"<?php $this->\nreturn $x;",
 	"<?php $this->\nif ($x) {}",
 	"<?php Foo::\nreturn $x;",
+	"<?php class A { case X; }",
+	"<?php trait T { case X = 1; }",
+	"<?php interface I {\n#[A]\ncase X;\n}",
+	"<?php new class { case X; };",
+	"<?php enum E: string implements I { case X = 'x'; const Y = self::X; }",
 }
 
 func TestParserAgreesWithPHPOnPrograms(t *testing.T) {
@@ -726,7 +731,7 @@ func TestParseCodeStartsInPHP(t *testing.T) {
 }
 
 func TestUnterminatedStringPointsAtItsOpening(t *testing.T) {
-	for _, src := range []string{"<?php\n$a = \"x $b\n", "<?php\n$a = `x\n", "<?php\n$a = <<<EOT\nx\n"} {
+	for _, src := range []string{"<?php\n$a = \"x $b\n", "<?php\n$a = `x\n", "<?php\n$a = <<<EOT\nx\n", "<?php\n$a = 'x\n"} {
 		errs := Parse(src, token.Latest).Errors
 		if len(errs) != 1 || errs[0].Message != "unterminated string" || errs[0].Start != 11 {
 			t.Errorf("%q: got %v", src, errs)
@@ -792,6 +797,11 @@ func TestMissingSemicolonKeepsTheCodeAfterIt(t *testing.T) {
 			body: func(f *ast.File) []ast.Stmt { return f.Stmts },
 			want: "*ast.ExprStmt *ast.FunctionDecl *ast.ExprStmt *ast.ClassDecl *ast.ExprStmt *ast.ClassDecl",
 		},
+		{
+			src:  "<?php\nfoo()\nbar();\n",
+			body: func(f *ast.File) []ast.Stmt { return f.Stmts },
+			want: "*ast.ExprStmt *ast.ExprStmt",
+		},
 	}
 	for _, c := range cases {
 		file := Parse(c.src, token.Latest)
@@ -842,6 +852,41 @@ func TestAKeywordAfterAnArrowOnTheNextLineStartsTheNextStatement(t *testing.T) {
 	}
 }
 
+func TestAClassAccessOnTheNextLineContinuesTheExpressionWhenItIsFinished(t *testing.T) {
+	method := func(body string) string {
+		return "<?php\nclass C extends B {\n    public function m() {\n        " + body + "\n    }\n}\n"
+	}
+	methodBody := func(f *ast.File) []ast.Stmt {
+		return f.Stmts[0].(*ast.ClassDecl).Members[0].(*ast.Method).Body.Stmts
+	}
+	cases := []struct {
+		body   string
+		errors int
+		want   string
+	}{
+		// Valid PHP: (Foo::BAR)::baz(), as php -l reads it.
+		{"echo Foo::\n        BAR::baz();", 0, "*ast.Echo"},
+		{"parent::\n        self::m();", 0, "*ast.ExprStmt"},
+		{"$x = Foo::\n        Bar::$prop;", 0, "*ast.ExprStmt"},
+		{"$x = Foo::\n        Bar::class;", 0, "*ast.ExprStmt"},
+		// Both unfinished, as while typing above another unfinished access.
+		{"parent::\n        self::", 2, "*ast.ExprStmt *ast.ExprStmt"},
+		// self::$x = 1 finishes the second access, as PHP reads it.
+		{"parent::\n        self::\n        $x = 1;", 1, "*ast.ExprStmt *ast.ExprStmt"},
+	}
+	for _, c := range cases {
+		src := method(c.body)
+		file := Parse(src, token.Latest)
+		if len(file.Errors) != c.errors {
+			t.Errorf("%q: want %d errors, got %v", c.body, c.errors, file.Errors)
+		}
+		if got := stmtTypes(methodBody(file)); got != c.want {
+			t.Errorf("%q: got %s, want %s (errors %v)", c.body, got, c.want, file.Errors)
+		}
+		checkTree(t, src, token.Latest)
+	}
+}
+
 func TestAKeywordNamedMemberOnTheNextLineStaysAMember(t *testing.T) {
 	cases := []struct {
 		src     string
@@ -867,6 +912,83 @@ func TestAKeywordNamedMemberOnTheNextLineStaysAMember(t *testing.T) {
 		}
 		if got := fmt.Sprintf("%T", file.Stmts[0].(*ast.ExprStmt).Expr); got != c.want {
 			t.Errorf("%q on PHP %s: got %s, want %s", c.src, c.version, got, c.want)
+		}
+	}
+}
+
+func TestAnUnterminatedSingleQuotedStringIsALiteral(t *testing.T) {
+	src := "<?php\nconfig('database."
+	file := Parse(src, token.Latest)
+	arg := file.Stmts[0].(*ast.ExprStmt).Expr.(*ast.Call).Args.Args[0].Value
+	if lit, ok := arg.(*ast.Literal); !ok || lit.Kind != token.EncapsedAndWhitespace || lit.Text(src) != "'database." {
+		t.Fatalf("argument = %#v", arg)
+	}
+	checkTree(t, src, token.Latest)
+}
+
+func TestAMissingClassMemberKeepsTheClass(t *testing.T) {
+	for _, src := range []string{"<?php\nFoo::", "<?php\nfunction f() {\n    Foo::\n}", "<?php\nfoo(Foo::"} {
+		file := Parse(src, token.Latest)
+		var fetch *ast.ClassConstFetch
+		ast.Walk(file, func(n ast.Node) bool {
+			if f, ok := n.(*ast.ClassConstFetch); ok {
+				fetch = f
+			}
+			return true
+		})
+		if fetch == nil || fetch.Class.Bounds().Text(src) != "Foo" || !ast.IsMissing(fetch.Name) {
+			t.Errorf("%q: got %#v", src, fetch)
+		}
+		if len(file.Errors) == 0 {
+			t.Errorf("%q: expected an error", src)
+		}
+		checkTree(t, src, token.Latest)
+	}
+}
+
+func TestAnUnclosedListReachesTheTokenAfterIt(t *testing.T) {
+	cases := []struct {
+		src      string
+		unclosed bool
+		end      string
+	}{
+		{"<?php\nf(1, ", true, "<?php\nf(1, "},
+		{"<?php\nfunction g() {\n    f(1, \n}", true, "<?php\nfunction g() {\n    f(1, \n"},
+		{"<?php\nf(1);", false, "<?php\nf(1)"},
+	}
+	for _, c := range cases {
+		file := Parse(c.src, token.Latest)
+		var args *ast.ArgList
+		ast.Walk(file, func(n ast.Node) bool {
+			if a, ok := n.(*ast.ArgList); ok {
+				args = a
+			}
+			return true
+		})
+		if args.Unclosed != c.unclosed || int(args.End) != len(c.end) {
+			t.Errorf("%q: unclosed %v, end %d; want %v, %d", c.src, args.Unclosed, args.End, c.unclosed, len(c.end))
+		}
+	}
+	arrays := []struct {
+		src      string
+		unclosed bool
+	}{
+		{"<?php\n$a = ['x', ", true},
+		{"<?php\n$a = array('x', ", true},
+		{"<?php\n$a = ['x'];", false},
+	}
+	for _, c := range arrays {
+		file := Parse(c.src, token.Latest)
+		array := file.Stmts[0].(*ast.ExprStmt).Expr.(*ast.Assign).Value.(*ast.Array)
+		if array.Unclosed != c.unclosed || c.unclosed && int(array.End) != len(c.src) {
+			t.Errorf("%q: unclosed %v, end %d", c.src, array.Unclosed, array.End)
+		}
+	}
+	for src, unclosed := range map[string]bool{"<?php\n$a['x'": true, "<?php\n$a[": true, "<?php\n$a['x'];": false} {
+		file := Parse(src, token.Latest)
+		dim := file.Stmts[0].(*ast.ExprStmt).Expr.(*ast.ArrayDimFetch)
+		if dim.Unclosed != unclosed {
+			t.Errorf("%q: unclosed %v", src, dim.Unclosed)
 		}
 	}
 }
@@ -900,6 +1022,38 @@ func TestDocCommentsSurviveAttributesAndModifiers(t *testing.T) {
 		if got := text(doc); got != w {
 			t.Errorf("member %d doc %q, want %q", i, got, w)
 		}
+	}
+}
+
+func TestDocBeforeIsTheDocCommentRightBeforeAToken(t *testing.T) {
+	src := "<?php\n/** @var Foo $x */\n$x = f(\n    /** @param Bar $b */ // note\n    function ($b) {}\n);\n$y = 1; /** trailing */\n"
+	file := Parse(src, token.Latest)
+	stmt := file.Stmts[0].(*ast.ExprStmt)
+	if doc, ok := file.DocBefore(stmt.Start); !ok || doc.Text(src) != "/** @var Foo $x */" {
+		t.Errorf("statement doc %q, %v", doc.Text(src), ok)
+	}
+	closure := stmt.Expr.(*ast.Assign).Value.(*ast.Call).Args.Args[0].Value
+	if doc, ok := file.DocBefore(closure.Bounds().Start); !ok || doc.Text(src) != "/** @param Bar $b */" {
+		t.Errorf("closure doc %q, %v", doc.Text(src), ok)
+	}
+	for _, s := range file.Stmts[1:] {
+		if doc, ok := file.DocBefore(s.Bounds().Start); ok {
+			t.Errorf("%q has no doc right before it, got %q", s.Bounds().Text(src), doc.Text(src))
+		}
+	}
+	if _, ok := file.DocBefore(stmt.Start + 1); ok {
+		t.Error("an offset that isn't a token's start has no doc")
+	}
+	if last := file.Docs[len(file.Docs)-1]; last.Doc.Text(src) != "/** trailing */" || last.Next != uint32(len(src)) {
+		t.Errorf("a doc comment at the end is kept, before the end: %q at %d", last.Doc.Text(src), last.Next)
+	}
+	src = "<?php /** @var A $a */ /** @var B $b */ echo 1;"
+	file = Parse(src, token.Latest)
+	if len(file.Docs) != 2 || file.Docs[0].Next != file.Docs[1].Next {
+		t.Fatalf("both doc comments are kept before the same token: %v", file.Docs)
+	}
+	if doc, ok := file.DocBefore(file.Stmts[0].Bounds().Start); !ok || doc.Text(src) != "/** @var B $b */" {
+		t.Errorf("the statement's doc is the last one: %q", doc.Text(src))
 	}
 }
 
@@ -1080,6 +1234,15 @@ func TestVersionedSyntaxMatchesPHP(t *testing.T) {
 		{"<?php Foo::BAR[0]; FOO[0]; 'abc'->x; [1]->x; 'f'();", token.PHP74},
 		{"<?php #[A] function f() {}", token.PHP74},
 		{"<?php use \\A\\B, C\\D; use \\E\\{F, G\\H}; try {} catch (\\A\\B | C\\D $e) {} class X extends \\A\\B implements C\\D { use \\T\\U { \\T\\U::m insteadof V; } public function f(\\A $a, ?\\B\\C $b): \\D { return new \\A\\B instanceof namespace\\C; } }", token.PHP74},
+		{"<?php class A { case X; }", token.PHP81},
+		{"<?php trait T { case X = 1; }", token.PHP81},
+		{"<?php interface I { #[A] case X; }", token.PHP81},
+		{"<?php new class { case X; };", token.PHP81},
+		{"<?php enum E: int { case X = 1; }", token.PHP81},
+		{"<?php class A { const case = 1; function case() {} } A::case; A::case();", token.PHP74},
+		{"<?php function f(A&B $x) {}", token.PHP81},
+		{"<?php class A { public readonly int $x; }", token.PHP81},
+		{"<?php $a = 0o17;", token.PHP81},
 		{"<?php class C { $a; }", never},
 		{"<?php 1[0];", never},
 		{"<?php $a++ ++;", never},
@@ -1243,5 +1406,46 @@ func TestAShebangLineIsNotInlineHTML(t *testing.T) {
 		if html != tc.html {
 			t.Errorf("%q: inline HTML %q, want %q", tc.src, html, tc.html)
 		}
+	}
+}
+
+func TestAMissingArgumentKeepsTheArgumentsAfterIt(t *testing.T) {
+	src := "<?php f(/* none yet */, $b, c: $c);"
+	file := Parse(src, token.Latest)
+	args := file.Stmts[0].(*ast.ExprStmt).Expr.(*ast.Call).Args.Args
+	if len(args) != 3 {
+		t.Fatalf("got %d arguments, want 3", len(args))
+	}
+	if missing, ok := args[0].Value.(*ast.BadExpr); !ok || missing.Start != missing.End {
+		t.Errorf("first argument = %#v, want an empty bad expression", args[0].Value)
+	}
+	if got := args[1].Text(src); got != "$b" {
+		t.Errorf("second argument = %q, want $b", got)
+	}
+	if got := args[2].Text(src); got != "c: $c" {
+		t.Errorf("third argument = %q, want c: $c", got)
+	}
+	if len(file.Errors) != 1 || file.Errors[0].Message != "syntax error, unexpected ',', expected an expression" {
+		t.Errorf("errors = %v, want only the missing argument", file.Errors)
+	}
+}
+
+func TestAttributesWithoutATargetAreKept(t *testing.T) {
+	for _, src := range []string{"<?php\n#[", "<?php\n#[Foo, Ba", "<?php\n#[Foo]\n$x = 1;"} {
+		file := Parse(src, token.Latest)
+		var bad *ast.BadExpr
+		ast.Walk(file, func(n ast.Node) bool {
+			if b, ok := n.(*ast.BadExpr); ok && len(b.Attrs) > 0 {
+				bad = b
+			}
+			return true
+		})
+		if bad == nil || bad.Attrs[0].Start != uint32(len("<?php\n")) {
+			t.Errorf("%q: got %#v", src, bad)
+		}
+		if len(file.Errors) == 0 {
+			t.Errorf("%q: expected an error", src)
+		}
+		checkTree(t, src, token.Latest)
 	}
 }

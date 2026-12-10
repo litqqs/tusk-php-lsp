@@ -1,6 +1,11 @@
 package ast
 
-import "github.com/Tusk-PHP/lsp/internal/php/token"
+import (
+	"cmp"
+	"slices"
+
+	"github.com/Tusk-PHP/lsp/internal/php/token"
+)
 
 //go:generate go run ./gen
 
@@ -69,9 +74,35 @@ type File struct {
 	Span
 	Shebang  Span
 	Stmts    []Stmt
+	Docs     []DocComment
 	Errors   []Error
 	Warnings []Error
 	Version  token.Version
+}
+
+type DocComment struct {
+	Doc  Span
+	Next uint32
+}
+
+func (f *File) DocBefore(off uint32) (Span, bool) {
+	d, ok := LastDoc(f.Docs, off)
+	if !ok || d.Next != off {
+		return Span{}, false
+	}
+	return d.Doc, true
+}
+
+func LastDoc(docs []DocComment, at uint32) (DocComment, bool) {
+	i, _ := slices.BinarySearchFunc(docs, at+1, func(d DocComment, at uint32) int { return cmp.Compare(d.Next, at) })
+	if i == 0 {
+		return DocComment{}, false
+	}
+	return docs[i-1], true
+}
+
+func (f *File) Clean() bool {
+	return len(f.Errors) == 0 && len(f.Warnings) == 0
 }
 
 type Error struct {
@@ -153,6 +184,7 @@ type ArgList struct {
 	Span
 	Args            []*Arg
 	RestPlaceholder bool
+	Unclosed        bool
 }
 
 type Variable struct {
@@ -206,7 +238,8 @@ type ArrayItem struct {
 
 type Array struct {
 	Span
-	Short bool
+	Short    bool
+	Unclosed bool
 	expr
 	Items []*ArrayItem
 }
@@ -389,10 +422,12 @@ type ClassConstFetch struct {
 }
 
 type ArrayDimFetch struct {
-	expr
 	Span
-	Array Expr
-	Dim   Expr
+	Array    Expr
+	Dim      Expr
+	Braced   bool
+	Unclosed bool
+	expr
 }
 
 type IdentifierExpr struct {
@@ -445,6 +480,7 @@ type Match struct {
 type BadExpr struct {
 	expr
 	Span
+	Attrs []*AttributeGroup
 }
 
 type InlineHTML struct {

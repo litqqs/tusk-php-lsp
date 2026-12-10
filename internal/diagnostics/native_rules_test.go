@@ -7,17 +7,16 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 )
 
 func TestEveryRuleCodeIsEmittedByARule(t *testing.T) {
 	rules := NativeRules(NativeRulesOptions{
-		TypeResolver:           func(expr, source string, line, col int, file *parser.FileNode) string { return "" },
+		TypeResolver:           func(*parser.FileNode, ast.Expr) string { return "" },
 		BuiltinUnavailableRule: &checks.BuiltinUnavailableRule{},
-		BuilderModelResolver: func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
-			return frameworklaravel.QueriedModel{}
-		},
-		BuilderMemberChecker: &stubMemberChecker{},
+		BuilderModelResolver:   func(*parser.FileNode, ast.Expr) frameworklaravel.QueriedModel { return frameworklaravel.QueriedModel{} },
+		BuilderMemberChecker:   &stubMemberChecker{},
 	}, &checks.Shared{})
 	emitted := map[rule.Code]bool{}
 	for _, r := range rules {
@@ -40,12 +39,10 @@ func TestEveryRuleCodeIsEmittedByARule(t *testing.T) {
 
 func TestEveryRuleAcceptsAFileThatDidNotParse(t *testing.T) {
 	rules := NativeRules(NativeRulesOptions{
-		TypeResolver:           func(expr, source string, line, col int, file *parser.FileNode) string { return "" },
+		TypeResolver:           func(*parser.FileNode, ast.Expr) string { return "" },
 		BuiltinUnavailableRule: &checks.BuiltinUnavailableRule{PHPVersion: "8.4"},
-		BuilderModelResolver: func(prefix, method, source string, line int, file *parser.FileNode) frameworklaravel.QueriedModel {
-			return frameworklaravel.QueriedModel{}
-		},
-		BuilderMemberChecker: &stubMemberChecker{},
+		BuilderModelResolver:   func(*parser.FileNode, ast.Expr) frameworklaravel.QueriedModel { return frameworklaravel.QueriedModel{} },
+		BuilderMemberChecker:   &stubMemberChecker{},
 	}, &checks.Shared{})
 	for _, r := range rules {
 		if got := r.Check(nil, "<?php $a?->b; missing();", nil); len(got) != 0 {
@@ -82,6 +79,7 @@ func TestNativeRulesDeterministicOrder(t *testing.T) {
 		rule.RedundantUnionMember,
 		rule.UndefinedVariable,
 		rule.UnusedVariable,
+		rule.CompileError,
 		rule.Deprecated,
 		rule.Deprecated,
 		rule.Deprecated,
@@ -97,6 +95,27 @@ func TestNativeRulesDeterministicOrder(t *testing.T) {
 		if got := rules[i].Codes()[0]; got != want {
 			t.Errorf("rules[%d]: expected %q, got %q", i, want, got)
 		}
+	}
+}
+
+func TestCompileErrorRunsOnViewsWithLaravelsControlFlow(t *testing.T) {
+	compileErrors := func(opts NativeRulesOptions) []*checks.CompileErrorRule {
+		var found []*checks.CompileErrorRule
+		for _, r := range EditRules(opts, &checks.Shared{}) {
+			if c, ok := r.(*checks.CompileErrorRule); ok {
+				found = append(found, c)
+			}
+		}
+		return found
+	}
+	if got := compileErrors(NativeRulesOptions{BladePHP: true}); len(got) != 0 {
+		t.Error("compile-error runs on a view whose control flow isn't Laravel's")
+	}
+	if got := compileErrors(NativeRulesOptions{BladePHP: true, BladeControlFlow: true}); len(got) != 1 || !got[0].View {
+		t.Errorf("got %+v, want one compile-error rule for a view", got)
+	}
+	if got := compileErrors(NativeRulesOptions{}); len(got) != 1 || got[0].View {
+		t.Errorf("got %+v, want one compile-error rule for a PHP file", got)
 	}
 }
 

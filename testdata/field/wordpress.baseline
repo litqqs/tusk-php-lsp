@@ -19,9 +19,6 @@ src/wp-admin/includes/class-pclzip.php	unused-variable	Variable $v_list_detail i
 src/wp-admin/includes/class-pclzip.php	unused-variable	Variable $v_list_detail is assigned but never read
 src/wp-admin/includes/class-pclzip.php	unused-variable	Variable $v_result is assigned but never read
 src/wp-admin/includes/class-pclzip.php	unused-variable	Variable $v_result is assigned but never read
-src/wp-admin/includes/class-theme-upgrader.php	unknown-member	Unknown member 'display' on 'WP_Upgrader'
-src/wp-admin/includes/class-theme-upgrader.php	unknown-member	Unknown member 'display' on 'WP_Upgrader'
-src/wp-admin/includes/class-theme-upgrader.php	unknown-member	Unknown member 'errors' on 'WP_Upgrader'
 src/wp-admin/includes/class-wp-internal-pointers.php	unused-private-method	Private method 'WP_Internal_Pointers::print_js' is never used
 src/wp-admin/includes/class-wp-list-table.php	unused-variable	Variable $abbr is assigned but never read
 src/wp-admin/includes/class-wp-list-table.php	unused-variable	Variable $desc_first is assigned but never read
@@ -89,6 +86,7 @@ src/wp-includes/Requests/src/Iri.php	unknown-class	Unknown class 'UnexpectedValu
 src/wp-includes/SimplePie/src/Cache/Memcache.php	unknown-class	Unknown class 'NativeMemcache'
 src/wp-includes/SimplePie/src/HTTP/Psr18Client.php	unknown-class	Unknown class 'ClientExceptionInterface'
 src/wp-includes/SimplePie/src/Item.php	unused-variable	Variable $javascript is assigned but never read
+src/wp-includes/SimplePie/src/Locator.php	unused-import	Unused import 'DomDocument'
 src/wp-includes/Text/Diff/Engine/string.php	unknown-class	Unknown class 'PEAR'
 src/wp-includes/Text/Diff/Engine/string.php	unknown-class	Unknown class 'PEAR'
 src/wp-includes/Text/Diff/Engine/xdiff.php	unknown-function	Unknown function 'xdiff_string_diff'
@@ -112,7 +110,6 @@ src/wp-includes/class-walker-page.php	unused-variable	Variable $t is assigned bu
 src/wp-includes/class-wp-http-requests-hooks.php	argument-count-mismatch	Too many arguments to do_action_ref_array(): 4 passed, at most 2 expected
 src/wp-includes/class-wp-http.php	unused-private-method	Private method 'WP_Http::_dispatch_request' is never used
 src/wp-includes/class-wp-script-modules.php	unused-private-method	Private method 'WP_Script_Modules::get_marked_for_enqueue' is never used
-src/wp-includes/class-wpdb.php	unused-private-property	Private property 'wpdb::$use_mysqli' is never used
 src/wp-includes/deprecated.php	undefined-variable	Undefined variable $excerpt
 src/wp-includes/deprecated.php	undefined-variable	Undefined variable $excerpt
 src/wp-includes/deprecated.php	undefined-variable	Undefined variable $excerpt
@@ -213,11 +210,6 @@ src/wp-includes/rss.php	unknown-function	Unknown function 'debug'
 src/wp-includes/rss.php	unknown-member	Unknown member 'etag' on 'MagpieRSS'
 src/wp-includes/rss.php	unknown-member	Unknown member 'last_modified' on 'MagpieRSS'
 src/wp-includes/shortcodes.php	unused-variable	Variable $shortcode_tags is assigned but never read
-src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unknown-member	Unknown member 'mulInt64' on 'ParagonIE_Sodium_Core32_Int32'
-src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unknown-member	Unknown member 'mulInt64' on 'ParagonIE_Sodium_Core32_Int32'
-src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unknown-member	Unknown member 'mulInt64' on 'ParagonIE_Sodium_Core32_Int32'
-src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unknown-member	Unknown member 'mulInt64' on 'ParagonIE_Sodium_Core32_Int32'
-src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unknown-member	Unknown member 'mulInt64' on 'ParagonIE_Sodium_Core32_Int32'
 src/wp-includes/sodium_compat/src/Core32/Poly1305/State.php	unused-variable	Variable $b is assigned but never read
 src/wp-includes/vars.php	unused-variable	Variable $is_IE is assigned but never read
 src/wp-includes/vars.php	unused-variable	Variable $is_NS4 is assigned but never read

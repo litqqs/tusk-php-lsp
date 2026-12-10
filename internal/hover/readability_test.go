@@ -139,6 +139,7 @@ class K {
             ->name();
         $cast = (int) $chained;
         $shadowed = $cast + 1;
+        $compared = 5 > $cast;
         return [$chained, $cast, $shadowed];
     }
     public function closures(Other $param) {
@@ -194,7 +195,8 @@ class K {
 		{"return function (Other $typed", "$documented", "array<string> $documented"},
 		{"$inner = fn", "$arrow", "Other $arrow"},
 		{"$inner = fn", "$param", "Other $param"},
-		{"$shadowed = $cast", "$shadowed", "mixed $shadowed"},
+		{"$shadowed = $cast", "$shadowed", "int $shadowed"},
+		{"$compared = 5", "$compared", "bool $compared"},
 	}
 	for _, c := range cases {
 		if got := hoverAt(c.line, c.variable); !strings.Contains(got, c.want) {
@@ -209,5 +211,15 @@ class K {
 		if got := hoverAt(c.line, c.variable); got != "" {
 			t.Errorf("%s on %q: want no hover, got %q", c.variable, c.line, got)
 		}
+	}
+}
+
+func TestHoverConstantDeclaredWithDefine(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.IndexFile("file:///app/bootstrap.php", "<?php\ndefine('APP_VERSION', '1.2');\n")
+	source := "<?php\nnamespace App;\n\necho APP_VERSION;\n"
+	val := hoverAt(t, NewProvider(idx, nil, "none"), source, "echo APP_VERSION", "APP_VERSION")
+	if !strings.Contains(val, "APP_VERSION") || !strings.Contains(val, "'1.2'") {
+		t.Fatalf("hover shows the constant define() declared, got:\n%s", val)
 	}
 }

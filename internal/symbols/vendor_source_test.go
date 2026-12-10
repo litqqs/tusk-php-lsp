@@ -6,13 +6,27 @@ import (
 	"testing"
 )
 
+func TestAVendorSourceReadFromDiskKeepsLoneCRsAsLineBreaks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Gateway.php")
+	if err := os.WriteFile(path, []byte("<?php\rclass Gateway {}\r"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uri := PathToURI(path)
+	idx := NewIndex()
+	idx.IndexFileWithSource(uri, "<?php\nclass Gateway {}\n", SourceVendor)
+
+	if got := idx.GetFileSource(uri); got != "<?php\nclass Gateway {}\n" {
+		t.Errorf("a vendor source read from disk counts a lone CR as a line break: %q", got)
+	}
+}
+
 func TestVendorSourcesAreReadFromDisk(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "Gateway.php")
 	source := "<?php\nnamespace Lib;\n/** Charges cards. */\nclass Gateway { public function charge(): int { return 1; } }\n"
 	if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	uri := "file://" + path
+	uri := PathToURI(path)
 	idx := NewIndex()
 	idx.IndexFileWithSource(uri, source, SourceVendor)
 
@@ -79,7 +93,7 @@ func TestShadowedVendorDeclarationKeepsItsSourceOnDisk(t *testing.T) {
 	if err := os.WriteFile(path, []byte(vendor), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	vendorURI := "file://" + path
+	vendorURI := PathToURI(path)
 	idx := NewIndex()
 	idx.IndexFileWithSource(vendorURI, vendor, SourceVendor)
 	idx.IndexFileWithSource("file:///app/Str.php", "<?php\nnamespace Lib;\nclass Str { public function local() {} }\n", SourceProject)
@@ -139,11 +153,11 @@ func BenchmarkGetFileSource(b *testing.B) {
 		src  SymbolSource
 	}{{"project", SourceProject}, {"vendor", SourceVendor}} {
 		idx := NewIndex()
-		idx.IndexFileWithSource("file://"+path, string(data), c.src)
+		idx.IndexFileWithSource(PathToURI(path), string(data), c.src)
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				idx.GetFileSource("file://" + path)
+				idx.GetFileSource(PathToURI(path))
 			}
 		})
 	}

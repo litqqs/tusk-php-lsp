@@ -1,6 +1,6 @@
 # Architecture
 
-Tusk PHP is a PHP language server written in Go, with deep Laravel and Symfony awareness. It has its own fault-tolerant tokenizer and lightweight AST, so no PHP runtime is needed to analyse code. PHP 7.4 is the baseline for builtin symbols; newer versions (up to 8.6, the default when a project doesn't say) and extensions are layered on from the project's `composer.json`.
+Tusk PHP is a PHP language server written in Go, with deep Laravel and Symfony awareness. It has its own fault-tolerant lexer and parser for PHP's grammar, so no PHP runtime is needed to analyse code. PHP 7.4 is the baseline for builtin symbols; newer versions (up to 8.6, the default when a project doesn't say) and extensions are layered on from the project's `composer.json`.
 
 This document is the map: what each part does and how a request flows through it. The rules for changing the code (package layers, performance and correctness rules, the target structure) are in [AGENTS.md](AGENTS.md). User-facing behaviour is documented in [docs/](docs/).
 
@@ -15,7 +15,7 @@ This document is the map: what each part does and how a request flows through it
 | `tusk-php check` | Reports the diagnostics the server would show, as text or JSON, with baselines | [docs/command-line.md](docs/command-line.md) |
 | `tusk-php introspect` | Dumps what the server parsed and resolved for one file | |
 | `tusk-php deps` | Composer dependency usage (`deps unused` lists packages with no static reference) | |
-| `tusk-php -parse <file>` | Prints a file's AST as JSON | |
+| `tusk-php -parse <file>` | Prints the declarations the index reads from a file (namespaces, imports, classes, functions, constants, parse errors) as JSON | |
 
 Other flags: `--version`, `--log <file>`, `--strict` (re-panic after recovering, also `TUSK_STRICT`).
 
@@ -33,7 +33,7 @@ internal/
 ├── protocol/                 1. LSP wire types, no logic
 │
 ├── document/                 2. Open documents' text and version, edits, and columns in the client's position encoding
-├── parser/                      Tokenizer and lightweight AST (fault-tolerant)
+├── parser/                      Declarations from the syntax tree (FileNode), PHPDoc, folding, import references
 ├── types/                       Type model primitives (named, union, intersection, generic, …)
 ├── phparray/                    PHP array literal helpers
 ├── stubs/                       Embedded builtin stubs, per PHP version and extension
@@ -100,7 +100,7 @@ Indexing a file parses it outside the lock, then replaces that file's entries in
 
 A `BuiltinProfile` is a PHP version and a set of extensions. Builtins are registered in a fixed order, later layers overriding earlier ones:
 
-1. the generated registry (names only, from phpstorm-stubs);
+1. the generated registry: every builtin function's native signature, from reflection of PHP's builds, with the PHPDoc types PHPStan's function map gives it for the selected version where they say more than the native ones (`builtin_signatures_generated.go`, `scripts/generate-builtins.php signatures`); the built-in classes' members carry theirs the same way (`builtin_classes_generated.go`, `classes` mode); then the remaining names;
 2. the PHP 7.4 core baseline (`stubs/php/core/php-7.4.php`) and the per-area core stubs (`spl/`, `date/`, `reflection/`, `io-poll/`, `time/`, `uri-*/`, …);
 3. core version deltas up to the selected version (`php-8.0.php` … `php-8.6.php`);
 4. extension baselines (`stubs/php/extensions/<ext>/php-7.4.php`);
@@ -147,7 +147,7 @@ Requests are handled on the loop, so the loop does no work that grows with the w
 
 ### Documents
 
-Positions inside the server count columns in bytes. `initialize` picks the client's column unit: UTF-8 when the client offers it in `general.positionEncodings`, otherwise UTF-16, the LSP default, and advertises it as `positionEncoding`. Every handler converts request positions to bytes and every position it sends back to the client's unit, in `lsp/positions.go`, against the text of the file each position belongs to (the open document, else the source the index keeps, else the file on disk, read at most once per request). `document.Columns` does the conversion; a line that is ASCII up to the column needs none.
+Positions inside the server count columns in bytes. `initialize` picks the client's column unit: UTF-8 when the client offers it in `general.positionEncodings`, otherwise UTF-16, the LSP default, and advertises it as `positionEncoding`. Every handler converts request positions to bytes and every position it sends back to the client's unit, in `lsp/positions.go`, against the text of the file each position belongs to (the open document, else the source the index keeps, else the file on disk, read at most once per request). `document.Columns` does the conversion; a line that is ASCII up to the column needs none. LSP counts a lone `\r` as a line break, as PHP does; the language core splits lines on `\n`. So the core reads every file through `textpos.ReadText` and every open document through `document.Store`, both of which give it the text with each lone `\r` turned into `\n`: the same length, so byte offsets agree, and the same lines the client counts. The store keeps the editor's exact text to apply edits to.
 
 Open documents live in a `document.Store`: each one's text and version, the path it was opened under (so a refresh finds the editor's copy of a file whatever spelling of its URI the editor used), and whether it has unsaved changes, all under one `RWMutex`. The server asks for incremental sync, so `didChange` carries range edits; the store converts each range from the client's units to bytes and splices the edits into one buffer in order, outside the lock, then swaps the new text in. A range past the last line is clamped to the end of the text. An edit that still doesn't fit (a negative position, an end before its start), or a document written by someone else while the edit was applied, marks the document diverged: the editor is told once, the server reads the file from disk instead, and later range edits are refused until the editor sends the whole text again or reopens it. A save meanwhile shows the saved file but doesn't end it: a keystroke that lands between the editor writing the file and `didSave` would leave the saved text one edit behind the editor's. After each change the server re-indexes the file: synchronously for files up to 5,000 lines, otherwise through a background queue that only ever indexes the latest version. Diagnostics run in the background after a 200 ms pause in typing, one pending run per file, on a snapshot of the document taken once; a result is dropped when the store has written that document since the snapshot (an edit, a save with different text, or a close and reopen), even if the text came back the same. A `didSave` for a document that isn't open is not stored.
 
@@ -190,7 +190,7 @@ Every feature goes through these, so completion, hover, definition, references, 
 
 - **`source`** (package `sourcectx`, `sourcectx.Analyze`): what is under the cursor: access kind (instance, static, …), the enclosing function, closure, method and class, and the namespace and imports in effect at that position.
 - **`scope`**: variables, parameters, closure captures (including implicit `fn` captures), `foreach`/`catch` bindings, destructuring, grouped imports.
-- **`resolve`**: types. PHPDoc (unions, intersections, shapes, literals, conditional types, `@phpstan-`/`@psalm-` tags), generics and templates, type aliases, class-string bindings, variable types with branch-aware narrowing, and one member-chain walker, `Resolver.AccessOwnerType`, that every feature uses. Results are memoised per index generation.
+- **`resolve`**: types. PHPDoc (unions, intersections, shapes, literals, conditional types, `@phpstan-`/`@psalm-` tags), generics and templates, type aliases, class-string bindings, variable types with branch-aware narrowing, and one typer for expressions, `typeOf`, that reads the file's syntax tree and that every feature uses (`NodeType` for a node, `ReceiverAt`/`ReceiverTypeAt`/`CallTypeAt` at the cursor). Results are memoised per index generation.
 
 ### Providers
 
@@ -245,10 +245,10 @@ User hovers "info" in $this->logger->info()
 textDocument/hover {uri, position}
   ↓
 Server.handleHover → hover.Provider.GetHover(uri, source, position)
-  ├─ sourcectx.Analyze → instance access, subject "$this->logger"
-  ├─ resolve.Resolver.AccessOwnerType walks left (the walker completion,
-  │  definition, inlay hints and diagnostics share):
-  │    "info" ← "->" ← "logger" ← "->" ← "$this"
+  ├─ resolve.Resolver.ReceiverTypeAt finds the member access at the cursor
+  │  in the file's syntax tree and types its receiver with typeOf (the typer
+  │  completion, definition, inlay hints and diagnostics share):
+  │    $this->logger->info → receiver $this->logger
   │    $this  → App\Service (enclosing class)
   │    logger → property type Monolog\Logger
   ├─ member lookup: Monolog\Logger::info

@@ -23,7 +23,7 @@ func applied(contributions ...contribution) *bindingSet {
 
 func seed(ca *ContainerAnalyzer, bindings ...ServiceBinding) {
 	current := ca.view.Load()
-	next := &bindingSet{bindings: maps.Clone(current.bindings)}
+	next := &bindingSet{bindings: maps.Clone(current.bindings), configured: maps.Clone(current.configured)}
 	providerBindings(bindings).apply(next)
 	ca.view.Store(next)
 }
@@ -331,7 +331,7 @@ func TestSymfonyServicesConfigRedefinesKnownServices(t *testing.T) {
 		t.Errorf("app.smtp = %+v, want shared again by services.yml and defined in services.yaml", b)
 	}
 	stack := ca.LookupBinding(`Symfony\Component\HttpFoundation\RequestStack`)
-	if stack == nil || stack.Concrete != `Symfony\Component\HttpFoundation\RequestStack` || stack.Source != yaml || stack.DefinitionURI != pathToFileURI(yaml) || stack.Definition.Start.Line != 4 || !slices.Equal(stack.Tags, []string{"kernel.reset"}) {
+	if stack == nil || stack.Concrete != `Symfony\Component\HttpFoundation\RequestStack` || stack.Source != yaml || stack.DefinitionURI != symbols.PathToURI(yaml) || stack.Definition.Start.Line != 4 || !slices.Equal(stack.Tags, []string{"kernel.reset"}) {
 		t.Errorf("RequestStack = %+v, want the default service defined and tagged in services.yaml", stack)
 	}
 }

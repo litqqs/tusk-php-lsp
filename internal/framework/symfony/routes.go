@@ -125,7 +125,7 @@ func discoverConfigRoutes(index *symbols.Index) []Route {
 			if _, err := os.Stat(path); err != nil {
 				continue
 			}
-			routes = append(routes, discoverRoutesFromConfigPath(path, "", "", visited, index.Grammars())...)
+			routes = append(routes, discoverRoutesFromConfigPath(path, "", "", visited, index)...)
 		}
 	}
 
@@ -140,8 +140,8 @@ func discoverSymfonyRoots(index *symbols.Index) []string {
 		if strings.Contains(uri, "/vendor/") {
 			continue
 		}
-		path := symbols.URIToPath(uri)
-		if path == "" {
+		path, err := symbols.URIToPath(uri)
+		if err != nil {
 			continue
 		}
 
@@ -174,14 +174,14 @@ func discoverSymfonyRoots(index *symbols.Index) []string {
 	return roots
 }
 
-func discoverRoutesFromConfigPath(path, pathPrefix, namePrefix string, visited map[string]bool, grammars phpparser.GrammarRange) []Route {
+func discoverRoutesFromConfigPath(path, pathPrefix, namePrefix string, visited map[string]bool, index *symbols.Index) []Route {
 	cleanPath := filepath.Clean(path)
 	if visited[cleanPath] {
 		return nil
 	}
 	visited[cleanPath] = true
 
-	content, err := os.ReadFile(cleanPath)
+	content, err := textpos.ReadText(cleanPath)
 	if err != nil {
 		return nil
 	}
@@ -189,9 +189,9 @@ func discoverRoutesFromConfigPath(path, pathPrefix, namePrefix string, visited m
 	var entries []routeConfigEntry
 	switch strings.ToLower(filepath.Ext(cleanPath)) {
 	case ".yaml", ".yml":
-		entries = parseYAMLRouteConfig(cleanPath, string(content))
+		entries = parseYAMLRouteConfig(cleanPath, content)
 	case ".xml":
-		entries = parseXMLRouteConfig(cleanPath, string(content))
+		entries = parseXMLRouteConfig(cleanPath, content)
 	default:
 		return nil
 	}
@@ -204,7 +204,7 @@ func discoverRoutesFromConfigPath(path, pathPrefix, namePrefix string, visited m
 
 		if entry.IsImport {
 			resourcePath := filepath.Clean(filepath.Join(baseDir, entry.Resource))
-			routes = append(routes, discoverRoutesFromResource(resourcePath, entry.Type, entryPathPrefix, entryNamePrefix, visited, grammars)...)
+			routes = append(routes, discoverRoutesFromResource(resourcePath, entry.Type, entryPathPrefix, entryNamePrefix, visited, index)...)
 			continue
 		}
 
@@ -220,7 +220,7 @@ func discoverRoutesFromConfigPath(path, pathPrefix, namePrefix string, visited m
 	return routes
 }
 
-func discoverRoutesFromResource(path, resourceType, pathPrefix, namePrefix string, visited map[string]bool, grammars phpparser.GrammarRange) []Route {
+func discoverRoutesFromResource(path, resourceType, pathPrefix, namePrefix string, visited map[string]bool, index *symbols.Index) []Route {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil
@@ -230,47 +230,47 @@ func discoverRoutesFromResource(path, resourceType, pathPrefix, namePrefix strin
 		if resourceType != "attribute" && resourceType != "" {
 			return nil
 		}
-		return discoverRoutesFromAttributeDir(path, pathPrefix, namePrefix, grammars)
+		return discoverRoutesFromAttributeDir(path, pathPrefix, namePrefix, index)
 	}
 
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".yaml", ".yml", ".xml":
-		return discoverRoutesFromConfigPath(path, pathPrefix, namePrefix, visited, grammars)
+		return discoverRoutesFromConfigPath(path, pathPrefix, namePrefix, visited, index)
 	case ".php":
 		if resourceType != "attribute" && resourceType != "" {
 			return nil
 		}
-		return discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix, grammars)
+		return discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix, index)
 	default:
 		return nil
 	}
 }
 
-func discoverRoutesFromAttributeDir(root, pathPrefix, namePrefix string, grammars phpparser.GrammarRange) []Route {
+func discoverRoutesFromAttributeDir(root, pathPrefix, namePrefix string, index *symbols.Index) []Route {
 	var routes []Route
 	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil || info.IsDir() || filepath.Ext(path) != ".php" {
 			return nil
 		}
-		routes = append(routes, discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix, grammars)...)
+		routes = append(routes, discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix, index)...)
 		return nil
 	})
 	return routes
 }
 
-func discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix string, grammars phpparser.GrammarRange) []Route {
-	source, err := os.ReadFile(path)
+func discoverRoutesFromAttributeFile(path, pathPrefix, namePrefix string, index *symbols.Index) []Route {
+	source, err := textpos.ReadText(path)
 	if err != nil {
 		return nil
 	}
 
 	uri := path
 	if abs, err := filepath.Abs(path); err == nil {
-		uri = "file://" + filepath.ToSlash(abs)
+		uri = symbols.PathToURI(abs)
 	}
 
-	routes := discoverRoutesInFile(uri, string(source), grammars)
+	routes := discoverRoutesInFile(uri, source, index.GrammarOf(uri))
 	for i := range routes {
 		routes[i].Name = namePrefix + routes[i].Name
 		routes[i].Path = joinRoutePath(pathPrefix, routes[i].Path)
@@ -286,84 +286,6 @@ func FindRoute(index *symbols.Index, name string) *Route {
 		}
 	}
 	return nil
-}
-
-func ExtractRouteNameContext(trimmed string) (partial, quote string, ok bool) {
-	patterns := []string{
-		"generateUrl(",
-		"redirectToRoute(",
-		"->generate(",
-	}
-	for _, pat := range patterns {
-		idx := strings.LastIndex(trimmed, pat)
-		if idx < 0 {
-			continue
-		}
-		after := trimmed[idx+len(pat):]
-		if strings.Contains(after, ")") || strings.Contains(after, ",") {
-			continue
-		}
-		after = strings.TrimLeft(after, " \t")
-		if len(after) > 0 && (after[0] == '\'' || after[0] == '"') {
-			return after[1:], string(after[0]), true
-		}
-		return after, "", true
-	}
-	return "", "", false
-}
-
-func RouteNameAtPosition(source string, pos textpos.Position) (string, textpos.Range, bool) {
-	lines := strings.Split(source, "\n")
-	if pos.Line < 0 || pos.Line >= len(lines) {
-		return "", textpos.Range{}, false
-	}
-	line := lines[pos.Line]
-	if pos.Character < 0 || pos.Character > len(line) {
-		return "", textpos.Range{}, false
-	}
-
-	patterns := []string{
-		"generateUrl(",
-		"redirectToRoute(",
-		"->generate(",
-	}
-	for _, pat := range patterns {
-		idx := strings.LastIndex(line[:pos.Character], pat)
-		if idx < 0 {
-			continue
-		}
-		i := idx + len(pat)
-		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-			i++
-		}
-		if i >= len(line) || (line[i] != '\'' && line[i] != '"') {
-			continue
-		}
-		quote := line[i]
-		start := i + 1
-		end := start
-		for end < len(line) {
-			if line[end] == '\\' {
-				end += 2
-				continue
-			}
-			if line[end] == quote {
-				break
-			}
-			end++
-		}
-		if end >= len(line) || pos.Character < start || pos.Character > end {
-			continue
-		}
-		if comma := strings.Index(line[idx+len(pat):start-1], ","); comma >= 0 {
-			continue
-		}
-		return line[start:end], textpos.Range{
-			Start: textpos.Position{Line: pos.Line, Character: start},
-			End:   textpos.Position{Line: pos.Line, Character: end},
-		}, true
-	}
-	return "", textpos.Range{}, false
 }
 
 func discoverRoutesInFile(uri, source string, grammars phpparser.GrammarRange) []Route {
@@ -499,7 +421,7 @@ func parseYAMLRouteConfig(uri, source string) []routeConfigEntry {
 
 		entry := routeConfigEntry{
 			Name:      name,
-			URI:       "file://" + filepath.ToSlash(uri),
+			URI:       symbols.PathToURI(uri),
 			DeclRange: textpos.Range{Start: textpos.Position{Line: i, Character: 0}, End: textpos.Position{Line: i, Character: len(name)}},
 		}
 
@@ -580,7 +502,7 @@ func parseXMLRouteConfig(uri, source string) []routeConfigEntry {
 		entries = append(entries, routeConfigEntry{
 			Name:      route.ID,
 			Path:      route.Path,
-			URI:       "file://" + filepath.ToSlash(uri),
+			URI:       symbols.PathToURI(uri),
 			DeclRange: rng,
 		})
 	}
@@ -589,7 +511,7 @@ func parseXMLRouteConfig(uri, source string) []routeConfigEntry {
 			continue
 		}
 		entries = append(entries, routeConfigEntry{
-			URI:        "file://" + filepath.ToSlash(uri),
+			URI:        symbols.PathToURI(uri),
 			DeclRange:  findXMLDeclRange(source, "resource", imp.Resource),
 			IsImport:   true,
 			Resource:   imp.Resource,

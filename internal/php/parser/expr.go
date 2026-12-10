@@ -91,16 +91,6 @@ func infix(k token.Kind, v token.Version) (int, assoc, bool) {
 	return 0, left, false
 }
 
-func isAssignOp(k token.Kind) bool {
-	switch k {
-	case token.Equals, token.PlusEqual, token.MinusEqual, token.MulEqual, token.DivEqual, token.ConcatEqual,
-		token.ModEqual, token.AndEqual, token.OrEqual, token.XorEqual, token.ShiftLeftEqual, token.ShiftRightEqual,
-		token.CoalesceEqual, token.PowEqual:
-		return true
-	}
-	return false
-}
-
 func isVariable(e ast.Expr) bool {
 	switch e.(type) {
 	case *ast.Variable, *ast.VariableVariable, *ast.ArrayDimFetch, *ast.PropertyFetch, *ast.StaticPropertyFetch,
@@ -196,7 +186,7 @@ func (p *parser) exprBody(min int, start uint32) ast.Expr {
 func (p *parser) operators(lhs ast.Expr, min int, start uint32) ast.Expr {
 	for {
 		k := p.peek()
-		if isAssignOp(k) && p.assignable(lhs, k) {
+		if k.IsAssignment() && p.assignable(lhs, k) {
 			lhs = p.assignment(lhs, start)
 			continue
 		}
@@ -362,6 +352,10 @@ func (p *parser) primary() ast.Expr {
 	case token.IntegerLiteral, token.FloatLiteral, token.ConstantString:
 		p.next()
 		return &ast.Literal{Kind: k, Span: p.span(start)}
+	case token.EncapsedAndWhitespace:
+		p.unterminatedAt(ast.Span{Start: start, End: start + 1}, "unterminated string")
+		p.next()
+		return &ast.Literal{Kind: k, Span: p.span(start)}
 	case token.DoubleQuote, token.Backtick:
 		return p.interpolated(k, k)
 	case token.StartHeredoc:
@@ -492,8 +486,8 @@ func (p *parser) postfix(e ast.Expr, start uint32) ast.Expr {
 			if p.peek() != token.RightBracket {
 				dim = p.expr()
 			}
-			p.expect(token.RightBracket)
-			e = &ast.ArrayDimFetch{Array: e, Dim: dim, Span: p.span(start)}
+			unclosed := !p.close(token.RightBracket)
+			e = &ast.ArrayDimFetch{Array: e, Dim: dim, Unclosed: unclosed, Span: p.span(start)}
 		case token.LeftBrace:
 			e = p.braceOffset(e, start)
 		case token.ObjectOperator, token.NullsafeObjectOperator:
@@ -526,7 +520,7 @@ func (p *parser) braceOffset(e ast.Expr, start uint32) ast.Expr {
 	p.next()
 	dim := p.expr()
 	p.expect(token.RightBrace)
-	return &ast.ArrayDimFetch{Array: e, Dim: dim, Span: p.span(start)}
+	return &ast.ArrayDimFetch{Array: e, Dim: dim, Braced: true, Span: p.span(start)}
 }
 
 func (p *parser) memberAccessName() ast.Expr {
@@ -553,9 +547,8 @@ func (p *parser) memberAccessName() ast.Expr {
 
 func (p *parser) staticMember(class ast.Expr, start uint32) ast.Expr {
 	nameStart := p.start()
-	if p.keywordStartsNextStatement() {
-		p.unexpected("expected a class member")
-		return &ast.BadExpr{Span: p.span(start)}
+	if p.keywordStartsNextStatement() || p.classStartsNextStatement() {
+		return p.missingClassMember(class, start, nameStart)
 	}
 	switch k := p.peek(); {
 	case k == token.Variable || k == token.Dollar:
@@ -573,7 +566,7 @@ func (p *parser) staticMember(class ast.Expr, start uint32) ast.Expr {
 		}
 		p.requires(token.PHP83, nameStart, "dynamic class constant fetch")
 		return &ast.ClassConstFetch{Class: class, Name: name, Span: p.span(start)}
-	case isSemiReserved(k):
+	case k.IsSemiReserved():
 		p.next()
 		name := &ast.IdentifierExpr{Span: p.span(nameStart)}
 		if p.peek() == token.LeftParen {
@@ -581,8 +574,13 @@ func (p *parser) staticMember(class ast.Expr, start uint32) ast.Expr {
 		}
 		return &ast.ClassConstFetch{Class: class, Name: name, Span: p.span(start)}
 	}
+	return p.missingClassMember(class, start, nameStart)
+}
+
+func (p *parser) missingClassMember(class ast.Expr, start, nameStart uint32) ast.Expr {
 	p.unexpected("expected a class member")
-	return &ast.BadExpr{Span: p.span(start)}
+	name := &ast.BadExpr{Span: p.span(nameStart)}
+	return &ast.ClassConstFetch{Class: class, Name: name, Span: p.span(start)}
 }
 
 func (p *parser) keywordStartsNextStatement() bool {
@@ -611,6 +609,33 @@ func (p *parser) keywordStartsNextStatement() bool {
 	return true
 }
 
+// classStartsNextStatement reports whether an unfinished `Foo::` is
+// followed, on a later line, by a class access that is unfinished too, as
+// when `parent::` is typed above `self::`. A later line that finishes its
+// own access, `Foo::` then `Bar::baz();`, is one valid expression to PHP,
+// `(Foo::Bar)::baz()`, and is read that way.
+func (p *parser) classStartsNextStatement() bool {
+	if !p.onLaterLine() || p.peek() != token.Identifier || p.peekAt(1) != token.DoubleColon {
+		return false
+	}
+	name := p.pos + 2
+	if name >= len(p.toks) {
+		return true
+	}
+	gap := p.src[p.toks[name-1].End:p.toks[name].Start]
+	return strings.IndexByte(gap, '\n') >= 0 || !startsMemberName(p.toks[name].Kind)
+}
+
+// startsMemberName reports whether k can follow `::` in a finished access:
+// a name (keywords included), a variable, `class` or a `{` expression.
+func startsMemberName(k token.Kind) bool {
+	switch k {
+	case token.Identifier, token.Variable, token.Dollar, token.LeftBrace, token.Class:
+		return true
+	}
+	return k.IsSemiReserved()
+}
+
 func (p *parser) continuesMember(k token.Kind) bool {
 	switch k {
 	case token.LeftParen, token.LeftBracket, token.ObjectOperator, token.NullsafeObjectOperator, token.DoubleColon,
@@ -619,7 +644,7 @@ func (p *parser) continuesMember(k token.Kind) bool {
 	case token.LeftBrace:
 		return p.version < token.PHP80
 	}
-	return !startsExpr(k) || isAmpersand(k) || isAssignOp(k)
+	return !startsExpr(k) || isAmpersand(k) || k.IsAssignment()
 }
 
 func (p *parser) args() *ast.ArgList {
@@ -680,7 +705,7 @@ func (p *parser) argsInto(list *ast.ArgList) {
 		}
 	}
 	list.Args = p.argStack.take(from)
-	p.expect(token.RightParen)
+	list.Unclosed = !p.close(token.RightParen)
 	list.Span = p.span(start)
 }
 
@@ -690,7 +715,7 @@ func (p *parser) arg() *ast.Arg {
 	switch {
 	case p.accept(token.Ellipsis):
 		arg.Unpack = true
-	case isSemiReserved(p.peek()) && p.peekAt(1) == token.Colon:
+	case p.peek().IsSemiReserved() && p.peekAt(1) == token.Colon:
 		arg.Name = p.memberName()
 		p.next()
 		p.requires(token.PHP80, start, "named arguments")
@@ -704,7 +729,12 @@ func (p *parser) arg() *ast.Arg {
 			return arg
 		}
 	}
-	arg.Value = p.expr()
+	if p.peek() == token.Comma {
+		p.unexpected("expected an expression")
+		arg.Value = &ast.BadExpr{Span: p.span(p.start())}
+	} else {
+		arg.Value = p.expr()
+	}
 	arg.Span = p.span(start)
 	return arg
 }
@@ -729,8 +759,8 @@ func (p *parser) array(short bool) ast.Expr {
 	}
 	p.next()
 	items := p.arrayItems(end)
-	p.expect(end)
-	return &ast.Array{Short: short, Items: items, Span: p.span(start)}
+	unclosed := !p.close(end)
+	return &ast.Array{Short: short, Unclosed: unclosed, Items: items, Span: p.span(start)}
 }
 
 func (p *parser) list() ast.Expr {
@@ -859,7 +889,7 @@ func (p *parser) attributedClosure(start uint32, attrs []*ast.AttributeGroup) as
 		return p.closure(start, attrs, static)
 	}
 	p.unexpected("expected a closure after attributes")
-	return &ast.BadExpr{Span: p.span(start)}
+	return &ast.BadExpr{Span: p.span(start), Attrs: attrs}
 }
 
 func (p *parser) closure(start uint32, attrs []*ast.AttributeGroup, static bool) ast.Expr {

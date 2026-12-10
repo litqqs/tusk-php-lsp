@@ -11,6 +11,7 @@ import (
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/symbols/symboltest"
 )
 
 func TestDiscoverCommandsAsCommandAttribute(t *testing.T) {
@@ -111,7 +112,7 @@ class BarCommand extends Command {}
 }
 
 func TestCommandIndexFind(t *testing.T) {
-	ci := NewCommandIndex(phpparser.OnlyGrammar(token.Latest))
+	ci := NewCommandIndex(latestGrammar)
 	ci.UpdateFile("file:///src/Command/TestCommand.php", "<?php\nnamespace App\\Command;\nuse Symfony\\Component\\Console\\Attribute\\AsCommand;\n#[AsCommand(name: 'app:test')]\nclass TestCommand {}\n")
 	if e := ci.Find("app:test"); e == nil {
 		t.Fatal("expected to find app:test")
@@ -151,7 +152,7 @@ func TestDiscoverCommandsFromFixtureFiles(t *testing.T) {
 			return nil
 		}
 		data, _ := os.ReadFile(path)
-		idx.IndexFile("file://"+filepath.ToSlash(path), string(data))
+		idx.IndexFile(symbols.PathToURI(path), string(data))
 		return nil
 	})
 
@@ -281,43 +282,6 @@ class PositionalCommand extends Command {}
 	}
 }
 
-func TestCommandNameCall(t *testing.T) {
-	for _, tt := range []struct {
-		prefix, receiver, partial, quote string
-		ok                               bool
-	}{
-		{"$application->find('app:sy", "$application", "app:sy", "'", true},
-		{`    $this->application->get("`, "$this->application", "", `"`, true},
-		{"$kernel->getApplication()->has(", "$kernel->getApplication()", "", "", true},
-		{"$app?->find('a", "$app", "a", "'", true},
-		{"$application->find('done')", "", "", "", false},
-		{"$application->find($name", "", "", "", false},
-		{"$application->run('x", "", "", "", false},
-		{"find('x", "", "", "", false},
-	} {
-		receiver, partial, quote, ok := CommandNameCall(tt.prefix)
-		if ok != tt.ok || receiver != tt.receiver || partial != tt.partial || quote != tt.quote {
-			t.Errorf("CommandNameCall(%q) = %q, %q, %q, %v; want %q, %q, %q, %v",
-				tt.prefix, receiver, partial, quote, ok, tt.receiver, tt.partial, tt.quote, tt.ok)
-		}
-	}
-}
-
-func TestCommandNameAt(t *testing.T) {
-	line := `$tester = new CommandTester($application->find('app:sync-products'));`
-	at := strings.Index(line, "sync")
-	receiver, name, ok := CommandNameAt(line, at)
-	if !ok || receiver != "$application" || name != "app:sync-products" {
-		t.Errorf("got %q, %q, %v", receiver, name, ok)
-	}
-	if _, _, ok := CommandNameAt(line, strings.Index(line, "CommandTester")); ok {
-		t.Error("cursor outside the argument")
-	}
-	if _, _, ok := CommandNameAt(line, len(line)+1); ok {
-		t.Error("cursor past the line")
-	}
-}
-
 func TestIsConsoleApplication(t *testing.T) {
 	idx := symbols.NewIndex()
 	idx.IndexFile("file:///vendor/FrameworkApplication.php", `<?php
@@ -339,7 +303,7 @@ class Application extends BaseApplication {}
 }
 
 func TestCommandIndexUpdateFile(t *testing.T) {
-	ci := NewCommandIndex(phpparser.OnlyGrammar(token.Latest))
+	ci := NewCommandIndex(latestGrammar)
 	const uri = "file:///src/Command/A.php"
 	ci.UpdateFile(uri, "<?php\nuse Symfony\\Component\\Console\\Attribute\\AsCommand;\n#[AsCommand(name: 'app:a')]\nclass A {}\n")
 	ci.UpdateFile("file:///vendor/x/B.php", "<?php\nuse Symfony\\Component\\Console\\Attribute\\AsCommand;\n#[AsCommand(name: 'vendor:b')]\nclass B {}\n")
@@ -354,7 +318,7 @@ func TestCommandIndexUpdateFile(t *testing.T) {
 	if len(ci.All()) != 0 {
 		t.Errorf("after removing the attribute: %v", ci.All())
 	}
-	other := NewCommandIndex(phpparser.OnlyGrammar(token.Latest))
+	other := NewCommandIndex(latestGrammar)
 	other.UpdateFile(uri, "<?php\nuse Symfony\\Component\\Console\\Attribute\\AsCommand;\n#[AsCommand(name: 'app:z')]\nclass A {}\n")
 	ci.ReplaceWith(other)
 	if ci.Find("app:z") == nil {
@@ -392,7 +356,7 @@ class LegacyCommand {
 		{token.PHP80, "app:attribute app:legacy"},
 	} {
 		idx := symbols.NewIndexFor(phpparser.OnlyGrammar(tt.grammar))
-		idx.IndexFile("file://"+filepath.ToSlash(kernel), "<?php\nnamespace App;\nclass Kernel {}\n")
+		idx.IndexFile(symbols.PathToURI(kernel), "<?php\nnamespace App;\nclass Kernel {}\n")
 		names := DiscoverCommands(idx).Names()
 		if got := strings.Join(names, " "); got != tt.want {
 			t.Errorf("PHP %s: commands %q, want %q", tt.grammar, got, tt.want)
@@ -421,5 +385,53 @@ namespace App\B {
 	}
 	if got := commandsIn("file:///c.php", nil); got != nil {
 		t.Errorf("commands of a file that didn't parse = %v, want none", got)
+	}
+}
+
+func TestDiscoverCommandsReadsProjectFilesNotYetIndexed(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "my app")
+	kernel := filepath.Join(root, "src", "Kernel.php")
+	command := filepath.Join(root, "src", "Command", "PruneCommand.php")
+	for path, content := range map[string]string{
+		filepath.Join(root, "composer.json"): `{"name": "app/app"}`,
+		kernel:                               "<?php\nnamespace App;\nclass Kernel {}\n",
+		command:                              "<?php\nnamespace App\\Command;\nuse Symfony\\Component\\Console\\Attribute\\AsCommand;\n#[AsCommand(name: 'app:prune')]\nclass PruneCommand {}\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx := symbols.NewIndex()
+	idx.IndexFile(symbols.PathToURI(kernel), "<?php\nnamespace App;\nclass Kernel {}\n")
+
+	cmd := DiscoverCommands(idx).Find("app:prune")
+	if cmd == nil {
+		t.Fatal("a command written to src/ but not yet indexed is discovered")
+	}
+	if want := symbols.PathToURI(command); cmd.URI != want {
+		t.Errorf("command URI = %q, want %q", cmd.URI, want)
+	}
+}
+
+func latestGrammar(string) phpparser.GrammarRange {
+	return phpparser.OnlyGrammar(token.Latest)
+}
+
+func TestCommandsAreReadWithTheIndexsGrammar(t *testing.T) {
+	const uri = "file:///src/Command/LegacyCommand.php"
+	const source = "<?php\n#[Pinned] function pinned() {} /*\nclass LegacyCommand { protected static $defaultName = 'app:legacy'; }\n// */\n"
+	idx := symbols.NewIndex()
+	symboltest.PinToPHP74(t, idx, uri, source)
+
+	if got := DiscoverCommands(idx).Names(); !slices.Equal(got, []string{"app:legacy"}) {
+		t.Errorf("discovered %v, want the command of the class PHP 7.4 reads, where it is code and not a comment", got)
+	}
+	ci := NewCommandIndex(idx.GrammarOf)
+	ci.UpdateFile(uri, source)
+	if got := ci.Names(); !slices.Equal(got, []string{"app:legacy"}) {
+		t.Errorf("an updated file gives %v, want the command of the class PHP 7.4 reads", got)
 	}
 }

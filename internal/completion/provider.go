@@ -12,6 +12,7 @@ import (
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
@@ -39,24 +40,13 @@ type Provider struct {
 }
 
 func NewProvider(index *symbols.Index, ca *container.ContainerAnalyzer, framework string) *Provider {
-	p := &Provider{index: index, container: ca, engine: resolve.NewChainEngine(index), framework: framework}
-	if ca != nil {
-		p.engine.ContainerCall = container.CallTypes(ca, index)
-	}
-	return p
+	return &Provider{index: index, container: ca, engine: container.NewEngine(index, ca), framework: framework}
 }
 
-// ResolveExpressionType resolves the class of an expression like
-// "Category::first()" or "$foo->bar()->baz()", for the editor features that
-// delegate chains to completion.
-func (p *Provider) ResolveExpressionType(expr string, source string, pos protocol.Position, file *parser.FileNode) string {
-	return p.engine.Resolver().ExpressionClass(expr, source, pos, file)
-}
-
-// ResolveExpressionTypeTyped resolves the type of an expression preserving
-// generic parameters (e.g., returns Collection<int, Category> instead of bare Collection).
-func (p *Provider) ResolveExpressionTypeTyped(expr string, source string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-	return p.engine.Resolver().ChainType(expr, source, pos, file)
+// Resolver starts a request on completion's resolver, for the providers
+// that type the same expressions.
+func (p *Provider) Resolver() *resolve.Resolver {
+	return p.engine.Resolver()
 }
 
 // SetArrayResolver sets the framework array resolver for config/request/model key completion.
@@ -130,123 +120,79 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if pos.Character <= len(line) {
 		prefix = line[:pos.Character]
 	}
-
-	// Join multi-line chains: if the current line is a continuation (starts with ->),
-	// prepend previous lines so the chain resolver can see the full expression.
-	joinedLine, joinedChar := resolve.JoinChainLines(lines, pos.Line, pos.Character)
-	if joinedChar > pos.Character && joinedChar <= len(joinedLine) {
-		prefix = joinedLine[:joinedChar]
-	}
-
-	trimmed := strings.TrimSpace(prefix)
-
-	// Check if there's already a '(' after the cursor (skip remaining identifier chars)
-	parenAfterCursor := false
-	if pos.Character < len(line) {
-		rest := line[pos.Character:]
-		for i := 0; i < len(rest); i++ {
-			if resolve.IsWordChar(rest[i]) || rest[i] == '$' {
-				continue
-			}
-			parenAfterCursor = rest[i] == '('
-			break
-		}
-	}
-	if p.framework == "laravel" && p.views != nil {
-		if viewCtx, ok := frameworklaravel.ExtractViewCompletionContext(trimmed); ok {
-			return sanitizeCompletions(p.completeLaravelViews(viewCtx))
-		}
-	}
-
-	ctx := sourcectx.Analyze(uri, source, pos, p.index.GrammarOf(uri))
+	ctx := sourcectx.Analyze(p.index, uri, source, pos)
 	if ctx == nil {
 		return nil
 	}
 	file := ctx.File
-	rk := newNameRanker(ctx.Namespace, ctx.Uses)
+	arg, inArg := ctx.CallArg()
+	if inArg && p.framework == "laravel" && p.views != nil {
+		if viewCtx, ok := frameworklaravel.ViewNameArg(arg); ok {
+			return sanitizeCompletions(p.completeLaravelViews(viewCtx))
+		}
+	}
+	rk := newNameRanker(file.Namespace, file.Uses)
 
-	if strings.HasSuffix(trimmed, "->") || strings.HasSuffix(trimmed, "?->") {
-		return sanitizeCompletions(p.completeMemberAccess(r, uri, source, pos, prefix, file, parenAfterCursor))
+	switch ctx.AccessKind {
+	case sourcectx.AccessStatic:
+		items := p.completeStaticAccess(r, source, pos, file, ctx.Member.Call)
+		return sanitizeCompletions(filterByPrefix(items, ctx.Member.Filter))
+	case sourcectx.AccessInstance, sourcectx.AccessNullsafe:
+		items := p.completeMemberAccess(r, source, pos, file, ctx.Member.Call)
+		return sanitizeCompletions(filterByPrefix(items, ctx.Member.Filter))
 	}
-	// Container argument context takes priority over :: detection
-	// (e.g. app(Request::class) should not trigger static access)
-	if _, _, isContainer := extractContainerArgContext(trimmed); !isContainer {
-		if strings.HasSuffix(trimmed, "::") {
-			return sanitizeCompletions(p.completeStaticAccess(r, source, prefix, pos, file, parenAfterCursor))
+	if slot, ok := ctx.NameSlot(); ok {
+		switch slot.Kind {
+		case ast.NamePipe:
+			return sanitizeCompletions(p.completePipe(rk))
+		case ast.NameAttribute:
+			return sanitizeCompletions(p.completeAttribute(slot.Partial, rk, file, ctx.NewUse))
+		case ast.NameNew:
+			return sanitizeCompletions(p.completeNew(slot.Partial, rk, file, ctx.NewUse))
+		case ast.NameUse:
+			return sanitizeCompletions(p.completeUse(slot.Partial, rk))
 		}
-		// Typing after -> or :: (e.g. "$foo->ba" or "Foo::cr")
-		if memberCtx, ok := sourcectx.DetectMemberContext(trimmed); ok {
-			if memberCtx.AccessKind == sourcectx.AccessStatic {
-				items := p.completeStaticAccess(r, source, memberCtx.Prefix, pos, file, parenAfterCursor)
-				return sanitizeCompletions(filterByPrefix(items, memberCtx.Filter))
-			}
-			items := p.completeMemberAccess(r, uri, source, pos, memberCtx.Prefix, file, parenAfterCursor)
-			return sanitizeCompletions(filterByPrefix(items, memberCtx.Filter))
-		}
 	}
-	if strings.HasSuffix(trimmed, "|>") {
-		return sanitizeCompletions(p.completePipe(rk))
-	}
-	if strings.Contains(trimmed, "#[") && !strings.Contains(trimmed, "]") {
-		return sanitizeCompletions(p.completeAttribute(attributeNamePrefix(trimmed), source, rk, file))
-	}
-	if strings.HasSuffix(trimmed, "$_SERVER[") {
+	if strings.HasSuffix(prefix, "$_SERVER[") {
 		return sanitizeCompletions(p.completeServerValues())
 	}
-
-	words := strings.Fields(trimmed)
-	if len(words) >= 1 && (words[len(words)-1] == "new" || (len(words) >= 2 && words[len(words)-2] == "new")) {
-		return sanitizeCompletions(p.completeNew(prefix, source, rk, file))
-	}
-	if len(words) >= 1 && words[0] == "use" {
-		return sanitizeCompletions(p.completeUse(prefix, rk))
-	}
-	// Builder column/relation argument completion: ->where('col, ->with('rel
-	if method, partial, quote, ok := extractBuilderArgContext(trimmed); ok {
-		if items := p.completeBuilderArg(r, method, partial, quote, prefix, source, pos, file); items != nil {
+	if inArg && isBuilderArg(arg) {
+		if items := p.completeBuilderArg(r, arg, file); items != nil {
 			return sanitizeCompletions(items)
 		}
 	}
-	// Array key completion: $var['partial or $var['key1']['partial (nested)
-	if ctx := parseArrayKeyContext(prefix); ctx != nil {
-		return sanitizeCompletions(p.completeArrayKeys(source, pos, ctx, file))
+	if dim, ok := ctx.StringDim(); ok {
+		return sanitizeCompletions(p.completeArrayKeys(r, file, dim))
 	}
-	// Config result array access: config('database')['connections']['
-	if ctx := parseConfigResultArrayContext(prefix); ctx != nil {
-		return sanitizeCompletions(p.completeConfigResultKeys(ctx))
-	}
-	// Config key completion: config('database.|') with dot-notation navigation
-	if configPath, partial, quote, ok := extractConfigArgContext(trimmed); ok {
-		return sanitizeCompletions(p.completeConfigKeys(configPath, partial, quote))
-	}
-	if p.framework == "laravel" && p.routes != nil {
-		if partial, quote, ok := frameworklaravel.ExtractRouteNameArgContext(trimmed); ok {
-			return sanitizeCompletions(p.completeLaravelRouteNames(partial, quote))
+	if inArg {
+		if configPath, partial, quote, ok := configArgContext(arg); ok {
+			return sanitizeCompletions(p.completeConfigKeys(configPath, partial, quote))
 		}
-	}
-	if p.framework == "laravel" && p.translations != nil {
-		if txCtx := frameworklaravel.DetectTranslationContext(line, pos.Character); txCtx != nil {
-			return sanitizeCompletions(p.completeLaravelTranslations(txCtx))
+		if p.framework == "laravel" && p.routes != nil && frameworklaravel.IsRouteNameArg(arg) {
+			return sanitizeCompletions(p.completeLaravelRouteNames(arg.Partial, arg.Quote))
 		}
-	}
-	if p.framework == "symfony" {
-		if partial, quote, ok := frameworksymfony.ExtractRouteNameContext(trimmed); ok {
-			return sanitizeCompletions(p.completeSymfonyRouteNames(partial, quote))
-		}
-		if p.symfonyCommands != nil {
-			if receiver, partial, quote, ok := frameworksymfony.CommandNameCall(trimmed); ok &&
-				frameworksymfony.IsConsoleApplication(p.index, r.ExpressionClass(receiver, source, pos, file)) {
-				return sanitizeCompletions(p.completeSymfonyCommandNames(partial, quote))
+		if p.framework == "laravel" && p.translations != nil {
+			if txCtx, ok := frameworklaravel.TranslationKeyArg(arg); ok {
+				return sanitizeCompletions(p.completeLaravelTranslations(txCtx))
 			}
 		}
+	}
+	if p.framework == "symfony" && inArg {
+		if frameworksymfony.IsRouteNameArg(arg) {
+			return sanitizeCompletions(p.completeSymfonyRouteNames(arg.Partial, arg.Quote))
+		}
+		if p.symfonyCommands != nil && frameworksymfony.IsCommandNameArg(arg) &&
+			frameworksymfony.IsConsoleApplication(p.index, resolve.PlainTypeName(r.NodeType(file, arg.Receiver))) {
+			return sanitizeCompletions(p.completeSymfonyCommandNames(arg.Partial, arg.Quote))
+		}
 		if p.symfonyTranslations != nil {
-			if txCtx := frameworksymfony.DetectSymfonyTranslationContext(line, pos.Character); txCtx != nil {
+			if txCtx, ok := frameworksymfony.TranslationKeyArg(arg); ok {
 				return sanitizeCompletions(p.completeSymfonyTranslations(txCtx))
 			}
 		}
 	}
-	if filter, quoteCtx, ok := extractContainerArgContext(trimmed); ok {
-		return sanitizeCompletions(p.completeContainerResolve(source, filter, quoteCtx, file, rk))
+	if inArg && isContainerArg(arg, source) {
+		return sanitizeCompletions(p.completeContainerResolve(source, arg.Partial, arg.Quote, file, rk))
 	}
 	// Variables in scope: `$` or `$na`
 	if typed, ok := typedVariablePrefix(prefix); ok {
@@ -257,7 +203,7 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if strings.Contains(search, "\\") {
 		return sanitizeCompletions(p.completeNamespacePath(search, rk))
 	}
-	items := p.completeGlobal(prefix, source, rk, file)
+	items := p.completeGlobal(prefix, rk, file, ctx.NewUse)
 	// Add $this if inside a class method
 	lastWord := ""
 	if w := strings.Fields(strings.TrimSpace(prefix)); len(w) > 0 {
@@ -365,17 +311,12 @@ func (p *Provider) completeSymfonyCommandNames(partial, quote string) []protocol
 	return items
 }
 
-func (p *Provider) completeMemberAccess(r *resolve.Resolver, uri, source string, pos protocol.Position, prefix string, file *parser.FileNode, parenAfterCursor bool) []protocol.CompletionItem {
-	// Use typed resolver first to get generic context
-	resolved := p.resolveChainTypeTyped(r, source, prefix, "->", pos, file)
+func (p *Provider) completeMemberAccess(r *resolve.Resolver, source string, pos protocol.Position, file *parser.FileNode, parenAfterCursor bool) []protocol.CompletionItem {
+	resolved := r.ReceiverTypeAt(source, pos, file)
 	if resolved.FQN == "object" && len(resolved.Fields) > 0 {
 		return objectShapeCompletions(resolved)
 	}
 	typeName := resolved.MemberOwner()
-	if typeName == "" {
-		// Fall back to standard resolver
-		typeName = p.resolveChainType(r, source, prefix, "->", pos, file)
-	}
 	if typeName == "" {
 		return nil
 	}
@@ -501,13 +442,12 @@ func objectShapeCompletions(rt resolve.ResolvedType) []protocol.CompletionItem {
 	return items
 }
 
-func (p *Provider) completeStaticAccess(r *resolve.Resolver, source, prefix string, pos protocol.Position, file *parser.FileNode, parenAfterCursor bool) []protocol.CompletionItem {
-	typeName := p.resolveChainType(r, source, prefix, "::", pos, file)
+func (p *Provider) completeStaticAccess(r *resolve.Resolver, source string, pos protocol.Position, file *parser.FileNode, parenAfterCursor bool) []protocol.CompletionItem {
+	recv, _ := r.ReceiverAt(source, pos, file)
+	typeName := ""
 	// $class:: where $class is a class-string<Foo>.
-	if strings.HasPrefix(strings.TrimSpace(extractClassBefore(prefix, "::")), "$") || typeName == "" || typeName == "string" || strings.HasPrefix(typeName, "class-string") {
-		if t := resolve.ClassStringTarget(p.resolveChainTypeTyped(r, source, prefix, "::", pos, file)); t.FQN != "" && !resolve.IsBuiltinTypeName(t.FQN) {
-			typeName = t.FQN
-		}
+	if t := resolve.ClassStringTarget(recv.Type); t.FQN != "" && !resolve.IsBuiltinTypeName(t.FQN) {
+		typeName = t.FQN
 	}
 	if typeName == "" {
 		return nil
@@ -523,7 +463,7 @@ func (p *Provider) completeStaticAccess(r *resolve.Resolver, source, prefix stri
 	// keep $this. Private members of another class stay out of reach.
 	instanceCalls := false
 	enclosing := ""
-	if op := strings.LastIndex(prefix, "::"); op >= 0 && resolve.ForwardsCallingClass(prefix[:op+2]) {
+	if recv.ForwardsCaller {
 		enclosing = resolve.FindEnclosingClass(file, pos)
 		if m := resolve.FindEnclosingMethod(file, pos); m != nil && !m.IsStatic {
 			instanceCalls = true
@@ -602,40 +542,9 @@ func (p *Provider) completeStaticAccess(r *resolve.Resolver, source, prefix stri
 	return items
 }
 
-// resolveChainTypeTyped resolves the type of the expression before op (-> or ::)
-// preserving generic context.
-func (p *Provider) resolveChainTypeTyped(r *resolve.Resolver, source, prefix, op string, pos protocol.Position, file *parser.FileNode) resolve.ResolvedType {
-	idx := strings.LastIndex(prefix, op)
-	if idx < 0 {
-		return resolve.ResolvedType{}
-	}
-	return r.AccessOwnerType(prefix, idx+len(op), source, pos, file)
-}
-
-// resolveChainType resolves the class FQN from the expression before op (-> or ::).
-// Handles: $var->, $this->, self::, static::, parent::, ClassName::,
-// $var::, new ClassName()->, (new ClassName)->, method chains, and
-// container calls: app('request')->, app(Request::class)->, resolve(...)->
-func (p *Provider) resolveChainType(r *resolve.Resolver, source, prefix, op string, pos protocol.Position, file *parser.FileNode) string {
-	idx := strings.LastIndex(prefix, op)
-	if idx < 0 {
-		return ""
-	}
-	// wordStart is after the operator (where the member name would be)
-	return r.AccessChainClass(prefix, idx+len(op), source, pos, file)
-}
-
-func (p *Provider) completeNew(prefix, source string, rk nameRanker, file *parser.FileNode) []protocol.CompletionItem {
+func (p *Provider) completeNew(search string, rk nameRanker, file *parser.FileNode, site sourcectx.UseSite) []protocol.CompletionItem {
 	var items []protocol.CompletionItem
-	words := strings.Fields(prefix)
-	search := ""
-	if len(words) > 1 {
-		search = words[len(words)-1]
-		if search == "new" {
-			search = ""
-		}
-	}
-	imports := p.newImportPlanner(source, file)
+	imports := p.newImportPlanner(file, site)
 	for _, sym := range p.index.SearchByPrefix(search) {
 		if sym.Kind != symbols.KindClass {
 			continue
@@ -648,12 +557,7 @@ func (p *Provider) completeNew(prefix, source string, rk nameRanker, file *parse
 	return items
 }
 
-func (p *Provider) completeUse(prefix string, rk nameRanker) []protocol.CompletionItem {
-	parts := strings.Fields(prefix)
-	search := ""
-	if len(parts) > 1 {
-		search = parts[len(parts)-1]
-	}
+func (p *Provider) completeUse(search string, rk nameRanker) []protocol.CompletionItem {
 	// If typing a namespace path, use namespace-aware completion
 	if strings.Contains(search, "\\") {
 		return p.completeNamespacePath(search, rk)
@@ -692,23 +596,7 @@ func (p *Provider) completePipe(rk nameRanker) []protocol.CompletionItem {
 	return items
 }
 
-// attributeNamePrefix extracts the partial attribute class name the user is
-// typing after the last `#[` on the line, e.g. `#[Ch` -> "Ch" and
-// `#[Unique(...), Ro` -> "Ro". Returns "" when no name has been started yet.
-func attributeNamePrefix(trimmed string) string {
-	idx := strings.LastIndex(trimmed, "#[")
-	if idx < 0 {
-		return ""
-	}
-	tail := trimmed[idx+2:]
-	// A new attribute starts after the last top-level comma in the group.
-	if comma := strings.LastIndex(tail, ","); comma >= 0 {
-		tail = tail[comma+1:]
-	}
-	return strings.TrimSpace(tail)
-}
-
-func (p *Provider) completeAttribute(prefix, source string, rk nameRanker, file *parser.FileNode) []protocol.CompletionItem {
+func (p *Provider) completeAttribute(prefix string, rk nameRanker, file *parser.FileNode, site sourcectx.UseSite) []protocol.CompletionItem {
 	attrs := [][2]string{
 		{"Override", "PHP 8.3"}, {"Deprecated", "PHP 8.4"}, {"SensitiveParameter", "Sensitive in stack traces"}, {"AllowDynamicProperties", "Allow dynamic props"},
 	}
@@ -724,7 +612,7 @@ func (p *Provider) completeAttribute(prefix, source string, rk nameRanker, file 
 	// Once the user starts typing a name, surface matching attribute classes
 	// from the index (user-defined and vendor attributes like `Char`, `Unique`).
 	if prefix != "" && p.index != nil {
-		imports := p.newImportPlanner(source, file)
+		imports := p.newImportPlanner(file, site)
 		for _, sym := range p.index.SearchByPrefix(prefix) {
 			if sym == nil || sym.Kind != symbols.KindClass || seen[sym.Name] {
 				continue
@@ -860,7 +748,7 @@ func extractLastWord(prefix string) string {
 	return words[len(words)-1]
 }
 
-func (p *Provider) completeGlobal(prefix, source string, rk nameRanker, file *parser.FileNode) []protocol.CompletionItem {
+func (p *Provider) completeGlobal(prefix string, rk nameRanker, file *parser.FileNode, site sourcectx.UseSite) []protocol.CompletionItem {
 	var items []protocol.CompletionItem
 	words := strings.Fields(strings.TrimSpace(prefix))
 	search := ""
@@ -880,6 +768,24 @@ func (p *Provider) completeGlobal(prefix, source string, rk nameRanker, file *pa
 		}
 	}
 	var imports *importPlanner
+	constants := map[string]constantSlot{}
+	addConstant := func(sym *symbols.Symbol, label string, reach constantReach) {
+		slot, seen := constants[label]
+		if seen && slot.reach >= reach {
+			return
+		}
+		if !seen {
+			slot.at = len(items)
+			items = append(items, protocol.CompletionItem{})
+		}
+		items[slot.at] = constantItem(sym, label, rk)
+		constants[label] = constantSlot{at: slot.at, reach: reach}
+	}
+	for _, u := range importedConstants(file, lsearch) {
+		if sym := p.index.Lookup(u.FullName); sym != nil && sym.Kind == symbols.KindConstant && sym.ParentFQN == "" {
+			addConstant(sym, u.Alias, reachImported)
+		}
+	}
 	for _, sym := range p.index.SearchByPrefix(search) {
 		// In standalone context only show callable/referenceable symbols:
 		// functions, classes, interfaces, enums, traits
@@ -904,11 +810,18 @@ func (p *Provider) completeGlobal(prefix, source string, rk nameRanker, file *pa
 			item.InsertText = sym.Name + "($0)"
 			item.InsertTextFormat = 2
 			items = append(items, item)
+		case symbols.KindConstant:
+			if sym.ParentFQN != "" {
+				continue
+			}
+			if reach, ok := unqualifiedReach(sym.FQN, file); ok {
+				addConstant(sym, sym.Name, reach)
+			}
 		case symbols.KindClass, symbols.KindInterface, symbols.KindEnum, symbols.KindTrait:
 			// Only show type-level symbols when user is actively typing a name
 			if search != "" {
 				if imports == nil {
-					imports = p.newImportPlanner(source, file)
+					imports = p.newImportPlanner(file, site)
 				}
 				item := protocol.CompletionItem{Label: sym.Name, Kind: symKind(sym.Kind), Detail: sym.FQN, SortText: rk.key(sym, sym.Name)}
 				name, edits := imports.class(sym.FQN)
@@ -918,11 +831,11 @@ func (p *Provider) completeGlobal(prefix, source string, rk nameRanker, file *pa
 				item.AdditionalTextEdits = edits
 				items = append(items, item)
 			}
-		case symbols.KindConstant:
-			item := protocol.CompletionItem{Label: sym.Name, Kind: symKind(sym.Kind), Detail: sym.Value, SortText: rk.key(sym, sym.Name)}
-			item.InsertText = sym.Name
-			item.InsertTextFormat = 2
-			items = append(items, item)
+			// case symbols.KindConstant:
+			// 	item := protocol.CompletionItem{Label: sym.Name, Kind: symKind(sym.Kind), Detail: sym.Value, SortText: rk.key(sym, sym.Name)}
+			// 	item.InsertText = sym.Name
+			// 	item.InsertTextFormat = 2
+			// 	items = append(items, item)
 		}
 	}
 	slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
@@ -943,6 +856,57 @@ func (p *Provider) completeGlobal(prefix, source string, rk nameRanker, file *pa
 		return a.Label == b.Label && a.Kind == b.Kind
 	})
 	return items
+}
+
+func importedConstants(file *parser.FileNode, lsearch string) []parser.UseNode {
+	if file == nil {
+		return nil
+	}
+	var uses []parser.UseNode
+	for _, u := range file.Uses {
+		if u.Kind == "const" && strings.HasPrefix(strings.ToLower(u.Alias), lsearch) {
+			uses = append(uses, u)
+		}
+	}
+	return uses
+}
+
+// constantReach is how a bare constant name reaches a constant, in the order
+// PHP tries them: an import first, then the current namespace, then the
+// global namespace.
+type constantReach int
+
+const (
+	reachGlobal constantReach = iota
+	reachNamespace
+	reachImported
+)
+
+type constantSlot struct {
+	at    int
+	reach constantReach
+}
+
+func unqualifiedReach(fqn string, file *parser.FileNode) (constantReach, bool) {
+	ns := ""
+	if i := strings.LastIndexByte(fqn, '\\'); i >= 0 {
+		ns = fqn[:i]
+	}
+	switch {
+	case ns == "":
+		return reachGlobal, true
+	case file != nil && ns == file.Namespace:
+		return reachNamespace, true
+	}
+	return 0, false
+}
+
+func constantItem(sym *symbols.Symbol, label string, rk nameRanker) protocol.CompletionItem {
+	detail := sym.Type
+	if sym.Value != "" {
+		detail = sym.Value
+	}
+	return protocol.CompletionItem{Label: label, Kind: protocol.CompletionItemKindConstant, Detail: detail, SortText: rk.key(sym, label)}
 }
 
 func extractClassBefore(prefix, op string) string {

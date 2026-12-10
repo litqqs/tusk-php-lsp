@@ -1,6 +1,8 @@
 package graph
 
 import (
+	"slices"
+	"sort"
 	"testing"
 
 	"github.com/Tusk-PHP/lsp/internal/symbols"
@@ -313,5 +315,86 @@ func TestBuildReferences_Sorted(t *testing.T) {
 			t.Errorf("edges not sorted at index %d: (%q,%q,%q) after (%q,%q,%q)",
 				i, b.From, b.To, b.Kind, a.From, a.To, a.Kind)
 		}
+	}
+}
+
+func TestBuildReferences_NewEdgeBelongsToTheClassAroundIt(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.IndexFileWithSource("file:///t/adjacent.php", `<?php
+namespace App;
+namespace\helper();
+class A {
+    public function a() { return new F(); }
+}
+$outside = new H();
+class B { public function b() { return new G(); } }
+class F {}
+class G {}
+class H {}
+`, symbols.SourceProject)
+	g := BuildReferences(idx, Options{Deps: DepsFull})
+	for _, want := range [][2]string{{`App\A`, `App\F`}, {`App\B`, `App\G`}} {
+		if !findEdge(g, want[0], want[1], "new") {
+			t.Errorf("expected new edge %s → %s, not found in %v", want[0], want[1], g.Edges)
+		}
+	}
+	if findEdge(g, `App\A`, `App\G`, "new") || findEdge(g, `App\A`, `App\H`, "new") {
+		t.Errorf("an instantiation outside A was attributed to it: %v", g.Edges)
+	}
+}
+
+func TestBuildReferences_NewEdgeInGlobalNamespaceSkipsRelativeClassNames(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.IndexFileWithSource("file:///t/global.php", `<?php
+class Base {}
+class Child extends Base {
+    public function make() {
+        new self();
+        new static();
+        new parent();
+        return new Made();
+    }
+}
+class Made {}
+`, symbols.SourceProject)
+	g := BuildReferences(idx, Options{Deps: DepsFull})
+	if !findEdge(g, "Child", "Made", "new") {
+		t.Errorf("expected new edge Child → Made, not found in %v", g.Edges)
+	}
+	for _, e := range g.Edges {
+		if e.Kind == "new" && e.To != "Made" {
+			t.Errorf("self, static and parent must not become new edges, got %s → %s", e.From, e.To)
+		}
+	}
+}
+
+func TestBuildReferencesNewEdgeReadsQualifiedNames(t *testing.T) {
+	idx := symbols.NewIndex()
+	idx.IndexFileWithSource("file:///t/a.php", `<?php
+namespace App;
+
+class G {
+    public function make(): void {
+        new \App\Dep\D();
+        new Dep\E();
+        new self();
+        new static();
+        new class {};
+        $s = "new F";
+    }
+}
+`, symbols.SourceProject)
+	idx.IndexFileWithSource("file:///t/dep.php", "<?php\nnamespace App\\Dep;\nclass D {}\nclass E {}\n", symbols.SourceProject)
+	idx.IndexFileWithSource("file:///t/f.php", "<?php\nnamespace App;\nclass F {}\n", symbols.SourceProject)
+
+	var news []string
+	for _, e := range BuildReferences(idx, Options{Deps: DepsFull}).Edges {
+		if e.Kind == "new" {
+			news = append(news, e.From+" -> "+e.To)
+		}
+	}
+	sort.Strings(news)
+	if want := []string{`App\G -> App\Dep\D`, `App\G -> App\Dep\E`}; !slices.Equal(news, want) {
+		t.Errorf("new edges = %v, want %v", news, want)
 	}
 }
