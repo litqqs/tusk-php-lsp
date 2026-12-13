@@ -70,6 +70,10 @@ type Symbol struct {
 	Value      string
 	ValueType  string
 	IsVirtual  bool
+	// OwnClassOnly marks a virtual member that describes its own class only,
+	// as one a framework derives from an attribute (PHP doesn't inherit
+	// attributes): a subclass's collection isn't built with it.
+	OwnClassOnly bool
 	// IsConditional marks a class declared inside a block, such as a
 	// placeholder under `if (false)` or a polyfill under `if (!class_exists())`:
 	// its members may not be those of the class code runs with.
@@ -167,6 +171,7 @@ type Index struct {
 	callForwards         map[string][]string        // class FQN → types it forwards unknown calls to; see SetCallForwards
 	scopeConventions     map[string]ScopeConvention // builder class FQN → how it finds its model's scopes; see SetScopeConventions
 	templateMappings     map[string]TemplateMapping
+	collectionFactories  map[string]string // collection class FQN → its item class's factory method; see SetCollectionFactories
 	inheritanceMap       map[string]string
 	childrenMap          map[string][]string // lowercase parent FQN → direct subclass FQNs, the reverse of inheritanceMap
 	implementsMap        map[string][]string // class → interfaces it implements
@@ -780,6 +785,22 @@ func resolveNames(names []string, resolve func(string) string) []string {
 		out = append(out, resolve(name))
 	}
 	return out
+}
+
+// enumInterfaces is what an enum implements: the interfaces it declares,
+// and UnitEnum, and BackedEnum for a backed enum, which PHP has every enum
+// implement without declaring them.
+func enumInterfaces(declared []string, backed bool) []string {
+	implicit := []string{"UnitEnum"}
+	if backed {
+		implicit = append(implicit, "BackedEnum")
+	}
+	for _, iface := range implicit {
+		if !slices.ContainsFunc(declared, func(d string) bool { return EqualFold(d, iface) }) {
+			declared = append(declared, iface)
+		}
+	}
+	return declared
 }
 
 func (idx *Index) clearParentLocked(fqn string) {
@@ -1471,6 +1492,38 @@ func (idx *Index) AddVirtualMember(parentFQN string, member *Symbol) {
 	idx.addSymbol(member.URI, member)
 }
 
+// RemoveVirtualMember drops the virtual member fqn, one AddVirtualMember
+// added, so that an analysis run again can derive it afresh. It does nothing
+// when fqn isn't a virtual member.
+func (idx *Index) RemoveVirtualMember(fqn string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	sym := idx.symbols[fqn]
+	if sym == nil || !sym.IsVirtual || !sym.Kind.IsMember() {
+		return
+	}
+	idx.generation.Add(1)
+	if narrowsTypes(sym) {
+		key := FoldName(sym.Name)
+		if idx.narrowingNames[key] <= 1 {
+			delete(idx.narrowingNames, key)
+		} else {
+			idx.narrowingNames[key]--
+		}
+	}
+	delete(idx.symbols, fqn)
+	var byName keyedRemovals
+	byName.add(sym.Name, fqn)
+	byName.applyTo(idx.nameIndex)
+	if len(idx.nameIndex[sym.Name]) == 0 {
+		idx.sortedNames.remove(sym.Name)
+	}
+	idx.fileSymbols[sym.URI] = withoutSymbol(idx.fileSymbols[sym.URI], sym)
+	if parent := idx.symbols[sym.ParentFQN]; parent != nil {
+		parent.Children = withoutSymbol(parent.Children, sym)
+	}
+}
+
 func (idx *Index) RefineProperty(fqn, fallbackType string, readonly bool) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -1479,7 +1532,7 @@ func (idx *Index) RefineProperty(fqn, fallbackType string, readonly bool) bool {
 		return false
 	}
 	refined := *existing
-	if refined.Type == "" || refined.Type == "mixed" {
+	if refined.Type == "" || refined.Type == "mixed" || strings.HasPrefix(fallbackType, refined.Type+"<") {
 		refined.Type = fallbackType
 	}
 	refined.IsReadonly = refined.IsReadonly || readonly
@@ -1487,6 +1540,39 @@ func (idx *Index) RefineProperty(fqn, fallbackType string, readonly bool) bool {
 		idx.replaceSymbolLocked(existing, &refined)
 	}
 	return true
+}
+
+// SetPropertyType replaces the type of the property fqn.
+func (idx *Index) SetPropertyType(fqn, typ string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	existing := idx.symbols[fqn]
+	if existing == nil || existing.Kind != KindProperty || existing.Type == typ {
+		return
+	}
+	refined := *existing
+	refined.Type = typ
+	idx.replaceSymbolLocked(existing, &refined)
+}
+
+// RefineMethodReturnType sets the return type of the method fqn when it
+// declares none, or when returnType's class extends the one it declares.
+func (idx *Index) RefineMethodReturnType(fqn, returnType string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	existing := idx.symbols[fqn]
+	if existing == nil || existing.Kind != KindMethod {
+		return
+	}
+	if existing.ReturnType != "" {
+		class, _, _ := strings.Cut(returnType, "<")
+		if !idx.isDescendantOf(class, strings.TrimPrefix(existing.ReturnType, "\\"), map[string]bool{}) {
+			return
+		}
+	}
+	refined := *existing
+	refined.ReturnType = returnType
+	idx.replaceSymbolLocked(existing, &refined)
 }
 
 func (idx *Index) replaceSymbolLocked(old, replacement *Symbol) {

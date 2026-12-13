@@ -69,6 +69,7 @@ const (
 	doctrineORM              = `Doctrine\ORM`
 	doctrineMappingNamespace = doctrineORM + `\Mapping`
 	doctrineMapping          = doctrineMappingNamespace + `\`
+	doctrineCollection       = `Doctrine\Common\Collections\Collection`
 )
 
 var doctrineRelationKinds = []string{"OneToOne", "OneToMany", "ManyToOne", "ManyToMany"}
@@ -76,7 +77,6 @@ var doctrineRelationKinds = []string{"OneToOne", "OneToMany", "ManyToOne", "Many
 type doctrineEntity struct {
 	class      *parser.ClassNode
 	fqn        string
-	resolve    func(string) string
 	repository string
 }
 
@@ -94,13 +94,10 @@ func doctrineEntities(file *parser.FileNode) []doctrineEntity {
 	if file == nil {
 		return nil
 	}
-	resolve := func(name string) string {
-		return resolveWithUses(name, file.Namespace, file.Uses)
-	}
 	var entities []doctrineEntity
 	for i := range file.Classes {
 		cls := &file.Classes[i]
-		entity := doctrineEntity{class: cls, fqn: cls.FullName, resolve: resolve}
+		entity := doctrineEntity{class: cls, fqn: cls.FullName}
 		if attr := entity.attribute(cls.Attributes, "Entity"); attr != nil {
 			entity.repository = entity.classArgument(attr.Args, "repositoryClass", 0, parser.StringLiteral)
 		} else if args, ok := entity.annotation(cls.DocComment, "Entity"); ok {
@@ -115,7 +112,7 @@ func doctrineEntities(file *parser.FileNode) []doctrineEntity {
 
 func (e doctrineEntity) attribute(attrs []parser.AttributeDef, kind string) *parser.AttributeDef {
 	for i := range attrs {
-		if strings.EqualFold(e.resolve(attrs[i].Name), doctrineMapping+kind) {
+		if strings.EqualFold(e.class.Namespace.ResolveClassName(attrs[i].Name), doctrineMapping+kind) {
 			return &attrs[i]
 		}
 	}
@@ -125,14 +122,14 @@ func (e doctrineEntity) attribute(attrs []parser.AttributeDef, kind string) *par
 func (e doctrineEntity) annotation(doc, kind string) (parser.AttributeArgs, bool) {
 	return findDocAnnotation(doc, func(name string) bool {
 		short := name[strings.LastIndexByte(name, '\\')+1:]
-		return strings.EqualFold(short, kind) && strings.EqualFold(e.resolve(name), doctrineMapping+kind)
+		return strings.EqualFold(short, kind) && strings.EqualFold(e.class.Namespace.ResolveClassName(name), doctrineMapping+kind)
 	})
 }
 
 func (e doctrineEntity) classArgument(args parser.AttributeArgs, name string, position int, unquote func(string) (string, bool)) string {
 	value, _ := args.Get(name, position)
 	if class, ok := strings.CutSuffix(value, "::class"); ok {
-		return e.resolve(class)
+		return e.class.Namespace.ResolveClassName(class)
 	}
 	class, ok := unquote(value)
 	if !ok || class == "" {
@@ -216,7 +213,7 @@ func analyzeDoctrineSource(index *symbols.Index, rootPath, uri, source string) {
 			continue
 		}
 		if !analyzeDoctrineAttributes(index, sym, entity) {
-			analyzeDoctrineXML(index, sym, rootPath, entity.fqn, entity.class, entity.resolve)
+			analyzeDoctrineXML(index, sym, rootPath, entity.fqn, entity.class)
 		}
 		if repoFQN := entity.repository; repoFQN != "" {
 			injectRepositoryMagicMethods(index, repoFQN, entity.fqn, sym)
@@ -265,9 +262,16 @@ func typeDoctrineRelation(index *symbols.Index, entitySym *symbols.Symbol, relat
 	case doctrineSingularRelations[relation.kind] && relation.target != "":
 		propType = "?" + relation.target
 	case doctrinePluralRelations[relation.kind]:
-		propType = "Doctrine\\Common\\Collections\\Collection"
+		propType = doctrineToManyType(relation.target)
 	}
 	index.RefineProperty(entitySym.FQN+"::"+relation.name, propType, false)
+}
+
+func doctrineToManyType(target string) string {
+	if target == "" {
+		return doctrineCollection
+	}
+	return doctrineCollection + "<int, " + target + ">"
 }
 
 // injectRepositoryMagicMethods injects findBy*, findOneBy*, countBy* methods
@@ -358,7 +362,7 @@ func injectRepositoryMagicMethods(index *symbols.Index, repoFQN, entityFQN strin
 // --- XML Mapping Fallback ---
 
 // analyzeDoctrineXML looks for XML mapping files in config/doctrine/ and parses them.
-func analyzeDoctrineXML(index *symbols.Index, entitySym *symbols.Symbol, rootPath, entityFQN string, cls *parser.ClassNode, resolve func(string) string) {
+func analyzeDoctrineXML(index *symbols.Index, entitySym *symbols.Symbol, rootPath, entityFQN string, cls *parser.ClassNode) {
 	if rootPath == "" {
 		return
 	}
@@ -379,7 +383,7 @@ func analyzeDoctrineXML(index *symbols.Index, entitySym *symbols.Symbol, rootPat
 				continue
 			}
 			xmlPath := filepath.Join(dir, entry.Name())
-			parseDoctrineXMLMapping(index, entitySym, entityFQN, xmlPath, resolve)
+			parseDoctrineXMLMapping(index, entitySym, entityFQN, xmlPath, cls.Namespace.ResolveClassName)
 		}
 	}
 }
@@ -429,99 +433,52 @@ func parseDoctrineXMLMapping(index *symbols.Index, entitySym *symbols.Symbol, en
 	}
 
 	entity := mapping.Entity
-
-	// Process ID fields
 	for _, field := range entity.Id {
-		phpType := "mixed"
-		if t, ok := doctrineTypeMap[field.Type]; ok {
-			phpType = t
-		}
-		propName := "$" + field.Name
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       phpType,
-			IsVirtual:  true,
-			IsReadonly: true,
-			DocComment: "Doctrine ID column",
-		})
+		mapDoctrineXMLProperty(index, entitySym, field.Name, doctrineXMLFieldType(field), "Doctrine ID column", true)
 	}
-
-	// Process regular fields
 	for _, field := range entity.Fields {
-		phpType := "mixed"
-		if t, ok := doctrineTypeMap[field.Type]; ok {
-			phpType = t
-		}
-		propName := "$" + field.Name
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       phpType,
-			IsVirtual:  true,
-			DocComment: "Doctrine column",
-		})
+		mapDoctrineXMLProperty(index, entitySym, field.Name, doctrineXMLFieldType(field), "Doctrine column", false)
 	}
-
-	// Process relations
+	// A to-one relation without a target-entity says nothing of its type.
 	for _, rel := range entity.OneToOne {
-		target := resolve(rel.TargetEntity)
-		propName := "$" + rel.Field
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       "?" + target,
-			IsVirtual:  true,
-			DocComment: "OneToOne relation",
-		})
+		if rel.TargetEntity != "" {
+			mapDoctrineXMLProperty(index, entitySym, rel.Field, "?"+resolve(rel.TargetEntity), "OneToOne relation", false)
+		}
 	}
 	for _, rel := range entity.ManyToOne {
-		target := resolve(rel.TargetEntity)
-		propName := "$" + rel.Field
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       "?" + target,
-			IsVirtual:  true,
-			DocComment: "ManyToOne relation",
-		})
+		if rel.TargetEntity != "" {
+			mapDoctrineXMLProperty(index, entitySym, rel.Field, "?"+resolve(rel.TargetEntity), "ManyToOne relation", false)
+		}
 	}
 	for _, rel := range entity.OneToMany {
-		propName := "$" + rel.Field
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       "Doctrine\\Common\\Collections\\Collection",
-			IsVirtual:  true,
-			DocComment: "OneToMany relation",
-		})
+		mapDoctrineXMLProperty(index, entitySym, rel.Field, doctrineToManyType(resolve(rel.TargetEntity)), "OneToMany relation", false)
 	}
 	for _, rel := range entity.ManyToMany {
-		propName := "$" + rel.Field
-		index.AddVirtualMember(entityFQN, &symbols.Symbol{
-			Name:       propName,
-			FQN:        entityFQN + "::" + propName,
-			Kind:       symbols.KindProperty,
-			URI:        entitySym.URI,
-			Visibility: "private",
-			Type:       "Doctrine\\Common\\Collections\\Collection",
-			IsVirtual:  true,
-			DocComment: "ManyToMany relation",
-		})
+		mapDoctrineXMLProperty(index, entitySym, rel.Field, doctrineToManyType(resolve(rel.TargetEntity)), "ManyToMany relation", false)
 	}
+}
+
+func doctrineXMLFieldType(field doctrineFieldXML) string {
+	if phpType, ok := doctrineTypeMap[field.Type]; ok {
+		return phpType
+	}
+	return "mixed"
+}
+
+func mapDoctrineXMLProperty(index *symbols.Index, entitySym *symbols.Symbol, field, phpType, doc string, readonly bool) {
+	propName := "$" + field
+	if index.RefineProperty(entitySym.FQN+"::"+propName, phpType, readonly) {
+		return
+	}
+	index.AddVirtualMember(entitySym.FQN, &symbols.Symbol{
+		Name:       propName,
+		FQN:        entitySym.FQN + "::" + propName,
+		Kind:       symbols.KindProperty,
+		URI:        entitySym.URI,
+		Visibility: "private",
+		Type:       phpType,
+		IsVirtual:  true,
+		IsReadonly: readonly,
+		DocComment: doc,
+	})
 }

@@ -67,6 +67,7 @@ type Bootstrapped struct {
 	modelMu          sync.RWMutex
 	modelsAnalyzed   bool
 	migrationColumns map[string]map[string]*models.MigrationColumn
+	castDependents   castDependents
 }
 
 func New(opts Options) *Bootstrapped {
@@ -93,6 +94,7 @@ func New(opts Options) *Bootstrapped {
 	if opts.Framework == "laravel" {
 		index.SetCallForwards(frameworklaravel.CallForwards())
 		index.SetScopeConventions(frameworklaravel.ScopeConventions())
+		index.SetCollectionFactories(frameworklaravel.CollectionFactories())
 		routeIndex = frameworklaravel.NewRouteIndex(opts.RootPath, index.GrammarOf)
 		viewData = frameworklaravel.NewViewData(opts.RootPath)
 		aliases = frameworklaravel.NewAliases(opts.RootPath, index.GrammarOf)
@@ -155,7 +157,9 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ws.Container.Analyze()
+	if err := ws.Container.Analyze(); err != nil {
+		ws.logf("container: %v", err)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -411,7 +415,7 @@ func (ws *Bootstrapped) AnalyzeModelClasses() {
 	}
 	switch ws.Framework {
 	case "laravel":
-		models.AnalyzeEloquentModels(ws.Index, ws.RootPath)
+		ws.castDependents.replaceAll(models.AnalyzeEloquentModels(ws.Index, ws.RootPath))
 	case "symfony":
 		models.AnalyzeDoctrineEntities(ws.Index, ws.RootPath)
 	}
@@ -471,7 +475,7 @@ func (ws *Bootstrapped) AnalyzeModelFile(uri, source string) {
 	if !analyzed {
 		return
 	}
-	models.AnalyzeModelFile(ws.Index, ws.RootPath, ws.Framework, uri, source, schema, migrationColumns)
+	ws.castDependents.set(uri, models.AnalyzeModelFile(ws.Index, ws.RootPath, ws.Framework, uri, source, schema, migrationColumns))
 }
 
 // SchemaIsLive reports whether the database columns given to models were
