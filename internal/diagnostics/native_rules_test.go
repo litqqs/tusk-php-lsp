@@ -9,7 +9,16 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/rule"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
+
+type stubAuthNames struct{}
+
+func (stubAuthNames) AuthName(*parser.FileNode, ast.CallArg) (frameworklaravel.AuthName, bool) {
+	return frameworklaravel.AuthName{}, false
+}
+
+func (stubAuthNames) ModelClass(*parser.FileNode, ast.Expr) string { return "" }
 
 func TestEveryRuleCodeIsEmittedByARule(t *testing.T) {
 	rules := NativeRules(NativeRulesOptions{
@@ -17,6 +26,9 @@ func TestEveryRuleCodeIsEmittedByARule(t *testing.T) {
 		BuiltinUnavailableRule: &checks.BuiltinUnavailableRule{},
 		BuilderModelResolver:   func(*parser.FileNode, ast.Expr) frameworklaravel.QueriedModel { return frameworklaravel.QueriedModel{} },
 		BuilderMemberChecker:   &stubMemberChecker{},
+		ValidationRules:        frameworklaravel.NewValidationRules(symbols.NewIndex(), nil, nil, func(string) string { return "" }),
+		Authorization:          frameworklaravel.NewAuthorization("", symbols.NewIndex(), nil),
+		AuthNames:              stubAuthNames{},
 	}, &checks.Shared{})
 	emitted := map[rule.Code]bool{}
 	for _, r := range rules {
@@ -43,6 +55,7 @@ func TestEveryRuleAcceptsAFileThatDidNotParse(t *testing.T) {
 		BuiltinUnavailableRule: &checks.BuiltinUnavailableRule{PHPVersion: "8.4"},
 		BuilderModelResolver:   func(*parser.FileNode, ast.Expr) frameworklaravel.QueriedModel { return frameworklaravel.QueriedModel{} },
 		BuilderMemberChecker:   &stubMemberChecker{},
+		ValidationRules:        frameworklaravel.NewValidationRules(symbols.NewIndex(), nil, nil, func(string) string { return "" }),
 	}, &checks.Shared{})
 	for _, r := range rules {
 		if got := r.Check(nil, "<?php $a?->b; missing();", nil); len(got) != 0 {

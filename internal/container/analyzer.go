@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
@@ -38,6 +39,14 @@ type ContainerAnalyzer struct {
 	index          *symbols.Index
 	rootPath       string
 	framework      string
+
+	// magentoDI is what a Magento project's di.xml files say (magento.go).
+	magentoMu sync.Mutex
+	magentoDI atomic.Pointer[frameworkmagento.DIConfig]
+
+	// bundleDirs are the configuration folders of a Symfony app's bundles
+	// (symfony_bundles.go), found on each Analyze.
+	bundleDirs atomic.Pointer[[]bundleDir]
 }
 
 func NewContainerAnalyzer(index *symbols.Index, rootPath, framework string) *ContainerAnalyzer {
@@ -644,6 +653,12 @@ func yamlServiceReference(value string) (string, bool) {
 
 func normalizeYAMLScalar(s string) string {
 	s = strings.TrimSpace(s)
+	if len(s) > 0 && (s[0] == '\'' || s[0] == '"') {
+		if decoded, ok := decodeYAMLQuotedScalar(s); ok {
+			return decoded
+		}
+	}
+	// Keep the best-effort value while a quoted scalar is incomplete or invalid.
 	if idx := strings.Index(s, " #"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
 	}

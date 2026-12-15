@@ -52,7 +52,8 @@ internal/
 ├── framework/laravel/           Routes, views and view data, translations, components, registrations
 │   └── blade/                   Blade templates as virtual PHP
 ├── framework/symfony/           Routes, translations, console commands
-├── framework/magento/           Classes Magento generates at build time
+├── framework/magento/           Classes Magento generates at build time; what di.xml prefers and wires
+├── framework/wordpress/         Whether a root is a WordPress site, plugin or theme; the globals core sets up; WP-CLI stubs
 ├── workspace/                   Builds the index for a root: files, Composer dependencies, framework analysis
 │
 ├── completion/ hover/        5. Features
@@ -203,7 +204,7 @@ Every feature goes through these, so completion, hover, definition, references, 
 
 Three sources, kept apart:
 
-1. **Native rules** (`checks`, run by `diagnostics`): unknown classes, functions and members, undefined and unused variables, unused imports and private members, argument counts, deprecations, unavailable builtins for the project's PHP version, invalid overrides, unreachable code, redundant types and nullsafe operators, unknown Eloquent columns and relations, and more. `checks` has no LSP types, so the same rules serve `tusk-php check` and MCP. Every rule, its default severity and how to change it are in [docs/diagnostics.md](docs/diagnostics.md).
+1. **Native rules** (`checks`, run by `diagnostics`): unknown classes, functions and members, undefined and unused variables, unused imports and private members, argument counts, deprecations, unavailable builtins for the project's PHP version, invalid overrides, unreachable code, redundant types and nullsafe operators, unknown Eloquent columns and relations, and more. `checks` has no LSP types, so the same rules serve `tusk-php check` and MCP. Every rule, its default severity and an example are in [docs/checks.md](docs/checks.md); how to change them is in [docs/diagnostics.md](docs/diagnostics.md).
    - Cheap rules run after the 200 ms pause on the edited file only.
    - Heavier, type-aware rules run on save (`AnalyzeOnSave`); `tusk-php check` and MCP run both tiers.
 2. **PHPStan**, on save, when the project has it: its JSON output, with ranges narrowed to the identifier each message names.
@@ -217,13 +218,14 @@ The engine stays in this module. Moving it into a module or repository of its ow
 
 ## Project context
 
-- **`config`** merges `.tusk-php.json` with the client's `initializationOptions` and detects the framework (`artisan`, `bin/console`, `bin/magento`, or `composer.json`). Every option is in [docs/configuration.md](docs/configuration.md).
+- **`config`** merges `.tusk-php.json` with the client's `initializationOptions` and detects the framework (`artisan`, `bin/console`, `bin/magento`, WordPress's own files or a plugin or theme header, or `composer.json`). Every option is in [docs/configuration.md](docs/configuration.md).
 - **`composer`** reads `composer.json`, `composer.lock` and `vendor/composer/installed.json`: autoload entries, the PHP version and extensions for the builtin profile, suggested packages, and Laravel/Symfony package discovery. `cardhover`, `lockfile` and `manifest` power hover and definition inside `composer.json`.
-- **`container`**: Laravel service providers (`bind`, `singleton`, …) and framework bindings; Symfony `services.yaml`, PHP config and `#[Autowire]`.
+- **`container`**: Laravel service providers (`bind`, `singleton`, …) and framework bindings; Symfony `services.yaml`, PHP config and `#[Autowire]`, and the service config of the bundles `config/bundles.php` enables (found from their classes in the index, read below the app's own config and only in the environments each bundle is enabled in).
 - **`models`**: Eloquent attributes, casts, relations, scopes and accessors; Doctrine entities; table columns from migrations (read from tokens) or, when configured, the live database; IDE helper files.
 - **`framework/laravel`**: routes, views and the data each view receives, translations, Blade components and provider registrations (directives, components, view namespaces), and call forwarding for facades and models.
 - **`framework/symfony`**: routes, translations and console commands.
-- **`framework/magento`**: generated classes (`*Factory`, `*\Proxy`, `*\Interceptor`, `*SearchResults`, `*ExtensionInterface`, `*Extension`), built from their source class on demand.
+- **`framework/magento`**: generated classes (`*Factory`, `*\Proxy`, `*\Interceptor`, `*SearchResults`, `*ExtensionInterface`, `*Extension`), built from their source class on demand; and the project's `di.xml` files (`app/etc`, and every module's global and area `etc/di.xml`), which the container reads after indexing and again when one changes: a `<preference>` answers a member an interface doesn't declare from the class preferred for it, and every place `di.xml` names a class (a preference, `<type>`, `<plugin>`, virtual type or object argument) is among that class's references.
+- **`framework/wordpress`**: whether a root is WordPress: a site, a plugin or theme opened on its own (its header, read as WordPress reads it), or a project requiring a WordPress package; and the types of the globals core sets up (`$wpdb`, `$wp_query`, `$post`, …), which `global $wpdb;` takes; and WP-CLI's API, embedded from `php-stubs/wp-cli-stubs` and indexed as built-in declarations in a WordPress workspace, so a WP-CLI the project installs wins over it.
 - **`coverage`**: reads coverage reports from PHPUnit and Pest (it never runs tests) for hover, the editor's coverage view and MCP.
 
 ## Concurrency

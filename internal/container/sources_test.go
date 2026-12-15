@@ -62,6 +62,70 @@ func concreteOf(ca *ContainerAnalyzer, abstract string) string {
 	return ""
 }
 
+func TestSymfonyServicesYAMLDecodesQuotedScalars(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFile(t, root, "config/services.yaml", `services:
+    "app.\u006dailer":
+        class: "App\\Mailer" # default mailer
+        tags:
+            - 'mailer''s transport'
+            - "smtp \"default\" # primary"
+    app.contact:
+        alias: "app.\x6dailer"
+    app.unicode:
+        class: "App\x5cCaf\xe9\U00000053ervice"
+    app.literal:
+        class: 'App\PlainMailer'
+`)
+	ca := NewContainerAnalyzer(symbols.NewIndex(), root, "symfony")
+	if err := ca.Analyze(); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"app.mailer": `App\Mailer`, "app.unicode": `App\CaféService`, "app.literal": `App\PlainMailer`} {
+		if got := concreteOf(ca, id); got != want {
+			t.Errorf("%s = %q, want %q", id, got, want)
+		}
+	}
+	if b := ca.ResolveDependency("app.contact"); b == nil || b.Concrete != `App\Mailer` {
+		t.Errorf("contact resolves to %+v, want App\\Mailer", b)
+	}
+	b := ca.LookupBinding("app.mailer")
+	if b == nil {
+		t.Fatal("missing app.mailer binding")
+	}
+	want := []string{"mailer's transport", `smtp "default" # primary`}
+	if !slices.Equal(b.Tags, want) {
+		t.Errorf("mailer tags = %q, want %q", b.Tags, want)
+	}
+}
+
+func TestNormalizeYAMLScalarDecodesYAMLEscapes(t *testing.T) {
+	for input, want := range map[string]string{
+		`"a\ b\/c\_d"`: "a b/c\u00a0d",
+		`"\0\e\N\L\P"`: "\x00\x1b\u0085\u2028\u2029",
+		`'a\ b\/c\_d'`: `a\ b\/c\_d`,
+	} {
+		if got := normalizeYAMLScalar(input); got != want {
+			t.Errorf("normalizeYAMLScalar(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+// An editor may see a service name halfway through an edit. Keep the
+// best-effort value instead of returning a partially decoded prefix.
+func TestNormalizeYAMLScalarFallsBackForInvalidQuotes(t *testing.T) {
+	for input, want := range map[string]string{
+		`"app.\u006dailer`:   `app.\u006dailer`,
+		`"app.\q" # service`: `app.\q`,
+		`"app.\`:             `app.\`,
+		`"app" suffix`:       `app" suffix`,
+	} {
+		if got := normalizeYAMLScalar(input); got != want {
+			t.Errorf("normalizeYAMLScalar(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
 func TestUpdateIgnoresFilesTheBindingsAreNotReadFrom(t *testing.T) {
 	root := t.TempDir()
 	writeProjectFile(t, root, "app/Providers/AppServiceProvider.php", laravelProvider("AppServiceProvider", "payments", `App\Stripe`))

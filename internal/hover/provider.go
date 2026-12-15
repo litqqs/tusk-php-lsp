@@ -9,6 +9,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
 	"github.com/Tusk-PHP/lsp/internal/coverage"
+	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
@@ -25,8 +26,11 @@ type Provider struct {
 	engine        *resolve.Engine
 	framework     string
 	arrayResolver *models.FrameworkArrayResolver
+	envKeys       *frameworklaravel.EnvKeys
+	authorization *frameworklaravel.Authorization
 	cfg           atomic.Pointer[config.Config]
 	coverage      *coverage.Store
+	validation    *frameworklaravel.ValidationRules
 }
 
 func NewProvider(index *symbols.Index, ca *container.ContainerAnalyzer, framework string) *Provider {
@@ -43,6 +47,16 @@ func (p *Provider) SetArrayResolver(resolver *models.FrameworkArrayResolver) {
 	p.arrayResolver = resolver
 }
 
+func (p *Provider) SetEnvKeys(keys *frameworklaravel.EnvKeys) {
+	p.envKeys = keys
+}
+
+// SetLaravelAuthorization sets the Gate abilities and middleware names hover
+// describes in the arguments that take them.
+func (p *Provider) SetLaravelAuthorization(authorization *frameworklaravel.Authorization) {
+	p.authorization = authorization
+}
+
 // SetConfig stores the server config so hover can read live settings (e.g.
 // PHPManualLocale) at request time rather than at construction time, which
 // allows config reloads to take effect without rebuilding the provider.
@@ -50,10 +64,33 @@ func (p *Provider) SetConfig(cfg *config.Config) {
 	p.cfg.Store(cfg)
 }
 
+// envKeyHover describes the env key under the cursor at pos, over the key's
+// text, or is nil when the cursor isn't on one.
+func (p *Provider) envKeyHover(ctx *sourcectx.CursorContext, pos protocol.Position) *protocol.Hover {
+	if p.framework != "laravel" || p.envKeys == nil {
+		return nil
+	}
+	arg, ok := ctx.CallArg()
+	if !ok {
+		return nil
+	}
+	env, ok := frameworklaravel.EnvKeyArg(arg, p.index, ctx.File)
+	if !ok {
+		return nil
+	}
+	start := protocol.Position{Line: pos.Line, Character: pos.Character - len(env.Partial)}
+	key := protocol.Range{Start: start, End: protocol.Position{Line: pos.Line, Character: start.Character + len(env.Key)}}
+	return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.envKeys.Hover(env.Key)}, Range: &key}
+}
+
 func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol.Hover {
-	ctx := sourcectx.Analyze(p.index, uri, source, pos)
+	doc := sourcectx.IndexedDocument(p.index, uri, source)
+	ctx := doc.At(pos)
 	if ctx == nil {
 		return nil
+	}
+	if h := p.envKeyHover(ctx, pos); h != nil {
+		return h
 	}
 	r := p.engine.Resolver()
 	lines := r.Lines(source)
@@ -64,10 +101,23 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	if base, path, key, ok := arrayKeyAt(ctx); ok {
 		return p.hoverArrayKey(r, file, base, path, key)
 	}
+	if p.framework == "laravel" && p.authorization != nil {
+		if arg, ok := ctx.CallArg(); ok && arg.Value == ast.ArgString {
+			if name, ok := frameworklaravel.AuthNameArg(r, p.index, file, arg); ok {
+				return p.hoverAuthName(r, file, name)
+			}
+		}
+	}
 
 	// Check for config key hover: config('database.connections.mysql')
 	if hover := p.hoverConfigKey(line, pos.Character); hover != nil {
 		return hover
+	}
+
+	if class, method := ctx.ScopeMethod(); ctx.InString && p.validation.MayHoldRules(doc.Tokens(), source, class, method) {
+		if hover := p.hoverValidationRule(source, pos, file); hover != nil {
+			return hover
+		}
 	}
 
 	if isInStringLiteral(line, pos.Character) {

@@ -17,6 +17,7 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
+	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
@@ -40,8 +41,17 @@ type Bootstrapped struct {
 	Index      *symbols.Index
 	Container  *container.ContainerAnalyzer
 	RouteIndex *frameworklaravel.RouteIndex
+	// Authorization holds a Laravel app's Gate abilities and middleware
+	// names; nil for other frameworks.
+	Authorization *frameworklaravel.Authorization
 	// ViewData indexes the data a Laravel app passes to its views.
 	ViewData *frameworklaravel.ViewData
+	// ValidationExtensions are the custom validation rules a Laravel app's
+	// files and packages register.
+	ValidationExtensions *frameworklaravel.ValidationExtensions
+	// ValidationHelpers are the project's methods that supply validation
+	// rules to a rules position elsewhere.
+	ValidationHelpers *frameworklaravel.ValidationHelpers
 	// Aliases are the Laravel class aliases (facades by short name), read
 	// with the Composer dependencies.
 	Aliases       *frameworklaravel.Aliases
@@ -52,6 +62,13 @@ type Bootstrapped struct {
 	SymfonyCommands *frameworksymfony.CommandIndex
 	SchemaCache     *models.SchemaCache
 	Schema          *models.Schema
+	// Views, Translations, ArrayKeys and EnvKeys read what a Laravel app
+	// names outside its classes: views, translation keys, config files and
+	// dotenv keys. Refresh forgets what they read when it changes.
+	Views        *frameworklaravel.Views
+	Translations *frameworklaravel.TranslationResolver
+	ArrayKeys    *models.FrameworkArrayResolver
+	EnvKeys      *frameworklaravel.EnvKeys
 
 	profileMu sync.Mutex
 	profile   atomic.Pointer[symbols.BuiltinProfile]
@@ -83,10 +100,16 @@ func New(opts Options) *Bootstrapped {
 	if opts.Framework == "magento" {
 		index.SetClassGenerator(frameworkmagento.GeneratedClasses{})
 	}
+	if opts.Framework == "wordpress" {
+		index.IndexFileWithSource(frameworkwordpress.WPCLIStubsURI, frameworkwordpress.WPCLIStubs, symbols.SourceBuiltin)
+	}
 
 	var routeIndex *frameworklaravel.RouteIndex
+	var authorization *frameworklaravel.Authorization
 	var aliases *frameworklaravel.Aliases
 	var viewData *frameworklaravel.ViewData
+	var validationExtensions *frameworklaravel.ValidationExtensions
+	var validationHelpers *frameworklaravel.ValidationHelpers
 	var commands *frameworksymfony.CommandIndex
 	if opts.Framework == "symfony" {
 		commands = frameworksymfony.NewCommandIndex(index.GrammarOf)
@@ -96,23 +119,33 @@ func New(opts Options) *Bootstrapped {
 		index.SetScopeConventions(frameworklaravel.ScopeConventions())
 		index.SetCollectionFactories(frameworklaravel.CollectionFactories())
 		routeIndex = frameworklaravel.NewRouteIndex(opts.RootPath, index.GrammarOf)
+		authorization = frameworklaravel.NewAuthorization(opts.RootPath, index, index.GrammarOf)
 		viewData = frameworklaravel.NewViewData(opts.RootPath)
+		validationExtensions = frameworklaravel.NewValidationExtensions(index.GrammarOf)
+		validationHelpers = frameworklaravel.NewValidationHelpers(index.GrammarOf)
 		aliases = frameworklaravel.NewAliases(opts.RootPath, index.GrammarOf)
 		index.SetClassGenerator(aliases)
 	}
 
 	ws := &Bootstrapped{
-		RootPath:        opts.RootPath,
-		Framework:       opts.Framework,
-		Logger:          opts.Logger,
-		Index:           index,
-		Container:       container.NewContainerAnalyzer(index, opts.RootPath, opts.Framework),
-		RouteIndex:      routeIndex,
-		ViewData:        viewData,
-		Aliases:         aliases,
-		SymfonyCommands: commands,
-		SchemaCache:     models.NewSchemaCache(),
-		projectFiles:    newProjectFiles(cfg.MaxIndexFiles),
+		RootPath:             opts.RootPath,
+		Framework:            opts.Framework,
+		Logger:               opts.Logger,
+		Index:                index,
+		Container:            container.NewContainerAnalyzer(index, opts.RootPath, opts.Framework),
+		RouteIndex:           routeIndex,
+		Authorization:        authorization,
+		ValidationExtensions: validationExtensions,
+		ViewData:             viewData,
+		ValidationHelpers:    validationHelpers,
+		Aliases:              aliases,
+		SymfonyCommands:      commands,
+		SchemaCache:          models.NewSchemaCache(),
+		Views:                frameworklaravel.NewViews(opts.RootPath),
+		Translations:         frameworklaravel.NewTranslationResolver(opts.RootPath),
+		ArrayKeys:            models.NewFrameworkArrayResolver(index, opts.RootPath, opts.Framework),
+		EnvKeys:              frameworklaravel.NewEnvKeys(opts.RootPath),
+		projectFiles:         newProjectFiles(cfg.MaxIndexFiles),
 	}
 	ws.current.Store(newSettings(cfg))
 	profile := opts.BuiltinProfile
@@ -166,6 +199,7 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	if err := ws.ScanRoutes(); err != nil {
 		return err
 	}
+	ws.ScanAuthorization()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -255,10 +289,13 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 		if content, err := textpos.ReadText(path); err == nil {
 			ws.Index.IndexFileWithSource(symbols.PathToURI(path), content, symbols.SourceProject)
 			ws.ViewData.IndexFile(symbols.PathToURI(path), content)
+			ws.ValidationExtensions.IndexFile(symbols.PathToURI(path), content)
+			ws.ValidationHelpers.IndexFile(symbols.PathToURI(path), content)
 		}
 		return nil
 	}
 	_ = filepath.Walk(ws.RootPath, fn)
+	ws.ValidationExtensions.SetTruncated(truncated)
 	if truncated {
 		ws.logf("%s", MaxIndexFilesWarning(current.config.MaxIndexFiles))
 	}
@@ -304,9 +341,27 @@ func (ws *Bootstrapped) WalkSources(dir string, visit func(path string, info fs.
 }
 
 func walkSources(root, dir string, exclude excludeRules, visit func(path string, info fs.FileInfo) error) {
-	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+	// filepath.Walk doesn't follow a symbolic link it starts at, so a root
+	// opened through one would hold no files. Such a root is walked through
+	// to its directory, and the paths it reports keep the link, as the
+	// editor and the command line name them. Only the root is: a linked
+	// directory inside it stays unfollowed, as it is mid-walk, so a walk
+	// never leaves the project through one.
+	start := dir
+	if dir == root {
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, err := filepath.EvalSymlinks(dir); err == nil {
+				start = target
+			}
+		}
+	}
+	_ = filepath.Walk(start, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
+		}
+		if start != dir {
+			// Every path the walk reports starts with start.
+			path = dir + path[len(start):]
 		}
 		if info.IsDir() {
 			if exclude.excludesDir(root, path) {
@@ -350,6 +405,7 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 			return
 		}
 		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
+		ws.ValidationExtensions.IndexFile(uri, content)
 		vendorFiles[uri] = struct{}{}
 	}
 	for _, entry := range ws.autoload() {
@@ -359,7 +415,10 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 		case entry.IsFile && editorOwns(entry.Path):
 		case entry.IsFile:
 			if content, err := textpos.ReadText(entry.Path); err == nil {
-				ws.Index.IndexFileWithSource(symbols.PathToURI(entry.Path), content, symbols.SourceProject)
+				uri := symbols.PathToURI(entry.Path)
+				ws.Index.IndexFileWithSource(uri, content, symbols.SourceProject)
+				ws.ValidationExtensions.IndexFile(uri, content)
+				ws.ValidationHelpers.IndexFile(uri, content)
 			}
 		case entry.IsVendor:
 			_ = filepath.WalkDir(entry.Path, func(path string, d fs.DirEntry, err error) error {
@@ -371,7 +430,13 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 		}
 	}
 	removed := ws.Index.RemoveVendorFilesExcept(vendorFiles)
-	ws.vendorFiles.Store(&vendorFiles)
+	if previous := ws.vendorFiles.Swap(&vendorFiles); previous != nil {
+		for uri := range *previous {
+			if _, kept := vendorFiles[uri]; !kept {
+				ws.ValidationExtensions.IndexFile(uri, "")
+			}
+		}
+	}
 
 	ws.logf("Indexed %d vendor PHP files from Composer dependencies, removed %d that are no longer installed", len(vendorFiles), removed)
 	return len(vendorFiles)
@@ -387,6 +452,22 @@ func (ws *Bootstrapped) IsVendorFile(uri string) bool {
 	}
 	_, vendor := (*files)[uri]
 	return vendor
+}
+
+// ScanAuthorization reads a Laravel app's Gate abilities and middleware
+// names.
+func (ws *Bootstrapped) ScanAuthorization() {
+	if ws == nil || ws.Authorization == nil {
+		return
+	}
+	var files []string
+	ws.WalkSources(ws.RootPath, func(path string, _ fs.FileInfo) error {
+		if IsPHPSource(path) && !IsBlade(path) {
+			files = append(files, path)
+		}
+		return nil
+	})
+	ws.Authorization.ScanWorkspace(ws.autoload(), files)
 }
 
 func (ws *Bootstrapped) ScanRoutes() error {

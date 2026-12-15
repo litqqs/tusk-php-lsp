@@ -33,6 +33,19 @@ type Engine struct {
 	// source call's offsets are in. ok is false when it isn't such a call; an
 	// empty type with ok set is one that gives a value rather than an object.
 	ContainerCall func(r *Resolver, src string, file *parser.FileNode, call ast.Expr) (rt ResolvedType, ok bool)
+	// Preferences, when set, gives the classes the project's container
+	// hands out for an interface, the most likely first, such as a Magento
+	// di.xml <preference>. A member the interface doesn't declare is looked
+	// up on them: code written against RequestInterface calls isAjax(),
+	// which only the preferred Request\Http has.
+	Preferences func(fqn string) []string
+
+	// GlobalType, when set, gives the PHPDoc type of a global variable the
+	// project's framework sets up, such as WordPress's `$wpdb`, by its name
+	// with the `$`; "" when it sets up no such global. Names in it are
+	// fully qualified. It types a variable a `global` statement brings in,
+	// while nothing has assigned to it since.
+	GlobalType func(name string) string
 
 	// files holds the recently used files' lines, scopes and remembered
 	// answers, since one request asks about many variables of a file.
@@ -292,6 +305,28 @@ func namedExactly(m *symbols.Symbol, name string) bool {
 }
 
 func (r *Resolver) FindAccessedMember(classFQN, memberName string, access MemberAccess) *symbols.Symbol {
+	if m := r.findAccessedMemberOf(classFQN, memberName, access); m != nil || r.Preferences == nil {
+		return m
+	}
+	return r.preferredMember(classFQN, memberName, access)
+}
+
+// preferredMember looks a member an interface doesn't declare up on the
+// classes preferred for it. Only an interface: a class's own members are
+// what its value has, whatever subclass the container would give.
+func (r *Resolver) preferredMember(classFQN, memberName string, access MemberAccess) *symbols.Symbol {
+	if sym := r.Index.Lookup(classFQN); sym == nil || sym.Kind != symbols.KindInterface {
+		return nil
+	}
+	for _, class := range r.Preferences(classFQN) {
+		if m := r.findAccessedMemberOf(class, memberName, access); m != nil {
+			return m
+		}
+	}
+	return nil
+}
+
+func (r *Resolver) findAccessedMemberOf(classFQN, memberName string, access MemberAccess) *symbols.Symbol {
 	var fallback *symbols.Symbol
 	for _, m := range r.Index.ClassMembersNamed(classFQN, memberName) {
 		if !access.answeredBy(m, memberName) {
@@ -594,6 +629,11 @@ func (r *Resolver) resolveVariableTypeTypedBase(varName string, lines []string, 
 
 	// Fall back to standard resolution
 	fqn := r.resolveVariableTypePlain(varName, lines, pos, file, vs)
+	if fqn == "" {
+		if rt := r.frameworkGlobalType(varName, lines, file, vs); !rt.IsEmpty() {
+			return rt
+		}
+	}
 	return ResolvedType{FQN: fqn}
 }
 

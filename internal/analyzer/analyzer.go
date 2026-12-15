@@ -26,8 +26,10 @@ type Analyzer struct {
 	engine              *resolve.Engine
 	framework           string
 	routes              *frameworklaravel.RouteIndex
+	authorization       *frameworklaravel.Authorization
 	views               *frameworklaravel.Views
 	translations        *frameworklaravel.TranslationResolver
+	envKeys             *frameworklaravel.EnvKeys
 	symfonyTranslations *frameworksymfony.TranslationResolver
 	symfonyCommands     *frameworksymfony.CommandIndex
 	// clientCommands lists the commands the client handles itself, from the
@@ -61,6 +63,10 @@ func (a *Analyzer) SetTranslationResolver(resolver *frameworklaravel.Translation
 	a.translations = resolver
 }
 
+func (a *Analyzer) SetEnvKeys(keys *frameworklaravel.EnvKeys) {
+	a.envKeys = keys
+}
+
 func (a *Analyzer) SetSymfonyTranslationResolver(resolver *frameworksymfony.TranslationResolver) {
 	a.symfonyTranslations = resolver
 }
@@ -77,6 +83,12 @@ func (a *Analyzer) SetClientCommands(commands []protocol.CommandName) {
 	for _, c := range commands {
 		a.clientCommands[c] = true
 	}
+}
+
+// SetLaravelAuthorization sets the Gate abilities and middleware names that
+// definition follows from the arguments that take them.
+func (a *Analyzer) SetLaravelAuthorization(authorization *frameworklaravel.Authorization) {
+	a.authorization = authorization
 }
 
 func (a *Analyzer) SetLaravelRouteIndex(routeIndex *frameworklaravel.RouteIndex) {
@@ -303,6 +315,16 @@ func (a *Analyzer) definitionForCallArg(r *resolve.Resolver, arg ast.CallArg, fi
 			return l
 		}
 	}
+	if a.framework == "laravel" && a.envKeys != nil {
+		if env, ok := frameworklaravel.EnvKeyArg(arg, a.index, file); ok {
+			return envKeyLocation(a.envKeys.Definition(env.Key))
+		}
+	}
+	if a.framework == "laravel" && a.authorization != nil {
+		if name, ok := frameworklaravel.AuthNameArg(r, a.index, file, arg); ok {
+			return a.authNameDefinition(r, file, name)
+		}
+	}
 	if a.framework == "symfony" {
 		return a.symfonyCallArgDefinition(r, arg, file)
 	}
@@ -381,6 +403,14 @@ func translationLocation(entry *frameworklaravel.TranslationEntry) *protocol.Loc
 		return nil
 	}
 	return &protocol.Location{URI: entry.URI, Range: entry.Range}
+}
+
+// envKeyLocation is where a dotenv file assigns an env key, or nil.
+func envKeyLocation(def *frameworklaravel.EnvDefinition) *protocol.Location {
+	if def == nil {
+		return nil
+	}
+	return &protocol.Location{URI: def.URI, Range: def.Range}
 }
 
 // symfonyTranslationLocation is where a Symfony translation entry is
@@ -574,7 +604,9 @@ func (a *Analyzer) References(uri, source string, pos protocol.Position, readDoc
 	if sym == nil || symbols.IsBuiltin(sym) {
 		return References{}
 	}
-	return a.findSymbolOccurrences(r, sym, readDocument, uri, source)
+	refs := a.findSymbolOccurrences(r, sym, readDocument, uri, source)
+	refs.Locations = append(refs.Locations, a.diMentions(sym)...)
+	return refs
 }
 
 // resolveSymbolAtCursor resolves the word at cursor to a Symbol, handling

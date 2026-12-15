@@ -12,6 +12,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 
 	"github.com/Tusk-PHP/lsp/internal/config"
+	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
@@ -75,14 +76,16 @@ func (ws *Bootstrapped) ConfigPath() string {
 
 func (ws *Bootstrapped) WatchGlobs() []string {
 	containerGlobs := ws.Container.WatchGlobs()
-	globs := make([]string, 0, len(phpSourceExtensions)+len(composerStateFiles)+1+len(containerGlobs))
+	laravelGlobs := frameworklaravel.WatchGlobs()
+	globs := make([]string, 0, len(phpSourceExtensions)+len(composerStateFiles)+1+len(containerGlobs)+len(laravelGlobs))
 	for _, ext := range phpSourceExtensions {
 		globs = append(globs, "**/*"+ext)
 	}
 	for _, name := range append(slices.Clone(composerStateFiles), config.FileName) {
 		globs = append(globs, "**/"+name)
 	}
-	return append(globs, containerGlobs...)
+	globs = append(globs, containerGlobs...)
+	return append(globs, laravelGlobs...)
 }
 
 func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
@@ -154,8 +157,12 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 		}
 	}
 	ws.RefreshModels(notIn(castDependents, out.Files))
+	ws.NamesChanged(r.Paths)
 	if out.Composer {
 		ws.rereadAutoload()
+		if ws.Authorization != nil {
+			ws.Authorization.ComposerChanged(ws.autoload())
+		}
 	}
 	if out.Vendor {
 		out.VendorFiles = ws.indexComposerDependencies(r.editorOwns)
@@ -168,6 +175,21 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 		errs = append(errs, err)
 	}
 	return out, errors.Join(errs...)
+}
+
+// NamesChanged forgets the views, translation keys, package config files and
+// dotenv keys read, when paths, created, changed or deleted, can change them. Refresh
+// calls it; a transport calls it alone for files it learns changed without a
+// refresh, such as a file the editor saved.
+func (ws *Bootstrapped) NamesChanged(paths []string) {
+	ws.Views.FilesChanged(paths)
+	ws.Translations.FilesChanged(paths)
+	ws.EnvKeys.FilesChanged(paths)
+	vendorState := ws.VendorStatePaths()
+	if slices.ContainsFunc(paths, func(path string) bool { return slices.Contains(vendorState, filepath.Clean(path)) }) {
+		ws.Views.Invalidate()
+		ws.ArrayKeys.InvalidateVendorConfigs()
+	}
 }
 
 func (ws *Bootstrapped) applyConfig(cfg *config.Config, editorOwns func(path string) bool, out *Refreshed) error {
@@ -244,10 +266,12 @@ func (ws *Bootstrapped) refreshFile(path, uri string) (changed bool, castDepende
 	}
 	if vendor {
 		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
+		ws.ValidationExtensions.IndexFile(uri, content)
 		ws.forgetProjectFile(uri)
 		return true, nil, nil
 	}
 	if !ws.Index.HasFile(uri) && !ws.projectFiles.admitCreated(path) {
+		ws.ValidationExtensions.SetTruncated(true)
 		return false, nil, nil
 	}
 	return true, ws.IndexFile(uri, content), nil

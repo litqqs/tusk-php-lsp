@@ -10,6 +10,9 @@ type NativeRulesOptions struct {
 	BuiltinUnavailableRule *checks.BuiltinUnavailableRule
 	BuilderModelResolver   checks.ModelResolverFunc
 	BuilderMemberChecker   checks.MemberChecker
+	ValidationRules        *frameworklaravel.ValidationRules
+	Authorization          *frameworklaravel.Authorization
+	AuthNames              checks.AuthNames
 	BladePHP               bool
 	BladeControlFlow       bool
 	IncludedFile           bool
@@ -69,6 +72,12 @@ func SaveRules(opts NativeRulesOptions, shared *checks.Shared) []checks.Rule {
 	}
 	if opts.BuilderModelResolver != nil && opts.BuilderMemberChecker != nil {
 		rules = append(rules, &checks.InvalidBuilderArgRule{ModelResolver: opts.BuilderModelResolver, Members: opts.BuilderMemberChecker, Shared: shared})
+	}
+	if opts.TypeResolver != nil && opts.ValidationRules != nil {
+		rules = append(rules, &checks.UnknownValidationRuleRule{Rules: opts.ValidationRules, TypeResolver: opts.TypeResolver, Shared: shared})
+	}
+	if opts.Authorization != nil && opts.AuthNames != nil {
+		rules = append(rules, &checks.UnknownAuthNameRule{Authorization: opts.Authorization, Names: opts.AuthNames})
 	}
 	return rules
 }

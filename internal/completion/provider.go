@@ -27,10 +27,13 @@ type Provider struct {
 	framework           string
 	arrayResolver       *models.FrameworkArrayResolver
 	routes              *frameworklaravel.RouteIndex
+	authorization       *frameworklaravel.Authorization
 	views               *frameworklaravel.Views
 	translations        *frameworklaravel.TranslationResolver
+	envKeys             *frameworklaravel.EnvKeys
 	symfonyTranslations *frameworksymfony.TranslationResolver
 	symfonyCommands     *frameworksymfony.CommandIndex
+	validation          *frameworklaravel.ValidationRules
 	// lazyDocumentation and lazyDetail leave those properties of member
 	// items to completionItem/resolve, for clients that ask for them later.
 	lazyDocumentation, lazyDetail bool
@@ -58,12 +61,22 @@ func (p *Provider) SetViewResolver(resolver *frameworklaravel.Views) {
 	p.views = resolver
 }
 
+// SetLaravelAuthorization sets the Gate abilities and middleware names
+// offered in the arguments that take them.
+func (p *Provider) SetLaravelAuthorization(authorization *frameworklaravel.Authorization) {
+	p.authorization = authorization
+}
+
 func (p *Provider) SetLaravelRouteIndex(routeIndex *frameworklaravel.RouteIndex) {
 	p.routes = routeIndex
 }
 
 func (p *Provider) SetTranslationResolver(resolver *frameworklaravel.TranslationResolver) {
 	p.translations = resolver
+}
+
+func (p *Provider) SetEnvKeys(keys *frameworklaravel.EnvKeys) {
+	p.envKeys = keys
 }
 
 func (p *Provider) SetSymfonyTranslationResolver(resolver *frameworksymfony.TranslationResolver) {
@@ -120,7 +133,8 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if pos.Character <= len(line) {
 		prefix = line[:pos.Character]
 	}
-	ctx := sourcectx.Analyze(p.index, uri, source, pos)
+	doc := sourcectx.IndexedDocument(p.index, uri, source)
+	ctx := doc.At(pos)
 	if ctx == nil {
 		return nil
 	}
@@ -129,6 +143,16 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if inArg && p.framework == "laravel" && p.views != nil {
 		if viewCtx, ok := frameworklaravel.ViewNameArg(arg); ok {
 			return sanitizeCompletions(p.completeLaravelViews(viewCtx))
+		}
+	}
+	if inArg && p.framework == "laravel" && p.envKeys != nil {
+		if envCtx, ok := frameworklaravel.EnvKeyArg(arg, p.index, file); ok {
+			return sanitizeCompletions(p.completeEnvKeys(envCtx, pos))
+		}
+	}
+	if class, method := ctx.ScopeMethod(); ctx.InString && p.validation.MayHoldRules(doc.Tokens(), source, class, method) {
+		if items, ok := p.completeValidationRules(source, pos, file); ok {
+			return sanitizeCompletions(items)
 		}
 	}
 	rk := newNameRanker(file.Namespace, file.Uses)
@@ -174,6 +198,11 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 		if p.framework == "laravel" && p.translations != nil {
 			if txCtx, ok := frameworklaravel.TranslationKeyArg(arg); ok {
 				return sanitizeCompletions(p.completeLaravelTranslations(txCtx))
+			}
+		}
+		if p.framework == "laravel" && p.authorization != nil {
+			if name, ok := frameworklaravel.AuthNameArg(r, p.index, file, arg); ok {
+				return sanitizeCompletions(p.completeAuthNames(name, pos))
 			}
 		}
 	}

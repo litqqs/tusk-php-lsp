@@ -208,12 +208,153 @@ func readJSON(path string, v interface{}) error {
 	return nil
 }
 
-// expandVars substitutes {{root}}, {{workspace}}, {{storage}} and {{tools}}.
+// envVar matches {{env:NAME}}: the value of the environment variable NAME,
+// for a secret such as a licence key that must not sit in servers.json.
+var envVar = regexp.MustCompile(`\{\{env:([A-Za-z_][A-Za-z0-9_]*)\}\}`)
+
+// takeSecrets reads every secret a spec names with {{env:NAME}}, so that it
+// reaches only the place its spec puts it. The result goes into the expansion
+// variables (see secretVars) and redact.
+//
+// The secret is read from the file NAME_FILE names, which is then deleted, or
+// else from the variable NAME. Prefer the file wherever the servers can't be
+// trusted with the secret, as in CI: os.Unsetenv keeps NAME from the servers'
+// environments, but on Linux any process of the same user can still read it in
+// /proc/<pid>/environ of this process and of the one that started it.
+func takeSecrets(specs []ServerSpec) map[string]string {
+	raw, err := json.Marshal(specs)
+	if err != nil {
+		return nil
+	}
+	secrets := map[string]string{}
+	for _, m := range envVar.FindAllStringSubmatch(string(raw), -1) {
+		name := m[1]
+		if _, seen := secrets[name]; seen {
+			continue
+		}
+		secrets[name] = readSecret(name)
+		os.Unsetenv(name)
+		os.Unsetenv(name + "_FILE")
+	}
+	return secrets
+}
+
+// readSecret reads the secret NAME from the file NAME_FILE names, deleting
+// the file, or from the variable NAME. A file that can't be read gives no
+// secret rather than falling back to the variable.
+func readSecret(name string) string {
+	path := os.Getenv(name + "_FILE")
+	if path == "" {
+		return os.Getenv(name)
+	}
+	data, err := os.ReadFile(path)
+	os.Remove(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lspbench: %s_FILE: %v\n", name, err)
+		return ""
+	}
+	return strings.TrimRight(string(data), "\r\n")
+}
+
+// secretVars adds the secrets to a set of expansion variables as env:NAME.
+func secretVars(vars, secrets map[string]string) map[string]string {
+	for name, value := range secrets {
+		vars["env:"+name] = value
+	}
+	return vars
+}
+
+// redactRun replaces every secret's value in every text a run carries: its
+// command, version, ready signal, capabilities, error, stderr and notes, and
+// each case's detail, tags and metadata. It edits the strings themselves, so
+// nothing can fall through unredacted.
+func redactRun(run ServerRun, secrets map[string]string) ServerRun {
+	if !hasSecret(secrets) {
+		return run
+	}
+	r := func(s string) string { return redact(s, secrets) }
+	for _, f := range []*string{&run.ServerID, &run.ServerName, &run.Version, &run.License, &run.Workspace, &run.ReadySignal, &run.Error, &run.StderrTail, &run.Notes} {
+		*f = r(*f)
+	}
+	run.Command = redactAll(run.Command, secrets)
+	run.Capabilities = redactAll(run.Capabilities, secrets)
+	cases := make([]CaseResult, len(run.Cases))
+	for i, c := range run.Cases {
+		c.ID, c.Feature, c.Workspace, c.Status, c.Detail = r(c.ID), r(c.Feature), r(c.Workspace), r(c.Status), r(c.Detail)
+		c.Tags = redactAll(c.Tags, secrets)
+		if c.Meta != nil {
+			c.Meta = redactValue(c.Meta, secrets).(map[string]interface{})
+		}
+		cases[i] = c
+	}
+	if run.Cases != nil {
+		run.Cases = cases
+	}
+	return run
+}
+
+func hasSecret(secrets map[string]string) bool {
+	for _, value := range secrets {
+		if value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func redactAll(in []string, secrets map[string]string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = redact(s, secrets)
+	}
+	return out
+}
+
+// redactValue redacts the strings in a decoded JSON value, keys included.
+func redactValue(v interface{}, secrets map[string]string) interface{} {
+	switch v := v.(type) {
+	case string:
+		return redact(v, secrets)
+	case []string:
+		return redactAll(v, secrets)
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, e := range v {
+			out[i] = redactValue(e, secrets)
+		}
+		return out
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, e := range v {
+			out[redact(k, secrets)] = redactValue(e, secrets)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// redact replaces every secret's value in s, for anything written to a report.
+func redact(s string, secrets map[string]string) string {
+	for _, value := range secrets {
+		if value != "" {
+			s = strings.ReplaceAll(s, value, "[redacted]")
+		}
+	}
+	return s
+}
+
+// expandVars substitutes {{root}}, {{workspace}}, {{storage}}, {{tools}} and
+// the secrets from takeSecrets ({{env:NAME}}); an {{env:NAME}} that isn't
+// one expands to nothing.
 func expandVars(s string, vars map[string]string) string {
 	for k, v := range vars {
 		s = strings.ReplaceAll(s, "{{"+k+"}}", v)
 	}
-	return s
+	return envVar.ReplaceAllString(s, "")
 }
 
 func expandSlice(in []string, vars map[string]string) []string {
