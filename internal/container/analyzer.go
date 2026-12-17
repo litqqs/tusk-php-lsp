@@ -14,6 +14,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
@@ -27,6 +28,9 @@ type ServiceBinding struct {
 	Alias         string
 	DefinitionURI string
 	Definition    textpos.Range
+	// TypeArgs are the type arguments of a generic Concrete, such as the
+	// model of a Sylius resource's repository.
+	TypeArgs []string
 }
 
 type ContainerAnalyzer struct {
@@ -43,10 +47,21 @@ type ContainerAnalyzer struct {
 	// magentoDI is what a Magento project's di.xml files say (magento.go).
 	magentoMu sync.Mutex
 	magentoDI atomic.Pointer[frameworkmagento.DIConfig]
+	// magentoLayouts is what its layout XML says about templates
+	// (magento_layouts.go), loaded under magentoMu too.
+	magentoLayouts atomic.Pointer[frameworkmagento.Layouts]
 
 	// bundleDirs are the configuration folders of a Symfony app's bundles
 	// (symfony_bundles.go), found on each Analyze.
 	bundleDirs atomic.Pointer[[]bundleDir]
+
+	// templateVar types the variables a WordPress template gets (SetTemplateVar).
+	templateVar atomic.Pointer[func(r *resolve.Resolver, uri, name string) resolve.ResolvedType]
+
+	// resourceDirs are the DependencyInjection folders of the app's
+	// bundles, whose Configuration.php declares Sylius resources
+	// (sylius_resources.go), found with bundleDirs.
+	resourceDirs atomic.Pointer[[]string]
 }
 
 func NewContainerAnalyzer(index *symbols.Index, rootPath, framework string) *ContainerAnalyzer {
@@ -463,39 +478,8 @@ func parseSymfonyServicesYAML(path, content string) []part {
 	return parts
 }
 
-func (ca *ContainerAnalyzer) parseSymfonyPHPConfigFile(path, content string) []part {
-	var defs serviceDefinitions
-	calls := newConfigCalls(content, ca.index.GrammarOf(symbols.PathToURI(path)))
-	parameterBags := calls.parameterBags()
-	for _, call := range calls.named("set", "alias") {
-		if len(call.args) == 0 || calls.isParameterBag(call.owner, parameterBags) {
-			continue
-		}
-		serviceID := calls.serviceName(call.args[0].Value)
-		if serviceID == "" || !shouldTrackSymfonyServiceID(serviceID) {
-			continue
-		}
-		var target string
-		if len(call.args) > 1 {
-			target = calls.serviceName(call.args[1].Value)
-		}
-		alias := strings.EqualFold(call.method, "alias")
-		if alias && target == "" {
-			continue
-		}
-		def := serviceDefinition{id: serviceID, source: path, at: calls.position(call.args[0]), class: cmp.Or(target, serviceID)}
-		if alias {
-			def.alias = target
-		}
-		defs = append(defs, def)
-	}
-	if len(defs) == 0 {
-		return nil
-	}
-	return []part{{phase: phaseSymfonyServicesPHP, when: ca.symfonyConfigFileWhen(path).and(calls.configuratorWhen()), contribution: defs}}
-}
-
 type configCall struct {
+	at     uint32
 	method string
 	owner  ast.Expr
 	args   []*ast.Arg
@@ -530,7 +514,7 @@ func (c configCalls) named(methods ...string) []configCall {
 		}
 		method := c.text(name)
 		if slices.ContainsFunc(methods, func(m string) bool { return strings.EqualFold(m, method) }) {
-			calls = append(calls, configCall{method: method, owner: call.Object, args: call.Args.Args})
+			calls = append(calls, configCall{at: call.Start, method: method, owner: call.Object, args: call.Args.Args})
 		}
 		return true
 	})

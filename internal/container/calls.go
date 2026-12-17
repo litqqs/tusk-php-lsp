@@ -43,9 +43,13 @@ func NewEngine(index *symbols.Index, ca *ContainerAnalyzer) *resolve.Engine {
 		e.ContainerCall = ca.CallType
 		if ca.framework == "magento" {
 			e.Preferences = ca.preferences
+			e.TemplateVar = ca.magentoTemplateVar
 		}
 		if ca.framework == "wordpress" {
 			e.GlobalType = wordpress.GlobalType
+			if fn := ca.templateVar.Load(); fn != nil {
+				e.TemplateVar = *fn
+			}
 		}
 	}
 	return e
@@ -70,12 +74,22 @@ func (ca *ContainerAnalyzer) CallType(r *resolve.Resolver, src string, file *par
 		if binding.Concrete == binding.Abstract && !ca.isClass(binding.Concrete) {
 			return resolve.ResolvedType{}, true
 		}
-		return resolve.ResolvedType{FQN: binding.Concrete}, true
+		return bindingType(binding), true
 	}
 	if ca.isClass(abstract.Name) {
 		return resolve.ResolvedType{FQN: abstract.Name}, true
 	}
 	return resolve.ResolvedType{}, false
+}
+
+// bindingType is the type a binding resolves to: its class, with its type
+// arguments.
+func bindingType(binding *ServiceBinding) resolve.ResolvedType {
+	rt := resolve.ResolvedType{FQN: binding.Concrete}
+	for _, arg := range binding.TypeArgs {
+		rt.Params = append(rt.Params, resolve.ResolvedType{FQN: arg})
+	}
+	return rt
 }
 
 func ResolvingArgs(src string, call ast.Expr) *ast.ArgList {
@@ -145,4 +159,12 @@ func AbstractOf(r *resolve.Resolver, src string, file *parser.FileNode, e ast.Ex
 		return Abstract{}, false
 	}
 	return Abstract{Name: r.ResolveClassNameLoose(class.Bounds().Text(src), file), Class: true}, true
+}
+
+// SetTemplateVar sets what types the variables a template gets from what
+// renders it (resolve.Engine.TemplateVar), for the engines made after.
+func (ca *ContainerAnalyzer) SetTemplateVar(fn func(r *resolve.Resolver, uri, name string) resolve.ResolvedType) {
+	if ca != nil {
+		ca.templateVar.Store(&fn)
+	}
 }

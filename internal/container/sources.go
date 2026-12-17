@@ -22,11 +22,17 @@ type sourcePhase uint8
 
 const (
 	phaseLaravelProvider sourcePhase = iota
+	// phaseResourceDefaults is the resources a bundle's Configuration.php
+	// declares (Sylius' ResourceBundle), which its YAML overrides.
+	phaseResourceDefaults
 	// phaseSymfonyBundle is the app's bundles' own service configuration,
 	// applied first so the app's configuration overrides it.
 	phaseSymfonyBundle
 	phaseSymfonyServicesYAML
 	phaseSymfonyServicesPHP
+	// phaseSymfonyPackages is the app's config/packages YAML, read for
+	// the resources it configures.
+	phaseSymfonyPackages
 	phaseSymfonyAttributeAlias
 	phaseSymfonyClass
 )
@@ -53,10 +59,12 @@ type source struct {
 func (ca *ContainerAnalyzer) Analyze() error {
 	seq := ca.seq.Add(1)
 	env, err := ca.readEnvironment()
-	bundles := ca.findBundleDirs()
+	bundles, resourceDirs := ca.findBundleDirs()
 	ca.bundleDirs.Store(&bundles)
+	ca.resourceDirs.Store(&resourceDirs)
 	ca.storeAll(seq, env, ca.readAll(seq))
 	ca.loadMagentoDI()
+	ca.loadMagentoLayouts()
 	return err
 }
 
@@ -143,12 +151,16 @@ func (ca *ContainerAnalyzer) Update(paths ...string) error {
 	changed := make(map[string]source, len(paths))
 	var env *string
 	var errs []error
-	diChanged, bundlesChanged := false, false
+	diChanged, layoutsChanged, bundlesChanged := false, false, false
 	for _, path := range paths {
 		path = filepath.Clean(path)
 		bundlesChanged = bundlesChanged || ca.isBundlesFile(path)
 		if ca.framework == "magento" && frameworkmagento.IsDIFile(path) {
 			diChanged = true
+			continue
+		}
+		if ca.framework == "magento" && frameworkmagento.IsLayoutFile(path) {
+			layoutsChanged = true
 			continue
 		}
 		if env == nil && ca.isDotenvFile(path) {
@@ -159,6 +171,7 @@ func (ca *ContainerAnalyzer) Update(paths ...string) error {
 			env = &read
 			continue
 		}
+		path = ca.resourceConfigurationOf(path)
 		phase, ok := ca.phaseOf(path)
 		if !ok {
 			continue
@@ -173,6 +186,9 @@ func (ca *ContainerAnalyzer) Update(paths ...string) error {
 	ca.store(seq, env, changed)
 	if diChanged {
 		ca.loadMagentoDI()
+	}
+	if layoutsChanged {
+		ca.loadMagentoLayouts()
 	}
 	if bundlesChanged {
 		// Other bundles are enabled: read their configuration instead.
@@ -221,18 +237,21 @@ func (ca *ContainerAnalyzer) setEnvironment(seq uint64, env string) {
 
 // WatchGlobs returns the file watcher globs for sources the editor's PHP
 // globs don't cover: a Symfony project's services YAML files and the dotenv
-// files its environment is read from.
+// files its environment is read from, and a Magento project's di.xml, layout
+// XML and module declarations.
 func (ca *ContainerAnalyzer) WatchGlobs() []string {
 	if ca.framework == "magento" {
-		return []string{"**/etc/di.xml", "**/etc/*/di.xml"}
+		return append([]string{"**/etc/di.xml", "**/etc/*/di.xml"}, frameworkmagento.LayoutWatchGlobs()...)
 	}
 	if ca.framework != "symfony" {
 		return nil
 	}
-	globs := make([]string, len(symfonyServicesYAMLFiles))
-	for i, name := range symfonyServicesYAMLFiles {
-		globs[i] = "**/config/" + name
+	globs := make([]string, 0, 2*len(symfonyServicesYAMLFiles))
+	for _, name := range symfonyServicesYAMLFiles {
+		ext := filepath.Ext(name)
+		globs = append(globs, "**/config/"+name, "**/config/"+strings.TrimSuffix(name, ext)+"_*"+ext)
 	}
+	globs = append(globs, "**/config/packages/*.yaml", "**/config/packages/*.yml", "**/config/packages/*/*.yaml", "**/config/packages/*/*.yml")
 	return append(globs, frameworksymfony.DotenvGlobs()...)
 }
 
@@ -247,6 +266,13 @@ func (ca *ContainerAnalyzer) sourceDirs() []string {
 				// A bundle in src/ is walked with src/.
 				if !within(ca.symfonySrcDir(), b.dir) {
 					dirs = append(dirs, b.dir)
+				}
+			}
+		}
+		if di := ca.resourceDirs.Load(); di != nil {
+			for _, dir := range *di {
+				if !within(ca.symfonySrcDir(), dir) {
+					dirs = append(dirs, dir)
 				}
 			}
 		}
@@ -278,10 +304,26 @@ func (ca *ContainerAnalyzer) symfonyConfigFileWhen(path string) when {
 	if dir != configDir {
 		return when{}
 	}
-	if env, ok := strings.CutPrefix(strings.TrimSuffix(filepath.Base(path), ".php"), "services_"); ok {
+	base := filepath.Base(path)
+	if env, ok := strings.CutPrefix(strings.TrimSuffix(base, filepath.Ext(base)), "services_"); ok {
 		return onlyIn(env)
 	}
 	return when{}
+}
+
+// isSymfonyServicesYAML reports whether path is config/services.yaml or an
+// environment's config/services_<env>.yaml (either with .yml).
+func (ca *ContainerAnalyzer) isSymfonyServicesYAML(path string) bool {
+	if filepath.Dir(path) != ca.symfonyConfigDir() {
+		return false
+	}
+	base := filepath.Base(path)
+	if slices.Contains(symfonyServicesYAMLFiles, base) {
+		return true
+	}
+	ext := filepath.Ext(base)
+	env, ok := strings.CutPrefix(strings.TrimSuffix(base, ext), "services_")
+	return ok && env != "" && (ext == ".yaml" || ext == ".yml")
 }
 
 func (ca *ContainerAnalyzer) phaseOf(path string) (sourcePhase, bool) {
@@ -293,6 +335,12 @@ func (ca *ContainerAnalyzer) phaseOf(path string) (sourcePhase, bool) {
 		}
 	case "symfony":
 		configDir := ca.symfonyConfigDir()
+		if ca.isResourceConfiguration(path) {
+			return phaseResourceDefaults, true
+		}
+		if ca.isPackageConfigYAML(path) {
+			return phaseSymfonyPackages, true
+		}
 		if _, ok := ca.bundleOf(path); ok {
 			switch filepath.Ext(path) {
 			case ".php", ".yaml", ".yml":
@@ -301,7 +349,7 @@ func (ca *ContainerAnalyzer) phaseOf(path string) (sourcePhase, bool) {
 			return 0, false
 		}
 		switch {
-		case filepath.Dir(path) == configDir && slices.Contains(symfonyServicesYAMLFiles, filepath.Base(path)):
+		case ca.isSymfonyServicesYAML(path):
 			return phaseSymfonyServicesYAML, true
 		case php && within(configDir, path):
 			return phaseSymfonyServicesPHP, true
@@ -321,10 +369,20 @@ func (ca *ContainerAnalyzer) parse(phase sourcePhase, path, content string) []pa
 	switch phase {
 	case phaseLaravelProvider:
 		return []part{{phase: phase, contribution: ca.parseLaravelProvider(path, content)}}
+	case phaseResourceDefaults:
+		return ca.parseResourceDefaults(path, content)
+	case phaseSymfonyPackages:
+		return parseResourceYAML(path, content, phase, ca.symfonyConfigFileWhen(path))
 	case phaseSymfonyBundle:
 		return ca.parseBundleConfig(path, content)
 	case phaseSymfonyServicesYAML:
-		return parseSymfonyServicesYAML(path, content)
+		parts := parseSymfonyServicesYAML(path, content)
+		if fileWhen := ca.symfonyConfigFileWhen(path); !fileWhen.always() {
+			for i := range parts {
+				parts[i].when = fileWhen.and(parts[i].when)
+			}
+		}
+		return parts
 	case phaseSymfonyServicesPHP:
 		return ca.parseSymfonyPHPConfigFile(path, content)
 	default:
@@ -352,6 +410,7 @@ func (ca *ContainerAnalyzer) rebuild() *bindingSet {
 	for _, p := range parts {
 		p.part.contribution.apply(set)
 	}
+	set.bindResources()
 	set.resolveAliases()
 	return set
 }
@@ -376,6 +435,9 @@ type bindingSet struct {
 	configured map[string]bool
 	// bundled holds the ids only a bundle's configuration has defined so far.
 	bundled map[string]bool
+	// resources is what the configuration says about Sylius resources,
+	// bound once every source is applied (sylius_resources.go).
+	resources *resourceSet
 }
 
 func newBindingSet(defaults []ServiceBinding) *bindingSet {
@@ -414,6 +476,7 @@ func (set *bindingSet) resolveAliases() {
 	for binding, target := range resolved {
 		binding.Concrete = target.Concrete
 		binding.Singleton = target.Singleton
+		binding.TypeArgs = target.TypeArgs
 	}
 }
 
