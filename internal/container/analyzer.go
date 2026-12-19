@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
+	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
@@ -62,6 +63,8 @@ type ContainerAnalyzer struct {
 	// bundles, whose Configuration.php declares Sylius resources
 	// (sylius_resources.go), found with bundleDirs.
 	resourceDirs atomic.Pointer[[]string]
+	// analyzed is set once Analyze has read the configuration.
+	analyzed atomic.Bool
 }
 
 func NewContainerAnalyzer(index *symbols.Index, rootPath, framework string) *ContainerAnalyzer {
@@ -369,19 +372,23 @@ var symfonyDefaults = []ServiceBinding{
 
 func parseSymfonyServicesYAML(path, content string) []part {
 	type section struct {
-		when when
-		defs serviceDefinitions
+		when   when
+		defs   serviceDefinitions
+		params parameterDefinitions
 	}
 	var (
-		sections       = []section{{}}
-		at             = 0
-		childIndent    = -1
-		inServices     bool
-		servicesIndent = -1
-		serviceIndent  = -1
-		current        = -1
-		currentIndent  int
-		inTags         bool
+		sections         = []section{{}}
+		at               = 0
+		childIndent      = -1
+		inServices       bool
+		servicesIndent   = -1
+		serviceIndent    = -1
+		current          = -1
+		currentIndent    int
+		inTags           bool
+		inParameters     bool
+		parametersIndent = -1
+		parameterIndent  = -1
 	)
 	for lineNo, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -397,6 +404,20 @@ func parseSymfonyServicesYAML(path, content string) []part {
 			inTags = false
 			serviceIndent = -1
 		}
+		if inParameters && indent <= parametersIndent {
+			inParameters, parameterIndent = false, -1
+		}
+		if inParameters {
+			if isMapping && (parameterIndent == -1 || indent == parameterIndent) {
+				parameterIndent = indent
+				name := normalizeYAMLScalar(key)
+				if name != "" {
+					value := yamlParameterValue(yamlMappingValue(trimmed))
+					sections[at].params = append(sections[at].params, newParameter(path, name, value, textpos.Position{Line: lineNo, Character: indent}, len(key)))
+				}
+			}
+			continue
+		}
 		if !inServices {
 			switch {
 			case !isMapping:
@@ -410,9 +431,12 @@ func parseSymfonyServicesYAML(path, content string) []part {
 					continue
 				}
 				inServices, servicesIndent = key == "services", 0
+				inParameters, parametersIndent = key == "parameters", 0
 			case at != 0 && (childIndent == -1 || indent == childIndent):
 				childIndent = indent
-				inServices, servicesIndent = normalizeYAMLScalar(key) == "services", indent
+				key = normalizeYAMLScalar(key)
+				inServices, servicesIndent = key == "services", indent
+				inParameters, parametersIndent = key == "parameters", indent
 			}
 			continue
 		}
@@ -443,7 +467,11 @@ func parseSymfonyServicesYAML(path, content string) []part {
 		def := &(*defs)[current]
 
 		if inTags && strings.HasPrefix(trimmed, "-") {
-			def.tags = append(def.tags, normalizeYAMLScalar(strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))))
+			item := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			if t, ok := yamlHandlerTag(item, textpos.Position{Line: lineNo, Character: indent}); ok {
+				def.handlerTags = append(def.handlerTags, t)
+			}
+			def.tags = append(def.tags, normalizeYAMLScalar(item))
 			continue
 		}
 		inTags = false
@@ -466,6 +494,12 @@ func parseSymfonyServicesYAML(path, content string) []part {
 			inTags = true
 			if value != "" && value != "[]" {
 				def.tags = append(def.tags, parseInlineYAMLList(value)...)
+				if strings.Contains(value, frameworksymfony.HandlerTag) {
+					// [messenger.message_handler] has no options to read; a
+					// mapping inside the list isn't read.
+					t := handlerTag{at: textpos.Position{Line: lineNo, Character: indent}, unknown: strings.Contains(value, "{")}
+					def.handlerTags = append(def.handlerTags, t)
+				}
 			}
 		}
 	}
@@ -473,6 +507,12 @@ func parseSymfonyServicesYAML(path, content string) []part {
 	for _, s := range sections {
 		if len(s.defs) > 0 {
 			parts = append(parts, part{phase: phaseSymfonyServicesYAML, when: s.when, contribution: s.defs})
+		}
+		if len(s.params) > 0 {
+			parts = append(parts, part{phase: phaseSymfonyServicesYAML, when: s.when, contribution: s.params})
+		}
+		if tags := handlerTagsOf(path, s.defs); len(tags) > 0 {
+			parts = append(parts, part{phase: phaseSymfonyServicesYAML, when: s.when, contribution: tags})
 		}
 	}
 	return parts

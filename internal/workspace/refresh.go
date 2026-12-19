@@ -9,10 +9,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 
 	"github.com/Tusk-PHP/lsp/internal/config"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
@@ -48,18 +50,17 @@ func (e *ConfigError) Unwrap() error {
 	return e.Err
 }
 
-const composerManifest = "composer.json"
-
-var vendorStateFiles = []string{"composer.lock", "vendor/composer/installed.json"}
-
-var composerStateFiles = append([]string{composerManifest}, vendorStateFiles...)
-
 func (ws *Bootstrapped) ComposerStatePaths() []string {
-	return ws.rootPaths(composerStateFiles)
+	return ws.rootPaths(indexing.ComposerStateFiles)
 }
 
 func (ws *Bootstrapped) VendorStatePaths() []string {
-	return ws.rootPaths(vendorStateFiles)
+	return ws.rootPaths(indexing.VendorStateFiles)
+}
+
+// InstalledPackagesPath is the path of indexing.InstalledPackagesFile.
+func (ws *Bootstrapped) InstalledPackagesPath() string {
+	return filepath.Join(ws.RootPath, filepath.FromSlash(indexing.InstalledPackagesFile))
 }
 
 func (ws *Bootstrapped) rootPaths(names []string) []string {
@@ -77,24 +78,27 @@ func (ws *Bootstrapped) ConfigPath() string {
 func (ws *Bootstrapped) WatchGlobs() []string {
 	containerGlobs := ws.Container.WatchGlobs()
 	laravelGlobs := frameworklaravel.WatchGlobs()
-	globs := make([]string, 0, len(phpSourceExtensions)+len(composerStateFiles)+1+len(containerGlobs)+len(laravelGlobs))
-	for _, ext := range phpSourceExtensions {
+	globs := make([]string, 0, len(indexing.SourceExtensions)+len(indexing.ComposerStateFiles)+1+len(containerGlobs)+len(laravelGlobs))
+	for _, ext := range indexing.SourceExtensions {
 		globs = append(globs, "**/*"+ext)
 	}
-	for _, name := range append(slices.Clone(composerStateFiles), config.FileName) {
+	for _, name := range append(slices.Clone(indexing.ComposerStateFiles), config.FileName) {
 		globs = append(globs, "**/"+name)
 	}
 	globs = append(globs, containerGlobs...)
+	if ws.SymfonyBundles != nil {
+		globs = append(globs, frameworksymfony.RouteWatchGlobs()...)
+	}
 	return append(globs, laravelGlobs...)
 }
 
 func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 	var out Refreshed
 	var errs []error
-	manifest := filepath.Join(ws.RootPath, composerManifest)
+	manifest := filepath.Join(ws.RootPath, indexing.ComposerManifest)
 	configPath := ws.ConfigPath()
 	composerState := ws.ComposerStatePaths()
-	vendorState := ws.VendorStatePaths()
+	installed := ws.InstalledPackagesPath()
 	paths := make([]string, len(r.Paths))
 	profile := r.Profile
 	for i, path := range r.Paths {
@@ -117,7 +121,7 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 		case path == configPath:
 		case slices.Contains(composerState, path):
 			out.Composer = true
-			out.Vendor = out.Vendor || slices.Contains(vendorState, path)
+			out.Vendor = out.Vendor || path == installed
 		default:
 			found, err := ws.sourcesAt(path)
 			if err != nil {
@@ -142,6 +146,10 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 			continue
 		}
 		uri := symbols.PathToURI(path)
+		if out.Vendor && ws.IsVendorFile(uri) {
+			// Indexed again below with the rest of the dependencies.
+			continue
+		}
 		changed, dependents, err := ws.refreshFile(path, uri)
 		castDependents = append(castDependents, dependents...)
 		if err != nil {
@@ -165,8 +173,12 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 		}
 	}
 	if out.Vendor {
-		out.VendorFiles = ws.indexComposerDependencies(r.editorOwns)
+		out.VendorFiles = ws.indexComposerDependenciesCached(r.editorOwns)
 		ws.AnalyzeModels()
+		ws.ScanSymfonyMessageHandlers()
+		// The bundles' classes are indexed again: a new bundle's routes and
+		// translations are read now.
+		ws.ScanSymfonyBundles()
 	}
 	if profile {
 		ws.refreshProfile(&out)
@@ -177,17 +189,27 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 	return out, errors.Join(errs...)
 }
 
-// NamesChanged forgets the views, translation keys, package config files and
-// dotenv keys read, when paths, created, changed or deleted, can change them. Refresh
+// NamesChanged forgets the views, translation keys, package config files,
+// dotenv keys and Symfony routes read, when paths, created, changed or
+// deleted, can change them, and reads the app's bundles again when
+// config/bundles.php changed. Refresh
 // calls it; a transport calls it alone for files it learns changed without a
 // refresh, such as a file the editor saved.
 func (ws *Bootstrapped) NamesChanged(paths []string) {
 	ws.Views.FilesChanged(paths)
 	ws.Translations.FilesChanged(paths)
 	ws.EnvKeys.FilesChanged(paths)
+	ws.SymfonyTemplates.FilesChanged(paths)
+	ws.SymfonyBundles.RouteFilesChanged(paths)
+	bundlesFile := filepath.Join(ws.RootPath, "config", "bundles.php")
+	if slices.ContainsFunc(paths, func(path string) bool { return filepath.Clean(path) == bundlesFile }) {
+		ws.ScanSymfonyBundles()
+	}
 	vendorState := ws.VendorStatePaths()
 	if slices.ContainsFunc(paths, func(path string) bool { return slices.Contains(vendorState, filepath.Clean(path)) }) {
 		ws.Views.Invalidate()
+		ws.SymfonyTemplates.Invalidate()
+		ws.SymfonyForms.Invalidate()
 		ws.ArrayKeys.InvalidateVendorConfigs()
 	}
 }
@@ -195,7 +217,7 @@ func (ws *Bootstrapped) NamesChanged(paths []string) {
 func (ws *Bootstrapped) applyConfig(cfg *config.Config, editorOwns func(path string) bool, out *Refreshed) error {
 	next := newSettings(cfg)
 	out.Config = cfg
-	if old := ws.current.Swap(next); scopeChanged(old.config, next.config) {
+	if old := ws.current.Swap(next); indexing.ScopeChanged(old.config, next.config) {
 		return ws.rescope(old, next, editorOwns, out)
 	}
 	return nil
@@ -213,7 +235,7 @@ func (r Refresh) editorOwns(path string) bool {
 }
 
 func (ws *Bootstrapped) sourcesAt(path string) ([]string, error) {
-	if IsPHPSource(path) {
+	if indexing.IsPHPSource(path) {
 		if !ws.walkerReaches(path) && !ws.IsVendorFile(symbols.PathToURI(path)) {
 			return nil, nil
 		}
@@ -257,7 +279,7 @@ func (ws *Bootstrapped) refreshFile(path, uri string) (changed bool, castDepende
 		}
 		castDependents = ws.RemoveFile(uri)
 		if !vendor {
-			ws.projectFiles.release(path)
+			ws.projectFiles.Release(path)
 		}
 		return true, castDependents, nil
 	}
@@ -270,7 +292,7 @@ func (ws *Bootstrapped) refreshFile(path, uri string) (changed bool, castDepende
 		ws.forgetProjectFile(uri)
 		return true, nil, nil
 	}
-	if !ws.Index.HasFile(uri) && !ws.projectFiles.admitCreated(path) {
+	if !ws.Index.HasFile(uri) && !ws.projectFiles.AdmitCreated(path) {
 		ws.ValidationExtensions.SetTruncated(true)
 		return false, nil, nil
 	}

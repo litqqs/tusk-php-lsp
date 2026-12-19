@@ -552,3 +552,94 @@ func TestGetFileNamespace(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareRenamePropertyAccessOffersTheBareName(t *testing.T) {
+	source := `<?php
+namespace App;
+class Counter {
+    public int $total = 0;
+    public function bump(): void {
+        $this->total++;
+    }
+}
+`
+	a, _ := setupRenameAnalyzer(map[string]string{"file:///Counter.php": source})
+
+	result := a.PrepareRename("file:///Counter.php", source, positionOf(t, source, "total++"))
+	if result == nil {
+		t.Fatal("expected ->total to be renamable")
+	}
+	if result.Placeholder != "total" {
+		t.Errorf("placeholder = %q, want total (no $ on an access)", result.Placeholder)
+	}
+}
+
+func TestPrepareRenameAcceptsDeclarationsOfAFileNotInTheIndex(t *testing.T) {
+	source := `<?php
+class Ghost {
+    public function haunt() {}
+}
+interface Spirit {}
+enum Mood { case Calm; }
+function spook() {}
+`
+	a, _ := setupRenameAnalyzer(nil)
+
+	for _, name := range []string{"Ghost", "haunt", "Spirit", "Mood", "spook"} {
+		t.Run(name, func(t *testing.T) {
+			pos := positionOf(t, source, name)
+			result := a.PrepareRename("file:///unindexed.php", source, pos)
+			if result == nil {
+				t.Fatalf("expected %s, declared in the file, to be renamable", name)
+			}
+			if result.Placeholder != name {
+				t.Errorf("placeholder = %q, want %q", result.Placeholder, name)
+			}
+			if result.Range.Start != pos || result.Range.End.Character != pos.Character+len(name) {
+				t.Errorf("range = %+v, want the word %s at %+v", result.Range, name, pos)
+			}
+		})
+	}
+}
+
+func TestPrepareRenameRejectsUnknownNamesAndUnresolvedMembers(t *testing.T) {
+	source := `<?php
+function run($thing) {
+    Unknown::create();
+    $thing->missing();
+    undefined_function();
+}
+`
+	a, _ := setupRenameAnalyzer(map[string]string{"file:///run.php": source})
+
+	for _, needle := range []string{"Unknown", "missing", "undefined_function"} {
+		if got := a.PrepareRename("file:///run.php", source, positionOf(t, source, needle)); got != nil {
+			t.Errorf("%s: expected no rename, got %+v", needle, got)
+		}
+	}
+	if got := a.PrepareRename("file:///run.php", source, protocol.Position{Line: 40, Character: 0}); got != nil {
+		t.Errorf("past the end of the file: expected no rename, got %+v", got)
+	}
+}
+
+func TestRenameReturnsNothingWithoutASymbol(t *testing.T) {
+	source := `<?php
+function run() {
+    echo $missing;
+    undefined_function();
+}
+`
+	a, reader := setupRenameAnalyzer(map[string]string{"file:///run.php": source})
+
+	cases := map[string]protocol.Position{
+		"past the end of the file": {Line: 40, Character: 0},
+		"whitespace":               {Line: 1, Character: 16},
+		"unbound variable":         positionOf(t, source, "$missing"),
+		"unknown function":         positionOf(t, source, "undefined_function"),
+	}
+	for name, pos := range cases {
+		if edit := a.Rename("file:///run.php", source, pos, "renamed", reader); edit != nil {
+			t.Errorf("%s: expected no edit, got %+v", name, edit.Changes)
+		}
+	}
+}

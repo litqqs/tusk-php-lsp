@@ -47,6 +47,7 @@ func (s *Server) handleInitialize(msg *jsonRPCMessage) {
 		Config:         cfg,
 		Logger:         s.logger,
 		BuiltinProfile: profile,
+		VendorCacheDir: s.vendorCacheDir,
 	})
 	s.index = s.workspace.Index
 	s.container = s.workspace.Container
@@ -182,10 +183,14 @@ func (s *Server) handleInitialized(msg *jsonRPCMessage) {
 	})
 	s.goSafe("postIndexSettle", func() {
 		indexWg.Wait()
+		// A template list read while vendor was being indexed lacks the
+		// bundles whose classes weren't indexed yet.
+		s.workspace.SymfonyTemplates.Invalidate()
 		s.index.MarkReady()
 		close(s.indexed)
 		s.logInfo("PHP LSP: Index ready")
 		s.republishOpenDocuments()
+		releaseMemory()
 	})
 	s.watchFiles()
 	s.goSafe("container.Analyze", func() {
@@ -212,5 +217,7 @@ func (s *Server) handleInitialized(msg *jsonRPCMessage) {
 	s.goSafe("symfonyCommands", func() {
 		indexWg.Wait()
 		s.workspace.ScanSymfonyCommands()
+		s.workspace.ScanSymfonyMessageHandlers()
+		s.workspace.ScanSymfonyBundles()
 	})
 }

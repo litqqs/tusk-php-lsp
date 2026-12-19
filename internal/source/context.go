@@ -96,6 +96,17 @@ func (c *CursorContext) CallArg() (ast.CallArg, bool) {
 	return ast.CallArgAt(c.File.Tree, c.File.Source, c.Offset)
 }
 
+// AttributeArg reads the attribute argument at the cursor.
+func (c *CursorContext) AttributeArg() (ast.CallArg, bool) {
+	return ast.AttributeArgAt(c.File.Tree, c.File.Source, c.Offset)
+}
+
+// ArrayKeyArg reads the call argument at the cursor when it is an array
+// literal and the cursor is on one of its keys.
+func (c *CursorContext) ArrayKeyArg() (ast.CallArg, bool) {
+	return ast.ArrayKeyArgAt(c.File.Tree, c.File.Source, c.Offset)
+}
+
 func (c *CursorContext) StringDim() (ast.StringDim, bool) {
 	return ast.StringDimAt(c.File.Tree, c.File.Source, c.Offset)
 }

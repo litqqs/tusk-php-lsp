@@ -18,6 +18,7 @@ import (
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
+	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
@@ -29,12 +30,17 @@ type Options struct {
 	Config         *config.Config
 	Logger         *log.Logger
 	BuiltinProfile symbols.BuiltinProfile
+	// VendorCacheDir is where the index of the Composer dependencies is kept
+	// between runs (indexing.UserCacheDir for the server); empty keeps none.
+	VendorCacheDir string
 }
 
 type Bootstrapped struct {
 	RootPath  string
 	Framework string
 	Logger    *log.Logger
+	// vendorCacheDir is Options.VendorCacheDir.
+	vendorCacheDir string
 
 	current atomic.Pointer[settings]
 
@@ -63,8 +69,23 @@ type Bootstrapped struct {
 	// framework is Symfony. Filled by ScanSymfonyCommands, then kept current
 	// file by file with UpdateFile.
 	SymfonyCommands *frameworksymfony.CommandIndex
-	SchemaCache     *models.SchemaCache
-	Schema          *models.Schema
+	// SymfonyTemplates are the project's Twig templates; nil unless the
+	// framework is Symfony.
+	SymfonyTemplates *frameworksymfony.Templates
+	// SymfonyMessageHandlers are the Messenger handlers the indexed code
+	// declares; nil unless the framework is Symfony. Filled by
+	// ScanSymfonyMessageHandlers, then kept current file by file: an edit
+	// re-sorts only the handlers of the messages that file handles.
+	SymfonyMessageHandlers *frameworksymfony.MessageHandlers
+	// SymfonyForms knows the options of the form types; nil unless the
+	// framework is Symfony.
+	SymfonyForms *frameworksymfony.FormTypes
+	// SymfonyBundles holds where the bundles the app enables live and the
+	// routes and translations they bring; nil unless the framework is
+	// Symfony. Filled by ScanSymfonyBundles once vendor/ is indexed.
+	SymfonyBundles *frameworksymfony.BundleCatalog
+	SchemaCache    *models.SchemaCache
+	Schema         *models.Schema
 	// Views, Translations, ArrayKeys and EnvKeys read what a Laravel app
 	// names outside its classes: views, translation keys, config files and
 	// dotenv keys. Refresh forgets what they read when it changes.
@@ -79,8 +100,8 @@ type Bootstrapped struct {
 	autoloadMu      sync.Mutex
 	autoloadRead    bool
 	autoloadEntries []composer.AutoloadEntry
-	projectFiles    *projectFiles
-	vendorFiles     atomic.Pointer[map[string]struct{}]
+	projectFiles    *indexing.Budget
+	vendorFiles     indexing.VendorFiles
 
 	// modelMu guards what model analysis read, for re-analysing one file
 	// later: Schema once AnalyzeModels has set it, and the following.
@@ -116,8 +137,22 @@ func New(opts Options) *Bootstrapped {
 	var validationExtensions *frameworklaravel.ValidationExtensions
 	var validationHelpers *frameworklaravel.ValidationHelpers
 	var commands *frameworksymfony.CommandIndex
+	var templates *frameworksymfony.Templates
+	var handlers *frameworksymfony.MessageHandlers
+	var forms *frameworksymfony.FormTypes
+	var bundles *frameworksymfony.BundleCatalog
 	if opts.Framework == "symfony" {
 		commands = frameworksymfony.NewCommandIndex(index.GrammarOf)
+		templates = frameworksymfony.NewTemplates(opts.RootPath, index)
+		handlers = frameworksymfony.NewMessageHandlers()
+		bundles = frameworksymfony.NewBundleCatalog()
+		// The index holds an open file's unsaved text.
+		forms = frameworksymfony.NewFormTypes(index, func(uri string) (string, error) {
+			if src := index.GetFileSource(uri); src != "" {
+				return src, nil
+			}
+			return symbols.ReadURIText(uri)
+		})
 	}
 	if opts.Framework == "laravel" {
 		index.SetCallForwards(frameworklaravel.CallForwards())
@@ -133,25 +168,30 @@ func New(opts Options) *Bootstrapped {
 	}
 
 	ws := &Bootstrapped{
-		RootPath:             opts.RootPath,
-		Framework:            opts.Framework,
-		Logger:               opts.Logger,
-		Index:                index,
-		Container:            container.NewContainerAnalyzer(index, opts.RootPath, opts.Framework),
-		RouteIndex:           routeIndex,
-		Authorization:        authorization,
-		ValidationExtensions: validationExtensions,
-		ViewData:             viewData,
-		WordPressTemplates:   wpTemplates,
-		ValidationHelpers:    validationHelpers,
-		Aliases:              aliases,
-		SymfonyCommands:      commands,
-		SchemaCache:          models.NewSchemaCache(),
-		Views:                frameworklaravel.NewViews(opts.RootPath),
-		Translations:         frameworklaravel.NewTranslationResolver(opts.RootPath),
-		ArrayKeys:            models.NewFrameworkArrayResolver(index, opts.RootPath, opts.Framework),
-		EnvKeys:              frameworklaravel.NewEnvKeys(opts.RootPath),
-		projectFiles:         newProjectFiles(cfg.MaxIndexFiles),
+		RootPath:               opts.RootPath,
+		Framework:              opts.Framework,
+		vendorCacheDir:         opts.VendorCacheDir,
+		Logger:                 opts.Logger,
+		Index:                  index,
+		Container:              container.NewContainerAnalyzer(index, opts.RootPath, opts.Framework),
+		RouteIndex:             routeIndex,
+		Authorization:          authorization,
+		ValidationExtensions:   validationExtensions,
+		ViewData:               viewData,
+		WordPressTemplates:     wpTemplates,
+		ValidationHelpers:      validationHelpers,
+		Aliases:                aliases,
+		SymfonyCommands:        commands,
+		SymfonyTemplates:       templates,
+		SymfonyMessageHandlers: handlers,
+		SymfonyForms:           forms,
+		SymfonyBundles:         bundles,
+		SchemaCache:            models.NewSchemaCache(),
+		Views:                  frameworklaravel.NewViews(opts.RootPath),
+		Translations:           frameworklaravel.NewTranslationResolver(opts.RootPath),
+		ArrayKeys:              models.NewFrameworkArrayResolver(index, opts.RootPath, opts.Framework),
+		EnvKeys:                frameworklaravel.NewEnvKeys(opts.RootPath),
+		projectFiles:           indexing.NewBudget(cfg.MaxIndexFiles),
 	}
 	if wpTemplates != nil {
 		types := &frameworkwordpress.TemplateTypes{Data: wpTemplates, Index: index}
@@ -165,11 +205,11 @@ func New(opts Options) *Bootstrapped {
 
 type settings struct {
 	config  *config.Config
-	exclude excludeRules
+	exclude indexing.Exclude
 }
 
 func newSettings(cfg *config.Config) *settings {
-	return &settings{config: cfg, exclude: newExcludeRules(cfg.ExcludePaths)}
+	return &settings{config: cfg, exclude: indexing.NewExclude(cfg.ExcludePaths)}
 }
 
 func (ws *Bootstrapped) Config() *config.Config {
@@ -206,6 +246,7 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ws.ScanSymfonyBundles()
 	if err := ws.ScanRoutes(); err != nil {
 		return err
 	}
@@ -215,6 +256,7 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	}
 	ws.AnalyzeModels()
 	ws.ScanSymfonyCommands()
+	ws.ScanSymfonyMessageHandlers()
 	ws.Index.WarmSearchIndexes()
 	ws.Index.MarkReady()
 	return nil
@@ -237,7 +279,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	ws.logf("Indexing workspace: %s", ws.RootPath)
 
 	current := ws.current.Load()
-	ws.projectFiles.begin()
+	ws.projectFiles.Begin()
 	truncated := false
 	var ideHelperFiles []string
 	var fn filepath.WalkFunc
@@ -248,7 +290,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 			return nil
 		}
 		if info.IsDir() {
-			if current.exclude.excludesDir(ws.RootPath, path) {
+			if current.exclude.ExcludesDir(ws.RootPath, path) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -274,12 +316,12 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 			}
 			return nil
 		}
-		if !IsPHPSource(path) {
+		if !indexing.IsPHPSource(path) {
 			return nil
 		}
 		// Blade views declare no symbols; only their place is kept, for
 		// references and rename, and their PHP is read when it's needed.
-		if IsBlade(path) {
+		if indexing.IsBlade(path) {
 			ws.Index.AddTemplateFile(symbols.PathToURI(path))
 			if ws.ViewData != nil {
 				if content, err := textpos.ReadText(path); err == nil {
@@ -288,11 +330,11 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 			}
 			return nil
 		}
-		if !ws.projectFiles.admit(path) {
+		if !ws.projectFiles.Admit(path) {
 			truncated = true
 			return filepath.SkipAll
 		}
-		if IsIDEHelperFile(path) {
+		if indexing.IsIDEHelperFile(path) {
 			ideHelperFiles = append(ideHelperFiles, path)
 			return nil
 		}
@@ -318,7 +360,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 		}
 	}
 
-	count := ws.projectFiles.finish()
+	count := ws.projectFiles.Finish()
 	ws.indexUserStubs(current.config.StubsPath)
 	ws.logf("Indexed %d PHP files", count)
 	return IndexedFiles{Count: count, Truncated: truncated}
@@ -338,7 +380,7 @@ func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
 		return
 	}
 	_ = filepath.Walk(stubsPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !IsPHPSource(path) {
+		if err != nil || info.IsDir() || !indexing.IsPHPSource(path) {
 			return nil
 		}
 		if content, err := os.ReadFile(path); err == nil {
@@ -348,121 +390,161 @@ func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
 	})
 }
 func (ws *Bootstrapped) WalkSources(dir string, visit func(path string, info fs.FileInfo) error) {
-	walkSources(ws.RootPath, dir, ws.current.Load().exclude, visit)
-}
-
-func walkSources(root, dir string, exclude excludeRules, visit func(path string, info fs.FileInfo) error) {
-	// filepath.Walk doesn't follow a symbolic link it starts at, so a root
-	// opened through one would hold no files. Such a root is walked through
-	// to its directory, and the paths it reports keep the link, as the
-	// editor and the command line name them. Only the root is: a linked
-	// directory inside it stays unfollowed, as it is mid-walk, so a walk
-	// never leaves the project through one.
-	start := dir
-	if dir == root {
-		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			if target, err := filepath.EvalSymlinks(dir); err == nil {
-				start = target
-			}
-		}
-	}
-	_ = filepath.Walk(start, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if start != dir {
-			// Every path the walk reports starts with start.
-			path = dir + path[len(start):]
-		}
-		if info.IsDir() {
-			if exclude.excludesDir(root, path) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !IsPHPSource(path) {
-			return nil
-		}
-		return visit(path, info)
-	})
+	indexing.WalkSources(ws.RootPath, dir, ws.current.Load().exclude, visit)
 }
 
 func (ws *Bootstrapped) excludedDir(path string) bool {
-	return ws.current.Load().exclude.excludesDir(ws.RootPath, path)
+	return ws.current.Load().exclude.ExcludesDir(ws.RootPath, path)
 }
 
+// IndexComposerDependencies indexes the project's Composer dependencies,
+// reading back from the vendor cache, when there is one, the files that
+// haven't changed since it was written, and writing it again afterwards if
+// they differ from what it holds.
 func (ws *Bootstrapped) IndexComposerDependencies() int {
 	if ws == nil {
 		return 0
 	}
-	return ws.indexComposerDependencies(func(string) bool { return false })
+	return ws.indexComposerDependenciesCached(func(string) bool { return false })
 }
 
-func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) bool) int {
+// indexComposerDependenciesCached is indexComposerDependencies with the
+// vendor cache: after a Composer change only the files of the packages it
+// installed or updated are parsed.
+func (ws *Bootstrapped) indexComposerDependenciesCached(editorOwns func(path string) bool) int {
+	cache := indexing.OpenVendorCache(ws.vendorCacheDir, ws.RootPath, ws.Framework, ws.Index.Grammars().String())
+	count := ws.indexComposerDependencies(editorOwns, cache)
+	if err := cache.Close(); err != nil {
+		ws.logf("vendor cache: %v", err)
+	}
+	return count
+}
+
+// mayRegisterValidation flags a file in the vendor cache whose source may
+// register Laravel validation rules: it is read again when it is read back.
+const mayRegisterValidation = 1
+
+func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) bool, cache *indexing.VendorCache) int {
 
 	if ws.Aliases != nil {
 		ws.Aliases.Load()
 	}
 
 	vendorFiles := map[string]struct{}{}
-	indexVendorFile := func(path string) {
-		uri := symbols.PathToURI(path)
-		if editorOwns(path) {
-			vendorFiles[uri] = struct{}{}
-			return
-		}
-		content, err := textpos.ReadText(path)
-		if err != nil {
-			return
-		}
-		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
-		ws.ValidationExtensions.IndexFile(uri, content)
-		vendorFiles[uri] = struct{}{}
-	}
-	for _, entry := range ws.autoload() {
-		switch {
-		case entry.IsFile && entry.IsVendor:
-			indexVendorFile(entry.Path)
-		case entry.IsFile && editorOwns(entry.Path):
-		case entry.IsFile:
-			if content, err := textpos.ReadText(entry.Path); err == nil {
-				uri := symbols.PathToURI(entry.Path)
-				ws.Index.IndexFileWithSource(uri, content, symbols.SourceProject)
-				ws.ValidationExtensions.IndexFile(uri, content)
-				ws.ValidationHelpers.IndexFile(uri, content)
+	cached := 0
+	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
+		indexVendorFile := func(path string) {
+			uri := symbols.PathToURI(path)
+			if editorOwns(path) {
+				submit(func() func() {
+					return func() { vendorFiles[uri] = struct{}{} }
+				})
+				return
 			}
-		case entry.IsVendor:
-			_ = filepath.WalkDir(entry.Path, func(path string, d fs.DirEntry, err error) error {
-				if err == nil && !d.IsDir() && strings.HasSuffix(path, ".php") {
-					indexVendorFile(path)
+			submit(func() func() {
+				var stamp indexing.Stamp
+				cacheable := false
+				if cache != nil {
+					stamp, cacheable = indexing.StampOf(path)
 				}
-				return nil
+				if cacheable {
+					if commit := ws.readCachedVendorFile(cache, path, uri, stamp); commit != nil {
+						return func() {
+							commit()
+							cached++
+							vendorFiles[uri] = struct{}{}
+						}
+					}
+				}
+				content, err := textpos.ReadText(path)
+				if err != nil {
+					return nil
+				}
+				prepared := ws.Index.PrepareFile(uri, content, symbols.SourceVendor)
+				var flags byte
+				if ws.ValidationExtensions.IndexFile(uri, content) {
+					flags |= mayRegisterValidation
+				}
+				var payload []byte
+				if cacheable && int64(len(content)) == stamp.Size {
+					payload, cacheable = symbols.EncodePrepared(prepared)
+				}
+				return func() {
+					ws.Index.CommitFile(prepared)
+					vendorFiles[uri] = struct{}{}
+					if cacheable {
+						cache.Add(path, stamp, flags, payload)
+					}
+				}
 			})
 		}
-	}
-	removed := ws.Index.RemoveVendorFilesExcept(vendorFiles)
-	if previous := ws.vendorFiles.Swap(&vendorFiles); previous != nil {
-		for uri := range *previous {
-			if _, kept := vendorFiles[uri]; !kept {
-				ws.ValidationExtensions.IndexFile(uri, "")
+		for _, entry := range ws.autoload() {
+			switch {
+			case entry.IsFile && entry.IsVendor:
+				indexVendorFile(entry.Path)
+			case entry.IsFile && editorOwns(entry.Path):
+			case entry.IsFile:
+				path := entry.Path
+				submit(func() func() {
+					content, err := textpos.ReadText(path)
+					if err != nil {
+						return nil
+					}
+					uri := symbols.PathToURI(path)
+					prepared := ws.Index.PrepareFile(uri, content, symbols.SourceProject)
+					ws.ValidationExtensions.IndexFile(uri, content)
+					ws.ValidationHelpers.IndexFile(uri, content)
+					return func() { ws.Index.CommitFile(prepared) }
+				})
+			case entry.IsVendor:
+				indexing.WalkFiles(entry.Path, indexing.Workers(), func(path string, _ fs.DirEntry) {
+					if strings.HasSuffix(path, ".php") {
+						indexVendorFile(path)
+					}
+				})
 			}
+		}
+	})
+	removed := ws.Index.RemoveVendorFilesExcept(vendorFiles)
+	for uri := range ws.vendorFiles.Replace(vendorFiles) {
+		if _, kept := vendorFiles[uri]; !kept {
+			ws.ValidationExtensions.IndexFile(uri, "")
 		}
 	}
 
-	ws.logf("Indexed %d vendor PHP files from Composer dependencies, removed %d that are no longer installed", len(vendorFiles), removed)
+	ws.logf("Indexed %d vendor PHP files from Composer dependencies (%d read back from the cache), removed %d that are no longer installed", len(vendorFiles), cached, removed)
 	return len(vendorFiles)
+}
+
+// readCachedVendorFile reads the file at path back from cache when it holds
+// it with stamp, and returns what commits it, or nil.
+func (ws *Bootstrapped) readCachedVendorFile(cache *indexing.VendorCache, path, uri string, stamp indexing.Stamp) func() {
+	cached := cache.Lookup(path, stamp)
+	if cached == nil {
+		return nil
+	}
+	prepared, err := symbols.DecodePrepared(uri, cached.Payload)
+	if err != nil {
+		return nil
+	}
+	if cached.Flags&mayRegisterValidation != 0 && ws.ValidationExtensions != nil {
+		content, err := textpos.ReadText(path)
+		if err != nil {
+			return nil
+		}
+		ws.ValidationExtensions.IndexFile(uri, content)
+	}
+	return func() {
+		ws.Index.CommitFile(prepared)
+		cache.Hit(path)
+	}
 }
 
 // IsVendorFile reports whether uri is one of the files the last
 // IndexComposerDependencies indexed from the project's Composer
 // dependencies.
 func (ws *Bootstrapped) IsVendorFile(uri string) bool {
-	files := ws.vendorFiles.Load()
-	if files == nil {
-		return false
-	}
-	_, vendor := (*files)[uri]
-	return vendor
+	return ws.vendorFiles.Has(uri)
 }
 
 // ScanAuthorization reads a Laravel app's Gate abilities and middleware
@@ -473,7 +555,7 @@ func (ws *Bootstrapped) ScanAuthorization() {
 	}
 	var files []string
 	ws.WalkSources(ws.RootPath, func(path string, _ fs.FileInfo) error {
-		if IsPHPSource(path) && !IsBlade(path) {
+		if indexing.IsPHPSource(path) && !indexing.IsBlade(path) {
 			files = append(files, path)
 		}
 		return nil
@@ -491,7 +573,7 @@ func (ws *Bootstrapped) ScanRoutes() error {
 		}
 	}
 	if ws.Framework == "symfony" {
-		ws.SymfonyRoutes = frameworksymfony.DiscoverRoutes(ws.Index)
+		ws.SymfonyRoutes = frameworksymfony.DiscoverRoutes(ws.Index, ws.SymfonyBundles)
 	}
 	return nil
 }
@@ -531,6 +613,16 @@ func (ws *Bootstrapped) AnalyzeModelSchema() {
 	ws.modelMu.Unlock()
 }
 
+// ScanSymfonyBundles reads what the bundles the app enables bring: their
+// routing files and translation catalogues. It reads vendor/, so it runs once
+// the workspace and its dependencies are indexed, off any request path.
+func (ws *Bootstrapped) ScanSymfonyBundles() {
+	if ws == nil || ws.SymfonyBundles == nil {
+		return
+	}
+	ws.SymfonyBundles.Scan(ws.RootPath, ws.Index)
+}
+
 // ScanSymfonyCommands finds the console commands the project declares. It
 // reads every indexed project file, so it runs once the workspace is indexed,
 // off any request path.
@@ -541,15 +633,27 @@ func (ws *Bootstrapped) ScanSymfonyCommands() {
 	ws.SymfonyCommands.ReplaceWith(frameworksymfony.DiscoverCommands(ws.Index))
 }
 
+// ScanSymfonyMessageHandlers finds the Messenger handlers in everything
+// indexed, the app's and its dependencies'. It reads the index only, so it
+// runs once indexing is done.
+func (ws *Bootstrapped) ScanSymfonyMessageHandlers() {
+	if ws == nil || ws.SymfonyMessageHandlers == nil {
+		return
+	}
+	ws.SymfonyMessageHandlers.ReplaceWith(frameworksymfony.DiscoverMessageHandlers(ws.Index))
+}
+
 // UpdateFile keeps what the workspace derives file by file current after
-// uri was re-indexed with source: the models it declares and its console
-// commands. Its work grows with the file only.
+// uri was re-indexed with source: the models it declares, its console
+// commands and its Messenger handlers. Its work grows with the file only.
 func (ws *Bootstrapped) UpdateFile(uri, source string) {
 	if ws == nil {
 		return
 	}
 	ws.AnalyzeModelFile(uri, source)
 	ws.SymfonyCommands.UpdateFile(uri, source)
+	ws.SymfonyMessageHandlers.UpdateFile(ws.Index, uri)
+	ws.SymfonyForms.UpdateFile(uri)
 }
 
 // AnalyzeModelFile re-runs model analysis for the models declared in one file
@@ -580,11 +684,6 @@ func (ws *Bootstrapped) SchemaIsLive() bool {
 	ws.modelMu.RLock()
 	defer ws.modelMu.RUnlock()
 	return ws.Schema != nil && ws.Schema.Source == models.SchemaSourceLive
-}
-
-func IsIDEHelperFile(path string) bool {
-	base := filepath.Base(path)
-	return base == "_ide_helper_models.php" || base == "_ide_helper.php"
 }
 
 func (ws *Bootstrapped) logf(format string, args ...any) {

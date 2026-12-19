@@ -1,4 +1,4 @@
-package workspace
+package indexing
 
 import "testing"
 
@@ -16,6 +16,19 @@ func TestIsPHPSourceAndTemplate(t *testing.T) {
 		}
 		if got := IsTemplate(path); got != want[1] {
 			t.Errorf("IsTemplate(%q) = %v, want %v", path, got, want[1])
+		}
+	}
+}
+
+func TestIsIDEHelperFile(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/app/_ide_helper.php":        true,
+		"/app/_ide_helper_models.php": true,
+		"/app/ide_helper.php":         false,
+		"/app/app/Models/User.php":    false,
+	} {
+		if got := IsIDEHelperFile(path); got != want {
+			t.Errorf("IsIDEHelperFile(%q) = %v, want %v", path, got, want)
 		}
 	}
 }

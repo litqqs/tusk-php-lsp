@@ -42,50 +42,47 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 
 	switch sym.Kind {
 	case symbols.KindClass:
-		if sym.IsFinal {
+		if sym.IsFinal() {
 			sb.WriteString("final ")
 		}
-		if sym.IsAbstract {
+		if sym.IsAbstract() {
 			sb.WriteString("abstract ")
 		}
-		if sym.IsReadonly {
+		if sym.IsReadonly() {
 			sb.WriteString("readonly ")
 		}
 		sb.WriteString("class " + sym.Name)
-		if sym.Extends != "" {
-			sb.WriteString(" extends " + shortName(sym.Extends))
+		if sym.Extends() != "" {
+			sb.WriteString(" extends " + shortName(sym.Extends()))
 		}
-		if len(sym.Implements) > 0 {
-			sb.WriteString(" implements " + joinShortNames(sym.Implements))
+		if len(sym.Implements()) > 0 {
+			sb.WriteString(" implements " + joinShortNames(sym.Implements()))
 		}
 		p.showChildren(sym, &sb, doc)
 
 	case symbols.KindInterface:
 		sb.WriteString("interface " + sym.Name)
-		if len(sym.Implements) > 0 {
-			sb.WriteString(" extends " + joinShortNames(sym.Implements))
+		if len(sym.Implements()) > 0 {
+			sb.WriteString(" extends " + joinShortNames(sym.Implements()))
 		}
 		p.showChildren(sym, &sb, doc)
 
 	case symbols.KindMethod:
-		if sym.IsVirtual {
+		if sym.IsVirtual() {
 			sb.WriteString("(magic) ")
 		}
 		vis := sym.Visibility
-		if vis == "public" {
-			vis = ""
+		if vis == symbols.VisibilityNone {
+			vis = symbols.VisibilityPublic
 		}
-		if sym.IsAbstract {
+		if sym.IsAbstract() {
 			sb.WriteString("abstract ")
 		}
-		if sym.IsFinal {
+		if sym.IsFinal() {
 			sb.WriteString("final ")
 		}
-		sb.WriteString(vis)
-		if vis != "" {
-			sb.WriteString(" ")
-		}
-		if sym.IsStatic {
+		sb.WriteString(vis.String())
+		if sym.IsStatic() {
 			sb.WriteString("static ")
 		}
 		sb.WriteString("function " + sym.Name)
@@ -94,12 +91,12 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 		sb.WriteString("function " + sym.Name)
 		sb.WriteString(fmtSignature(sb.Len(), sym.Params, sym.ReturnType))
 	case symbols.KindProperty:
-		if sym.IsVirtual {
+		if sym.IsVirtual() {
 			sb.WriteString("(magic) ")
 		}
 		vis := sym.Visibility
-		if vis == "public" {
-			vis = ""
+		if vis == symbols.VisibilityNone {
+			vis = symbols.VisibilityPublic
 		}
 		t := sym.Type
 		if t == "" {
@@ -107,18 +104,18 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 		} else {
 			t = shortTypes(types.RenderTypeExpr(t))
 		}
-		sb.WriteString(vis)
-		if vis != "" {
+		sb.WriteString(vis.String())
+		if vis != symbols.VisibilityNone {
 			sb.WriteString(" ")
 		}
 		// PHP 8.4 asymmetric visibility: e.g. public private(set) string $x
-		if sym.SetVisibility != "" {
+		if sym.SetVisibility != symbols.VisibilityNone {
 			sb.WriteString(fmt.Sprintf(" %s(set) ", sym.SetVisibility))
 		}
-		if sym.IsStatic {
+		if sym.IsStatic() {
 			sb.WriteString("static ")
 		}
-		if sym.IsReadonly {
+		if sym.IsReadonly() {
 			sb.WriteString("readonly ")
 		}
 		propName := sym.Name
@@ -127,27 +124,27 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 		}
 		sb.WriteString(fmt.Sprintf("%s %s", t, propName))
 		// PHP 8.4 property hooks: e.g. { get; set; }
-		if len(sym.Hooks) > 0 {
-			hookNames := make([]string, len(sym.Hooks))
-			for i, h := range sym.Hooks {
+		if len(sym.Hooks()) > 0 {
+			hookNames := make([]string, len(sym.Hooks()))
+			for i, h := range sym.Hooks() {
 				hookNames[i] = h.Kind + ";"
 			}
 			sb.WriteString(" { " + strings.Join(hookNames, " ") + " }")
 		}
 	case symbols.KindEnum:
 		sb.WriteString("enum " + sym.Name)
-		if sym.BackedType != "" {
-			sb.WriteString(": " + sym.BackedType)
+		if sym.BackedType() != "" {
+			sb.WriteString(": " + sym.BackedType())
 		}
-		if len(sym.Implements) > 0 {
-			sb.WriteString(" implements " + joinShortNames(sym.Implements))
+		if len(sym.Implements()) > 0 {
+			sb.WriteString(" implements " + joinShortNames(sym.Implements()))
 		}
 		p.showChildren(sym, &sb, doc)
 
 	case symbols.KindEnumCase:
 		sb.WriteString("case " + sym.Name)
-		if sym.Value != "" {
-			sb.WriteString(" = " + valuePreview(sym.Value))
+		if sym.Value() != "" {
+			sb.WriteString(" = " + valuePreview(sym.Value()))
 		}
 	case symbols.KindConstant:
 		sb.WriteString("const ")
@@ -155,15 +152,15 @@ func (p *Provider) formatHoverDeclaration(sym *symbols.Symbol, doc *parser.DocBl
 			sb.WriteString(shortTypes(types.RenderTypeExpr(t)) + " ")
 		}
 		sb.WriteString(sym.Name)
-		if sym.Value != "" {
-			sb.WriteString(" = " + valuePreview(sym.Value))
+		if sym.Value() != "" {
+			sb.WriteString(" = " + valuePreview(sym.Value()))
 		}
 	case symbols.KindTrait:
 		sb.WriteString("trait " + sym.Name)
 		p.showChildren(sym, &sb, doc)
 	}
 
-	return formatAttributes(sym.Attributes) + sb.String()
+	return formatAttributes(sym.Attributes()) + sb.String()
 }
 
 func constantType(sym *symbols.Symbol, doc *parser.DocBlock) string {

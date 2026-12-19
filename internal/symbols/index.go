@@ -1,7 +1,6 @@
 package symbols
 
 import (
-	"hash/maphash"
 	"maps"
 	"slices"
 	"sort"
@@ -15,7 +14,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
 
-type SymbolKind int
+type SymbolKind uint8
 
 const (
 	KindClass SymbolKind = iota
@@ -29,7 +28,7 @@ const (
 	KindEnumCase
 )
 
-type SymbolSource int
+type SymbolSource uint8
 
 const (
 	SourceProject SymbolSource = iota
@@ -40,50 +39,30 @@ const (
 	SourceGenerated
 )
 
+// Symbol is a declaration in the index: a class-like, function, constant or
+// member. Most symbols are members, so the fields only some symbols have
+// (class-like relations, constant values, generics, hooks, attributes) sit
+// behind one pointer and are read and set through methods, and the flags are
+// bits of Flags.
 type Symbol struct {
-	Name          string
-	FQN           string
-	Kind          SymbolKind
-	Source        SymbolSource
-	URI           string
-	Range         textpos.Range
-	Visibility    string
-	SetVisibility string // PHP 8.4 asymmetric visibility (e.g. "private" in public private(set))
-	IsStatic      bool
-	IsAbstract    bool
-	IsFinal       bool
-	IsReadonly    bool
-	ReturnsByRef  bool
-	Type          string
-	DocComment    string
-	ParentFQN     string
-	Params        []ParamInfo
-	ReturnType    string
-	Children      []*Symbol
-	Implements    []string
-	Traits        []string
-	traitRules    *traitRules
-	// AliasOf is the trait method a member is an `as` alias of, under the
-	// alias's own name in the class or trait whose use block makes it.
-	AliasOf    *Symbol
-	Extends    string
-	BackedType string
-	Value      string
-	ValueType  string
-	IsVirtual  bool
-	// OwnClassOnly marks a virtual member that describes its own class only,
-	// as one a framework derives from an attribute (PHP doesn't inherit
-	// attributes): a subclass's collection isn't built with it.
-	OwnClassOnly bool
-	// IsConditional marks a class declared inside a block, such as a
-	// placeholder under `if (false)` or a polyfill under `if (!class_exists())`:
-	// its members may not be those of the class code runs with.
-	IsConditional bool
-	Templates     []TemplateParam
-	Supertypes    []Supertype
-	TypeAliases   map[string]TypeAlias
-	Hooks         []parser.PropertyHook // PHP 8.4 property hooks (get/set accessors)
-	Attributes    []Attribute
+	Name       string
+	FQN        string
+	URI        string
+	Type       string
+	DocComment string
+	ParentFQN  string
+	ReturnType string
+	Range      textpos.Range
+	Params     []ParamInfo
+	Children   []*Symbol
+	more       *symbolMore
+	Kind       SymbolKind
+	Source     SymbolSource
+	Visibility Visibility
+	// SetVisibility is PHP 8.4's asymmetric visibility, as the private in
+	// public private(set).
+	SetVisibility Visibility
+	Flags         SymbolFlags
 }
 
 func (s *Symbol) IsDeprecated() bool {
@@ -99,9 +78,9 @@ type Attribute struct {
 
 // Attribute returns the attribute with this fully qualified name, if it has one.
 func (s *Symbol) Attribute(fqn string) *Attribute {
-	for i := range s.Attributes {
-		if EqualFold(s.Attributes[i].FQN, fqn) {
-			return &s.Attributes[i]
+	for i := range s.Attributes() {
+		if EqualFold(s.Attributes()[i].FQN, fqn) {
+			return &s.Attributes()[i]
 		}
 	}
 	return nil
@@ -185,7 +164,6 @@ type Index struct {
 	fileSource           map[string]indexedText
 	diskSources          map[string]diskSource
 	parses               indexedParses
-	textSeed             maphash.Seed
 	ready                atomic.Bool // true once project + vendor indexing has completed at least once
 	generator            atomic.Pointer[classGeneratorHolder]
 	loader               atomic.Pointer[classLoaderHolder]
@@ -246,7 +224,6 @@ func NewIndexFor(grammars phpparser.GrammarRange) *Index {
 		traitUsersMap:        make(map[string][]string),
 		fileSource:           make(map[string]indexedText),
 		diskSources:          make(map[string]diskSource),
-		textSeed:             maphash.MakeSeed(),
 		generatedURIs:        make(map[string]bool),
 		generatedFrom:        make(map[string][]string),
 		files:                fileTree{windows: hostWindows},
@@ -314,7 +291,7 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 			// Class already exists — only inject virtual members from this file's docblock
 			if c.DocComment != "" {
 				doc := parser.ParseDocBlock(c.DocComment)
-				templates := templateNames(existing.Templates)
+				templates := templateNames(existing.Templates())
 				var added []*Symbol
 				seen := map[string]bool{}
 				for _, prop := range doc.Properties {
@@ -331,10 +308,10 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 						FQN:        fqn + "::" + propName,
 						Kind:       KindProperty,
 						URI:        uri,
-						Visibility: "public",
+						Visibility: VisibilityPublic,
 						Type:       resolveDocTypeString(prop.Type, resolve, templates),
 						ParentFQN:  fqn,
-						IsVirtual:  true,
+						Flags:      FlagVirtual,
 						DocComment: prop.Description,
 					}
 					added = append(added, ps)
@@ -347,7 +324,7 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 					added = append(added, docMethodSymbol(fqn, uri, method, resolve, templates))
 				}
 				idx.republishLocked(existing, func(class *Symbol) {
-					class.TypeAliases = maps.Clone(class.TypeAliases)
+					class.SetTypeAliases(maps.Clone(class.TypeAliases()))
 					indexTypeAliases(class, doc, resolve)
 					class.Children = append(slices.Clip(class.Children), added...)
 				})
@@ -358,11 +335,11 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 		} else {
 			// Class doesn't exist yet — index it normally
 			sym := &Symbol{Name: c.Name, FQN: fqn, Kind: KindClass, URI: uri, DocComment: qualifyDocTypes(c.DocComment, uses),
-				IsAbstract: c.IsAbstract, IsFinal: c.IsFinal, IsReadonly: c.IsReadonly, IsConditional: c.Conditional,
-				Implements: resolveNames(c.Implements, resolve), Traits: resolveNames(c.Traits, resolve), traitRules: newTraitRules(fqn, c.TraitRules, resolve),
+				Flags: FlagIf(FlagAbstract, c.IsAbstract) | FlagIf(FlagFinal, c.IsFinal) | FlagIf(FlagReadonly, c.IsReadonly) | FlagIf(FlagConditional, c.Conditional),
+				more:  moreOf(symbolMore{Implements: resolveNames(c.Implements, resolve), Traits: resolveNames(c.Traits, resolve), traitRules: newTraitRules(fqn, c.TraitRules, resolve)}),
 				Range: symRange(c.StartLine, c.StartCol, len(c.Name))}
 			if c.Extends != "" {
-				sym.Extends = resolve(c.Extends)
+				sym.SetExtends(resolve(c.Extends))
 			}
 			addProperties(uri, sym, c.Properties, resolve, uses)
 			addMethods(uri, sym, c.Methods, resolve, uses)
@@ -388,27 +365,78 @@ type diskSource struct {
 	clean   bool
 }
 
+// textDigest is a vendor file's FNV-1a hash. It is the same in every run, as
+// the vendor cache stores it.
+func textDigest(source string) uint64 {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(source); i++ {
+		h ^= uint64(source[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
 func (d diskSource) sameText(other diskSource) bool {
 	return d.size == other.size && d.digest == other.digest
 }
 
 func (idx *Index) IndexFileWithSource(uri string, source string, src SymbolSource) {
+	idx.CommitFile(idx.PrepareFile(uri, source, src))
+}
+
+// PreparedFile is a file parsed and turned into declarations, ready for
+// CommitFile to put in the index.
+type PreparedFile struct {
+	uri     string
+	indexed indexedText
+	disk    diskSource
+	decls   []*Symbol
+	// parse is kept for the files whose parse the index keeps (not
+	// vendor files).
+	parse indexedParse
+}
+
+// PrepareFile parses source and builds the declarations it holds without
+// changing the index, so several goroutines may prepare files at once. It
+// returns nil when uri is indexed with this text already or source can't be
+// read as PHP; CommitFile does nothing with nil.
+func (idx *Index) PrepareFile(uri string, source string, src SymbolSource) *PreparedFile {
 	indexed, disk := idx.entryFor(source, src)
 	grammars, already := idx.indexedAlready(uri, indexed, disk)
 	if already {
-		return
+		return nil
 	}
 	tree := parser.ParseTreeIn(source, grammars)
 	file := parser.FileNodeOf(source, tree)
 	if file == nil {
-		return
+		return nil
 	}
 	decls := declarationsOf(uri, source, file, &indexed, &disk)
+	p := &PreparedFile{uri: uri, indexed: indexed, disk: disk, decls: decls}
+	if src != SourceVendor {
+		p.parse = indexedParse{uri: uri, text: source, tree: tree, file: file}
+	}
+	return p
+}
+
+// CommitFile replaces the index's entries for a prepared file. Files
+// committed in the same order as IndexFileWithSource would index them end
+// up the same, duplicate declarations included: a file committed again with
+// the text it is indexed with already is left as it is, as
+// IndexFileWithSource leaves it, even when both were prepared before either
+// was committed.
+func (idx *Index) CommitFile(p *PreparedFile) {
+	if p == nil {
+		return
+	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	idx.replaceFileLocked(uri, indexed, disk, decls)
-	if src != SourceVendor {
-		idx.parses.put(indexedParse{uri: uri, text: source, tree: tree, file: file})
+	if _, already := idx.indexedAlreadyLocked(p.uri, p.indexed, p.disk); already {
+		return
+	}
+	idx.replaceFileLocked(p.uri, p.indexed, p.disk, p.decls)
+	if p.indexed.from != SourceVendor {
+		idx.parses.put(p.parse)
 	}
 }
 
@@ -416,7 +444,7 @@ func (idx *Index) entryFor(source string, src SymbolSource) (indexedText, diskSo
 	indexed := indexedText{text: source, from: src}
 	var disk diskSource
 	if src == SourceVendor {
-		disk = diskSource{size: len(source), digest: maphash.String(idx.textSeed, source)}
+		disk = diskSource{size: len(source), digest: textDigest(source)}
 	}
 	return indexed, disk
 }
@@ -424,11 +452,12 @@ func (idx *Index) entryFor(source string, src SymbolSource) (indexedText, diskSo
 func declarationsOf(uri, source string, file *parser.FileNode, indexed *indexedText, disk *diskSource) []*Symbol {
 	indexed.grammar, disk.grammar = file.Grammar, file.Grammar
 	indexed.clean, disk.clean = file.Clean, file.Clean
+	decls := fileDeclarations(uri, file)
 	if indexed.from == SourceVendor {
-		file.Detach()
+		detach(decls)
 		disk.words = newWordFilter(source)
 	}
-	return fileDeclarations(uri, file)
+	return decls
 }
 
 func (idx *Index) replaceFileLocked(uri string, indexed indexedText, disk diskSource, decls []*Symbol) {
@@ -449,6 +478,10 @@ func (idx *Index) replaceFileLocked(uri string, indexed indexedText, disk diskSo
 func (idx *Index) indexedAlready(uri string, indexed indexedText, disk diskSource) (phpparser.GrammarRange, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	return idx.indexedAlreadyLocked(uri, indexed, disk)
+}
+
+func (idx *Index) indexedAlreadyLocked(uri string, indexed indexedText, disk diskSource) (phpparser.GrammarRange, bool) {
 	grammars := idx.grammarsForLocked(indexed.from)
 	if indexed.from == SourceVendor {
 		previous, ok := idx.diskSources[uri]
@@ -536,7 +569,7 @@ func (idx *Index) addDeclarationLocked(uri string, sym *Symbol, src SymbolSource
 	}
 	kept := sym.Children[:0]
 	for _, member := range sym.Children {
-		if member.IsVirtual && idx.symbols[member.FQN] != nil {
+		if member.IsVirtual() && idx.symbols[member.FQN] != nil {
 			continue
 		}
 		idx.addSymbolWithSource(uri, member, src)
@@ -571,7 +604,7 @@ func (idx *Index) addSymbol(uri string, sym *Symbol) {
 		idx.shadowLocked(sym)
 	}
 	idx.storeSymbolLocked(sym, pendingRemovals{})
-	if len(sym.Attributes) > 0 {
+	if len(sym.Attributes()) > 0 {
 		idx.attributedSymbols.Store(true)
 	}
 	idx.fileSymbols[uri] = append(idx.fileSymbols[uri], sym)
@@ -745,10 +778,10 @@ func (idx *Index) promoteShadowedLocked(removed *Symbol, pending pendingRemovals
 
 func (idx *Index) linkTypeLocked(sym *Symbol) {
 	fqn := sym.FQN
-	if sym.Extends != "" {
-		idx.setParentLocked(fqn, sym.Extends)
+	if sym.Extends() != "" {
+		idx.setParentLocked(fqn, sym.Extends())
 	}
-	for _, parent := range sym.Implements {
+	for _, parent := range sym.Implements() {
 		idx.implementsMap[fqn] = appendUnique(idx.implementsMap[fqn], parent)
 		if sym.Kind == KindInterface {
 			idx.subInterfaceMap[parent] = appendUnique(idx.subInterfaceMap[parent], fqn)
@@ -756,7 +789,7 @@ func (idx *Index) linkTypeLocked(sym *Symbol) {
 			idx.reverseImplementsMap[parent] = appendUnique(idx.reverseImplementsMap[parent], fqn)
 		}
 	}
-	for _, tr := range sym.Traits {
+	for _, tr := range sym.Traits() {
 		idx.traitMap[fqn] = appendUnique(idx.traitMap[fqn], tr)
 		key := FoldName(tr)
 		idx.traitUsersMap[key] = appendUnique(idx.traitUsersMap[key], fqn)
@@ -874,23 +907,23 @@ func mergeEarlierLayer(sym, previous *Symbol) {
 	if sym.DocComment == "" {
 		sym.DocComment = previous.DocComment
 	}
-	if len(sym.Templates) == 0 {
-		sym.Templates = previous.Templates
+	if len(sym.Templates()) == 0 {
+		sym.SetTemplates(previous.Templates())
 	}
-	if len(sym.Supertypes) == 0 {
-		sym.Supertypes = previous.Supertypes
+	if len(sym.Supertypes()) == 0 {
+		sym.SetSupertypes(previous.Supertypes())
 	}
-	if sym.Extends == "" {
-		sym.Extends = previous.Extends
+	if sym.Extends() == "" {
+		sym.SetExtends(previous.Extends())
 	}
-	for _, impl := range previous.Implements {
-		sym.Implements = appendUnique(sym.Implements, impl)
+	for _, impl := range previous.Implements() {
+		sym.SetImplements(appendUnique(sym.Implements(), impl))
 	}
-	for _, tr := range previous.Traits {
-		sym.Traits = appendUnique(sym.Traits, tr)
+	for _, tr := range previous.Traits() {
+		sym.SetTraits(appendUnique(sym.Traits(), tr))
 	}
-	if sym.traitRules == nil {
-		sym.traitRules = previous.traitRules
+	if sym.traitRules() == nil {
+		sym.setTraitRules(previous.traitRules())
 	}
 }
 
@@ -928,11 +961,10 @@ func docMethodSymbol(classFQN, uri string, method parser.DocMethod, resolve func
 		FQN:        classFQN + "::" + method.Name,
 		Kind:       KindMethod,
 		URI:        uri,
-		Visibility: "public",
+		Visibility: VisibilityPublic,
 		ReturnType: resolveDocTypeString(method.ReturnType, resolve, templates),
 		ParentFQN:  classFQN,
-		IsVirtual:  true,
-		IsStatic:   method.IsStatic,
+		Flags:      FlagVirtual | FlagIf(FlagStatic, method.IsStatic),
 		DocComment: method.Description,
 	}
 	if len(method.Params) > 0 {
@@ -972,10 +1004,10 @@ func (idx *Index) LookupTypeAlias(ownerFQN, aliasName string) (TypeAlias, bool) 
 	defer idx.mu.RUnlock()
 
 	owner := idx.symbols[ownerFQN]
-	if owner == nil || owner.TypeAliases == nil {
+	if owner == nil || owner.TypeAliases() == nil {
 		return TypeAlias{}, false
 	}
-	alias, ok := owner.TypeAliases[aliasName]
+	alias, ok := owner.TypeAliases()[aliasName]
 	return alias, ok
 }
 
@@ -1224,7 +1256,7 @@ func withoutAbstractsImplemented(members []*Symbol) []*Symbol {
 	}
 	concrete := make(map[string]bool)
 	for _, m := range members {
-		if m.Kind == KindMethod && !m.IsAbstract {
+		if m.Kind == KindMethod && !m.IsAbstract() {
 			concrete[FoldName(m.Name)] = true
 		}
 	}
@@ -1237,7 +1269,7 @@ func withoutAbstractsImplemented(members []*Symbol) []*Symbol {
 }
 
 func isAbstractMethod(m *Symbol) bool {
-	return m.Kind == KindMethod && m.IsAbstract
+	return m.Kind == KindMethod && m.IsAbstract()
 }
 
 func (idx *Index) getClassMembersRecursive(fqn string, visited map[string]bool) []*Symbol {
@@ -1256,7 +1288,7 @@ func (idx *Index) getClassMembersRecursive(fqn string, visited map[string]bool) 
 	var own []*Symbol
 	var rules *traitRules
 	if sym, ok := idx.symbols[fqn]; ok {
-		own, rules = sym.Children, sym.traitRules
+		own, rules = sym.Children, sym.traitRules()
 		if sym.Kind == KindTrait {
 			defer delete(visited, fqn)
 		}
@@ -1284,7 +1316,7 @@ func (idx *Index) DefinitionMembers(def *Symbol) []*Symbol {
 	if idx.symbols[def.FQN] == def {
 		return idx.getClassMembersRecursive(def.FQN, make(map[string]bool))
 	}
-	return idx.membersLocked(def.Children, def.Traits, def.traitRules, def.Extends, def.Implements, map[string]bool{def.FQN: true})
+	return idx.membersLocked(def.Children, def.Traits(), def.traitRules(), def.Extends(), def.Implements(), map[string]bool{def.FQN: true})
 }
 
 func (idx *Index) membersLocked(own []*Symbol, traits []string, rules *traitRules, parent string, interfaces []string, visited map[string]bool) []*Symbol {
@@ -1373,7 +1405,7 @@ func (idx *Index) overridesInherited(classFQN, method string, kind SymbolKind) (
 			if kind == KindConstant {
 				sameName = child.Name == method
 			}
-			if child.Kind == kind && sameName && child.Visibility != "private" && (!viaTrait || child.IsAbstract) {
+			if child.Kind == kind && sameName && child.Visibility != VisibilityPrivate && (!viaTrait || child.IsAbstract()) {
 				overrides = true
 			}
 		}
@@ -1525,7 +1557,7 @@ func (idx *Index) RemoveVirtualMember(fqn string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	sym := idx.symbols[fqn]
-	if sym == nil || !sym.IsVirtual || !sym.Kind.IsMember() {
+	if sym == nil || !sym.IsVirtual() || !sym.Kind.IsMember() {
 		return
 	}
 	idx.generation.Add(1)
@@ -1561,8 +1593,8 @@ func (idx *Index) RefineProperty(fqn, fallbackType string, readonly bool) bool {
 	if refined.Type == "" || refined.Type == "mixed" || strings.HasPrefix(fallbackType, refined.Type+"<") {
 		refined.Type = fallbackType
 	}
-	refined.IsReadonly = refined.IsReadonly || readonly
-	if refined.Type != existing.Type || refined.IsReadonly != existing.IsReadonly {
+	refined.Flags.Set(FlagReadonly, refined.IsReadonly() || readonly)
+	if refined.Type != existing.Type || refined.IsReadonly() != existing.IsReadonly() {
 		idx.replaceSymbolLocked(existing, &refined)
 	}
 	return true

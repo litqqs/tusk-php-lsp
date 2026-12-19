@@ -55,6 +55,7 @@ internal/
 ├── framework/magento/           Classes Magento generates at build time; what di.xml prefers and wires; the blocks layout XML renders templates with
 ├── framework/drupal/            Whether a root is a Drupal site, module, theme or profile, and where its web root is
 ├── framework/wordpress/         Whether a root is a WordPress site, plugin or theme; the globals core sets up; the data templates get; WP-CLI stubs
+├── indexing/                    What is indexed and how: PHP sources, excludePaths, the maxIndexFiles budget, the vendor file set, the read-and-parse worker pool, the vendor cache
 ├── workspace/                   Builds the index for a root: files, Composer dependencies, framework analysis
 │
 ├── completion/ hover/        5. Features
@@ -133,11 +134,13 @@ Client                              Server
   │                                  │   - re-publish diagnostics for open files
 ```
 
-`workspace` owns these steps (`IndexWorkspace`, `IndexComposerDependencies`, `ScanRoutes`, `AnalyzeModels`, `ScanSymfonyCommands`). The LSP server runs them in the background so it can answer straight away; `tusk-php check`, `introspect` and the MCP server call `workspace.Build`, which runs them before returning.
+`workspace` owns these steps (`IndexWorkspace`, `IndexComposerDependencies`, `ScanRoutes`, `AnalyzeModels`, `ScanSymfonyCommands`). The two indexing passes take their mechanics from `indexing`: the source walk and `excludePaths`, the `maxIndexFiles` budget, and a pool of up to eight workers that read and parse files in parallel while the commits to the index happen in walk order, so a class declared twice resolves as it would one file at a time. The LSP server runs them in the background so it can answer straight away; `tusk-php check`, `introspect` and the MCP server call `workspace.Build`, which runs them before returning.
 
 Until indexing settles, unknown-symbol findings are held back, since the index isn't complete yet and they would be false. Once it settles, diagnostics for open files are published again with every rule on.
 
 Composer: project files are indexed as `SourceProject`; the PSR-0, PSR-4, classmap and `files` autoload entries of installed packages (Composer 1 and 2) as `SourceVendor`.
+
+Vendor cache: what indexing each vendor file produced (its declarations, word filter and digest) is kept on disk between runs by `indexing.VendorCache`, one file per workspace under the user cache directory (`--cache-dir`). On the next start a vendor file whose size and modification time are unchanged is decoded (`symbols.DecodePrepared`) instead of read and parsed. The cache is keyed by the executable, the project's PHP grammars, the framework and the contents of `composer.lock` and `vendor/composer/installed.json`, so a new build or a Composer change starts over; it is written to a temporary file and renamed into place, and anything that doesn't read back cleanly is parsed instead. The WebAssembly build keeps none.
 
 ## The LSP server
 

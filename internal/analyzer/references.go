@@ -8,14 +8,150 @@ import (
 	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
+	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
+	"github.com/Tusk-PHP/lsp/internal/scope"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
-	"github.com/Tusk-PHP/lsp/internal/workspace"
 )
+
+func (a *Analyzer) FindReferences(uri, source string, pos protocol.Position) []protocol.Location {
+	return a.FindAllReferences(uri, source, pos, nil)
+}
+
+// FindAllReferences finds all occurrences of the symbol at the cursor across
+// the workspace. readDocument is used to read file contents; if nil, falls back
+// to reading from the index's stored file URIs via disk.
+func (a *Analyzer) FindAllReferences(uri, source string, pos protocol.Position, readDocument func(string) string) []protocol.Location {
+	return a.References(uri, source, pos, readDocument).Locations
+}
+
+// References is FindAllReferences with the sources the locations were found in.
+func (a *Analyzer) References(uri, source string, pos protocol.Position, readDocument func(string) string) References {
+	r := a.engine.ResolverFor(uri, source)
+	ctx := sourcectx.IndexedDocument(a.index, uri, source).NameAt(pos)
+	if ctx == nil || ctx.SymbolText == "" {
+		return References{}
+	}
+	if a.mayBeLocalVariable(ctx) {
+		if locs := a.findVariableReferences(uri, source, pos, ctx.SymbolText); locs != nil {
+			return References{Locations: locs}
+		}
+	}
+	sym := a.resolveSymbolAt(r, ctx, source)
+	if sym == nil || symbols.IsBuiltin(sym) {
+		return References{}
+	}
+	refs := a.findSymbolOccurrences(r, sym, readDocument, uri, source)
+	refs.Locations = append(refs.Locations, a.diMentions(sym)...)
+	return refs
+}
+
+// resolveSymbolAtCursor resolves the word at cursor to a Symbol, handling
+// member access chains, use imports, and namespace resolution.
+func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameContext, source string) *symbols.Symbol {
+	if ctx == nil || ctx.SymbolText == "" {
+		return nil
+	}
+	if ctx.Callback != nil {
+		_, method := callbackMethod(r, ctx)
+		return method
+	}
+	word, file, pos := ctx.SymbolText, ctx.File, ctx.Position
+	if file != nil {
+		if owner, trait, method, ok := file.TraitRuleMethodAt(pos.Line, pos.Character); ok {
+			if trait != "" {
+				trait = r.ResolveClassName(trait, file)
+			}
+			return a.index.TraitRuleMethod(owner, trait, method)
+		}
+	}
+
+	// Check for member access context (->method or ::method).
+	// W1 guard: if we're in an access chain but can't resolve the receiver or
+	// the member, return nil — do not fall through to name-based lookups that
+	// would match unrelated symbols across the project.
+	if ctx.AccessKind != sourcectx.AccessNone {
+		owner := r.ReceiverTypeAt(source, pos, file)
+		if owner.BaseFQN() == "" {
+			return nil
+		}
+		return r.AccessedMemberOn(owner, word, ctx.MemberAccess())
+	}
+	if ctx.FunctionCall {
+		return r.CalledFunction(word, file.NamespaceAt(pos.Line, pos.Character))
+	}
+
+	if member := a.index.MemberDeclaredAt(ctx.URI, pos, word); member != nil {
+		return member
+	}
+
+	// Check if it's a class property declaration ($name on a property line)
+	if strings.HasPrefix(word, "$") {
+		bare := strings.TrimPrefix(word, "$")
+		classFQN := resolve.FindEnclosingClass(file, pos)
+		if classFQN != "" {
+			if sym := a.index.Lookup(classFQN + "::" + word); sym != nil {
+				return sym
+			}
+			if sym := a.index.Lookup(classFQN + "::" + bare); sym != nil && sym.Kind == symbols.KindProperty {
+				return sym
+			}
+		}
+	}
+
+	// Check if we're on a member declaration inside the enclosing type.
+	if ctx.EnclosingFQN != "" {
+		if sym := a.index.Lookup(ctx.EnclosingFQN + "::" + word); sym != nil {
+			return sym
+		}
+		if strings.HasPrefix(word, "$") {
+			if sym := a.index.Lookup(ctx.EnclosingFQN + "::" + strings.TrimPrefix(word, "$")); sym != nil {
+				return sym
+			}
+		} else if alias := a.traitAliasIn(ctx.EnclosingFQN, word); alias != nil {
+			return alias
+		}
+	}
+
+	// Try resolving as a class/interface/enum/trait name
+	if sym := a.index.Lookup(r.ResolveClassName(word, file)); sym != nil {
+		return sym
+	}
+
+	// Try direct lookup
+	if sym := a.index.Lookup(word); sym != nil {
+		return sym
+	}
+
+	return a.index.LookupStandalone(word, ctx.EnclosingFQN)
+}
+
+func (a *Analyzer) traitAliasIn(classFQN, name string) *symbols.Symbol {
+	for _, member := range a.index.TraitMembers(classFQN) {
+		if member.AliasOf() != nil && strings.EqualFold(member.Name, name) {
+			return member
+		}
+	}
+	return nil
+}
+
+// findVariableReferences finds all occurrences of a variable within its enclosing function scope.
+func (a *Analyzer) findVariableReferences(uri, source string, pos protocol.Position, varName string) []protocol.Location {
+	doc := scope.Collect(source)
+	binding := doc.BindingAt(pos)
+	if binding == nil || binding.Name != varName {
+		return nil
+	}
+	var locs []protocol.Location
+	for _, occurrence := range doc.Occurrences(binding) {
+		locs = append(locs, protocol.Location{URI: uri, Range: occurrence.Range})
+	}
+	return locs
+}
 
 // findSymbolOccurrences finds the references to sym, and to the members of
 // its family (symbols.MemberFamily), in every indexed file and in the PHP of
@@ -29,13 +165,10 @@ func (a *Analyzer) findSymbolOccurrences(r *resolve.Resolver, sym *symbols.Symbo
 	locs := target.declarations()
 	sources := make(map[string]string)
 	uris := slices.DeleteFunc(a.index.GetAllFileURIs(), func(u string) bool { return strings.HasPrefix(u, "builtin://") })
-	for i, src := range a.mentioningSources(uris, sym, readDocument) {
-		if src == "" {
-			continue
-		}
-		if found := locationsIn(uris[i], a.occurrencesInDocument(r, target, sourcectx.NewDocument(uris[i], src, a.index.GrammarOf(uris[i])), src)); len(found) > 0 {
-			locs = append(locs, found...)
-			sources[uris[i]] = src
+	for _, found := range a.occurrencesInFiles(r, uris, target, readDocument) {
+		if len(found.locs) > 0 {
+			locs = append(locs, found.locs...)
+			sources[found.locs[0].URI] = found.source
 		}
 	}
 	locs = append(locs, a.templateOccurrences(r, target, readDocument, uri, source)...)
@@ -50,31 +183,41 @@ type References struct {
 	Sources   map[string]string
 }
 
-// mentioningSources reads each file of uris and keeps its source when a token
-// in it may name sym, "" otherwise. Reading and lexing are independent per
-// file, so they run on one worker per CPU, each lexing into one buffer: most
-// files the word filter lets through don't mention sym, and their tokens
-// aren't kept.
-func (a *Analyzer) mentioningSources(uris []string, sym *symbols.Symbol, readDocument func(string) string) []string {
-	sources := make([]string, len(uris))
+// fileOccurrences are the locations of a symbol found in one file, with
+// the file's source.
+type fileOccurrences struct {
+	locs   []protocol.Location
+	source string
+}
+
+// occurrencesInFiles finds target's occurrences in each file of uris. Each
+// file is read, filtered and checked on its own, so they run on one worker
+// per CPU, each with its own fork of r and lexing
+// into one buffer: most files the word filter lets through don't mention
+// target, and their tokens aren't kept.
+func (a *Analyzer) occurrencesInFiles(r *resolve.Resolver, uris []string, target referenceTarget, readDocument func(string) string) []fileOccurrences {
+	found := make([]fileOccurrences, len(uris))
 	next := atomic.Int64{}
 	var wg sync.WaitGroup
 	for range min(runtime.GOMAXPROCS(0), len(uris)) {
 		wg.Go(func() {
+			r := r.Fork()
 			var buf []lexer.Token
 			for i := int(next.Add(1) - 1); i < len(uris); i = int(next.Add(1) - 1) {
-				src := a.sourceOf(uris[i], sym, readDocument)
-				if !mayMention(src, sym) {
+				src := a.sourceOf(uris[i], target.sym, readDocument)
+				if !mayMention(src, target.sym) {
 					continue
 				}
-				if buf = lexer.AppendLexSource(buf[:0], src, token.Latest); mentionedIn(src, buf, sym) {
-					sources[i] = src
+				if buf = lexer.AppendLexSource(buf[:0], src, token.Latest); !mentionedIn(src, buf, target.sym) {
+					continue
 				}
+				doc := sourcectx.NewDocument(uris[i], src, a.index.GrammarOf(uris[i]))
+				found[i] = fileOccurrences{locs: locationsIn(uris[i], a.occurrencesInDocument(r, target, doc, src)), source: src}
 			}
 		})
 	}
 	wg.Wait()
-	return sources
+	return found
 }
 
 // sourceOf is the open document's text, else the index's source unless the
@@ -156,7 +299,7 @@ func locationsIn(uri string, ranges []protocol.Range) []protocol.Location {
 
 func (a *Analyzer) templateOccurrences(r *resolve.Resolver, target referenceTarget, readDocument func(string) string, uri, source string) []protocol.Location {
 	templates := a.index.TemplateFileURIs()
-	if workspace.IsBlade(uri) {
+	if indexing.IsBlade(uri) {
 		locs := locationsIn(uri, a.occurrencesIn(r, target, uri, source))
 		templates = slices.DeleteFunc(templates, func(t string) bool { return t == uri })
 		return append(locs, a.otherTemplateOccurrences(r, target, readDocument, templates)...)

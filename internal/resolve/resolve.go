@@ -98,6 +98,12 @@ func (e *Engine) ResolverFor(uri, source string) *Resolver {
 	return &Resolver{Engine: e, uri: uri, uriSource: source}
 }
 
+// Fork starts a Resolver for another goroutine of r's request: on the
+// same engine and file as r, with a guard of its own.
+func (r *Resolver) Fork() *Resolver {
+	return &Resolver{Engine: r.Engine, uri: r.uri, uriSource: r.uriSource}
+}
+
 // NewResolver returns a Resolver for one request over a new Engine on index,
 // for callers that resolve once and keep no caches.
 func NewResolver(index *symbols.Index) *Resolver {
@@ -475,7 +481,7 @@ func (r *Resolver) resolveFunctionParamType(fn *parser.FunctionNode, varName str
 // argument type. E.g., new Collection(array<int, Shape>) → Collection<int, Shape>.
 func (r *Resolver) inferConstructorGenerics(classFQN string, argType ResolvedType) ResolvedType {
 	sym := r.Index.Lookup(classFQN)
-	if sym == nil || len(sym.Templates) == 0 {
+	if sym == nil || len(sym.Templates()) == 0 {
 		return ResolvedType{}
 	}
 
@@ -487,7 +493,7 @@ func (r *Resolver) inferConstructorGenerics(classFQN string, argType ResolvedTyp
 	var params []ResolvedType
 	if len(argType.Params) >= 2 {
 		// array<K, V> → bind templates in order
-		for i := range sym.Templates {
+		for i := range sym.Templates() {
 			if i < len(argType.Params) {
 				params = append(params, argType.Params[i])
 			}

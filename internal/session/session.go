@@ -20,6 +20,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/hover"
+	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/inlayhint"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
@@ -35,6 +36,8 @@ type Options struct {
 	// output (PHPStan, Pint) and the failures of native rules. Nil discards
 	// them.
 	Logger *log.Logger
+	// VendorCacheDir is workspace.Options.VendorCacheDir, for Open.
+	VendorCacheDir string
 }
 
 func (o Options) logger() *log.Logger {
@@ -94,6 +97,7 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	}
 
 	s.symfonyTranslations = frameworksymfony.NewTranslationResolver(ws.RootPath)
+	s.symfonyTranslations.SetBundles(ws.SymfonyBundles)
 
 	s.completion = completion.NewProvider(ws.Index, ws.Container, ws.Framework)
 	s.completion.SetArrayResolver(ws.ArrayKeys)
@@ -106,8 +110,14 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.completion.SetTranslationResolver(ws.Translations)
 	s.completion.SetSymfonyTranslationResolver(s.symfonyTranslations)
 	s.completion.SetSymfonyCommands(ws.SymfonyCommands)
+	s.completion.SetSymfonyTemplates(ws.SymfonyTemplates)
+	s.completion.SetSymfonyForms(ws.SymfonyForms)
+	s.completion.SetSymfonyBundles(ws.SymfonyBundles)
 	if ws.Authorization != nil {
 		s.diag.Authorization, s.diag.AuthNames = ws.Authorization, s.completion
+	}
+	if ws.SymfonyMessageHandlers != nil {
+		s.diag.MessageHandlers, s.diag.MessengerConfig = ws.SymfonyMessageHandlers, ws.Container
 	}
 
 	s.hover = hover.NewProvider(ws.Index, ws.Container, ws.Framework)
@@ -132,6 +142,10 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.analyzer.SetEnvKeys(ws.EnvKeys)
 	s.analyzer.SetSymfonyTranslationResolver(s.symfonyTranslations)
 	s.analyzer.SetSymfonyCommands(ws.SymfonyCommands)
+	s.analyzer.SetSymfonyTemplates(ws.SymfonyTemplates)
+	s.analyzer.SetSymfonyForms(ws.SymfonyForms)
+	s.analyzer.SetSymfonyMessageHandlers(ws.SymfonyMessageHandlers)
+	s.analyzer.SetSymfonyBundles(ws.SymfonyBundles)
 	s.SetConfig(cfg)
 	return s
 }
@@ -151,6 +165,7 @@ func Open(ctx context.Context, root string, opts Options) (*Session, error) {
 		Config:         project.Config,
 		Logger:         opts.logger(),
 		BuiltinProfile: project.Profile,
+		VendorCacheDir: opts.VendorCacheDir,
 	})
 	if err != nil {
 		return nil, err
@@ -227,13 +242,13 @@ func (s *Session) NativeFindings(uri, source string) []checks.Finding {
 func (s *Session) SourceFiles() []string {
 	var paths []string
 	for _, uri := range s.ws.Index.GetAllFileURIs() {
-		if path, err := symbols.URIToPath(uri); err == nil && workspace.IsPHPSource(path) {
+		if path, err := symbols.URIToPath(uri); err == nil && indexing.IsPHPSource(path) {
 			paths = append(paths, path)
 		}
 	}
 	// Blade views declare no symbols, but they are checked like the rest.
 	for _, uri := range s.ws.Index.TemplateFileURIs() {
-		if path, err := symbols.URIToPath(uri); err == nil && workspace.IsBlade(path) {
+		if path, err := symbols.URIToPath(uri); err == nil && indexing.IsBlade(path) {
 			paths = append(paths, path)
 		}
 	}

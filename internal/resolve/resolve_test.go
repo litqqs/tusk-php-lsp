@@ -264,7 +264,7 @@ class Service {
     public function foo() { $this->bar(); }
 }
 `
-		file := parser.ParseFile(source)
+		file := parser.ParseFile(source, token.Latest)
 		lines := SplitLines(source)
 		typ := r.ResolveVariableType("$this", lines, textpos.Position{Line: 3}, file)
 		if typ != "App\\Service" {
