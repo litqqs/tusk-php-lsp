@@ -280,76 +280,44 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 
 	current := ws.current.Load()
 	ws.projectFiles.Begin()
-	truncated := false
 	var ideHelperFiles []string
-	var fn filepath.WalkFunc
-	deep := 0
-	// Do not use WalkSources is for JUNCTION/SYMLINK directory, because WalkSources will skip it, but we want to index it. @author:litqqs
-	fn = func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info.IsDir() {
-			if current.exclude.ExcludesDir(ws.RootPath, path) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		isLink := info.Mode()&os.ModeIrregular != 0     // check windows Junction
-		if !isLink && info.Mode()&os.ModeSymlink != 0 { //check symlink
-			realInfo, err := os.Stat(path)
-			isLink = (err == nil && realInfo.IsDir()) // symlink directory
-		}
-		if isLink { //Junction or symlink directory
-			if deep < 9 {
-				deep++
-				d, err := os.Open(path)
-				if err == nil {
-					names, _ := d.Readdirnames(-1)
-					d.Close()
-					ws.logf("Indexing symlink directory: %s", path)
-					for _, name := range names {
-						_ = filepath.Walk(filepath.Join(path, name), fn)
+	var complete bool
+	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
+		complete = indexing.WalkScope(ws.RootPath, current.exclude, ws.projectFiles.Admit, func(path string) {
+			uri := symbols.PathToURI(path)
+			// Blade views declare no symbols; only their place is kept, for
+			// references and rename, and their PHP is read when it's needed.
+			if indexing.IsBlade(path) {
+				submit(func() func() {
+					if ws.ViewData != nil {
+						if content, err := textpos.ReadText(path); err == nil {
+							ws.ViewData.IndexFile(uri, content)
+						}
 					}
-				}
-				deep--
+					return func() { ws.Index.AddTemplateFile(uri) }
+				})
+				return
 			}
-			return nil
-		}
-		if !indexing.IsPHPSource(path) {
-			return nil
-		}
-		// Blade views declare no symbols; only their place is kept, for
-		// references and rename, and their PHP is read when it's needed.
-		if indexing.IsBlade(path) {
-			ws.Index.AddTemplateFile(symbols.PathToURI(path))
-			if ws.ViewData != nil {
-				if content, err := textpos.ReadText(path); err == nil {
-					ws.ViewData.IndexFile(symbols.PathToURI(path), content)
-				}
+			if indexing.IsIDEHelperFile(path) {
+				ideHelperFiles = append(ideHelperFiles, path)
+				return
 			}
-			return nil
-		}
-		if !ws.projectFiles.Admit(path) {
-			truncated = true
-			return filepath.SkipAll
-		}
-		if indexing.IsIDEHelperFile(path) {
-			ideHelperFiles = append(ideHelperFiles, path)
-			return nil
-		}
-		if content, err := textpos.ReadText(path); err == nil {
-			ws.Index.IndexFileWithSource(symbols.PathToURI(path), content, symbols.SourceProject)
-			ws.ViewData.IndexFile(symbols.PathToURI(path), content)
-			ws.WordPressTemplates.IndexFile(symbols.PathToURI(path), content)
-			ws.ValidationExtensions.IndexFile(symbols.PathToURI(path), content)
-			ws.ValidationHelpers.IndexFile(symbols.PathToURI(path), content)
-		}
-		return nil
-	}
-	_ = filepath.Walk(ws.RootPath, fn)
-	ws.ValidationExtensions.SetTruncated(truncated)
-	if truncated {
+			submit(func() func() {
+				content, err := textpos.ReadText(path)
+				if err != nil {
+					return nil
+				}
+				prepared := ws.Index.PrepareFile(uri, content, symbols.SourceProject)
+				ws.ViewData.IndexFile(uri, content)
+				ws.WordPressTemplates.IndexFile(uri, content)
+				ws.ValidationExtensions.IndexFile(uri, content)
+				ws.ValidationHelpers.IndexFile(uri, content)
+				return func() { ws.Index.CommitFile(prepared) }
+			})
+		})
+	})
+	ws.ValidationExtensions.SetTruncated(!complete)
+	if !complete {
 		ws.logf("%s", MaxIndexFilesWarning(current.config.MaxIndexFiles))
 	}
 
@@ -363,7 +331,7 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	count := ws.projectFiles.Finish()
 	ws.indexUserStubs(current.config.StubsPath)
 	ws.logf("Indexed %d PHP files", count)
-	return IndexedFiles{Count: count, Truncated: truncated}
+	return IndexedFiles{Count: count, Truncated: !complete}
 }
 func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
 	if stubsPath == "" {

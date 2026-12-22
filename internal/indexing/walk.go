@@ -21,13 +21,15 @@ func WalkSources(root, dir string, exclude Exclude, visit func(path string, info
 	// never leaves the project through one.
 	start := dir
 	if dir == root {
-		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if info, err := os.Lstat(dir); err == nil && (info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0) {
 			if target, err := filepath.EvalSymlinks(dir); err == nil {
 				start = target
 			}
 		}
 	}
-	_ = filepath.Walk(start, func(path string, info os.FileInfo, err error) error {
+	deep := 0
+	var walkFn filepath.WalkFunc
+	walkFn = func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -41,11 +43,33 @@ func WalkSources(root, dir string, exclude Exclude, visit func(path string, info
 			}
 			return nil
 		}
+		//check junction or symlink to directory
+		isLink := info.Mode()&os.ModeIrregular != 0     // check windows Junction
+		if !isLink && info.Mode()&os.ModeSymlink != 0 { //check symlink
+			realInfo, err := os.Stat(path)
+			isLink = (err == nil && realInfo.IsDir()) // symlink directory
+		}
+		if isLink && deep < 9 {
+			deep++
+			//WalkSources(path, path, exclude, visit)
+			d, err := os.Open(path)
+			if err == nil {
+				names, _ := d.Readdirnames(-1)
+				d.Close()
+				for _, name := range names {
+					_ = filepath.Walk(filepath.Join(path, name), walkFn)
+				}
+			}
+			deep--
+			return nil
+		}
+
 		if !IsPHPSource(path) {
 			return nil
 		}
 		return visit(path, info)
-	})
+	}
+	_ = filepath.Walk(start, walkFn)
 }
 
 // WalkScope walks the project's sources in the order they are indexed,

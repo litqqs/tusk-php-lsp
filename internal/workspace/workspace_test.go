@@ -70,3 +70,21 @@ func TestBuildIndexesLaravelRoutes(t *testing.T) {
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+func TestBuildIndexesJunction(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.DatabaseEnabled = boolPtr(false)
+
+	ws, err := Build(context.Background(), Options{
+		RootPath:       "c:/data/www/tqsite/source",
+		Framework:      "none",
+		Config:         cfg,
+		BuiltinProfile: symbols.DefaultBuiltinProfile(),
+	})
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+
+	ws.logf("ok")
+	//ws.IndexWorkspace()
+}
