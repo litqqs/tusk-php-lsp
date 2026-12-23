@@ -275,6 +275,14 @@ func (p *positions) highlightsOut(uri string, hs []protocol.DocumentHighlight) [
 	return out
 }
 
+func (p *positions) linkedEditingOut(uri string, linked *protocol.LinkedEditingRanges) *protocol.LinkedEditingRanges {
+	if linked == nil {
+		return nil
+	}
+	ranges, _ := convertEach(linked.Ranges, func(r *protocol.Range) bool { return p.convertRange(uri, r) })
+	return &protocol.LinkedEditingRanges{Ranges: ranges, WordPattern: linked.WordPattern}
+}
+
 func (p *positions) inlayHintsOut(uri string, hints []protocol.InlayHint) []protocol.InlayHint {
 	out, _ := convertEach(hints, func(h *protocol.InlayHint) bool { return convertTo(&h.Position, p.posOut(uri, h.Position)) })
 	return out
@@ -301,6 +309,20 @@ func (p *positions) typeHierarchyOut(items []protocol.TypeHierarchyItem) []proto
 		selectionConverted := p.convertRange(item.URI, &item.SelectionRange)
 		return rangeConverted || selectionConverted
 	})
+	return out
+}
+
+func (p *positions) callHierarchyItemOut(item protocol.CallHierarchyItem) protocol.CallHierarchyItem {
+	p.convertRange(item.URI, &item.Range)
+	p.convertRange(item.URI, &item.SelectionRange)
+	return item
+}
+
+func (p *positions) rangesOut(uri string, ranges []protocol.Range) []protocol.Range {
+	out := make([]protocol.Range, len(ranges))
+	for i, r := range ranges {
+		out[i] = p.rangeOut(uri, r)
+	}
 	return out
 }
 

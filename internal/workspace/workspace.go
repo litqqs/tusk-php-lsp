@@ -14,8 +14,11 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/composer"
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
@@ -38,7 +41,9 @@ type Options struct {
 type Bootstrapped struct {
 	RootPath  string
 	Framework string
-	Logger    *log.Logger
+	// Sources are the extensions the project's PHP is in, by its framework.
+	Sources indexing.Sources
+	Logger  *log.Logger
 	// vendorCacheDir is Options.VendorCacheDir.
 	vendorCacheDir string
 
@@ -84,8 +89,15 @@ type Bootstrapped struct {
 	// routes and translations they bring; nil unless the framework is
 	// Symfony. Filled by ScanSymfonyBundles once vendor/ is indexed.
 	SymfonyBundles *frameworksymfony.BundleCatalog
-	SchemaCache    *models.SchemaCache
-	Schema         *models.Schema
+	// ShopwareConfig knows the settings the config.xml files of a Shopware
+	// shop or plugin declare; nil unless the framework is Shopware.
+	ShopwareConfig *frameworkshopware.ConfigKeys
+	// DrupalHooks knows the hooks a Drupal site documents and their
+	// implementations; nil unless the framework is Drupal. Filled by
+	// ScanDrupalHooks, then kept current file by file.
+	DrupalHooks *frameworkdrupal.Hooks
+	SchemaCache *models.SchemaCache
+	Schema      *models.Schema
 	// Views, Translations, ArrayKeys and EnvKeys read what a Laravel app
 	// names outside its classes: views, translation keys, config files and
 	// dotenv keys. Refresh forgets what they read when it changes.
@@ -102,6 +114,9 @@ type Bootstrapped struct {
 	autoloadEntries []composer.AutoloadEntry
 	projectFiles    *indexing.Budget
 	vendorFiles     indexing.VendorFiles
+	// filesIndexed counts the files the project and Composer passes have
+	// put in the index since the workspace was made; see FilesIndexed.
+	filesIndexed atomic.Int64
 
 	// modelMu guards what model analysis read, for re-analysing one file
 	// later: Schema once AnalyzeModels has set it, and the following.
@@ -112,6 +127,13 @@ type Bootstrapped struct {
 }
 
 func New(opts Options) *Bootstrapped {
+	// File URIs are built from the root, so a relative root ("." from the
+	// command line) would give URIs like file:///vendor/... that point nowhere.
+	if opts.RootPath != "" {
+		if abs, err := filepath.Abs(opts.RootPath); err == nil {
+			opts.RootPath = abs
+		}
+	}
 	cfg := opts.Config
 	if cfg == nil {
 		cfg = config.DefaultConfig()
@@ -123,6 +145,10 @@ func New(opts Options) *Bootstrapped {
 	index.SetTemplateMappings(frameworklaravel.TemplateMappings())
 	if opts.Framework == "magento" {
 		index.SetClassGenerator(frameworkmagento.GeneratedClasses{})
+	}
+	var drupalHooks *frameworkdrupal.Hooks
+	if opts.Framework == "drupal" {
+		drupalHooks = frameworkdrupal.NewHooks()
 	}
 	var wpTemplates *frameworkwordpress.TemplateData
 	if opts.Framework == "wordpress" {
@@ -141,7 +167,11 @@ func New(opts Options) *Bootstrapped {
 	var handlers *frameworksymfony.MessageHandlers
 	var forms *frameworksymfony.FormTypes
 	var bundles *frameworksymfony.BundleCatalog
-	if opts.Framework == "symfony" {
+	var shopwareConfig *frameworkshopware.ConfigKeys
+	if opts.Framework == "shopware" {
+		shopwareConfig = frameworkshopware.NewConfigKeys(opts.RootPath)
+	}
+	if config.FeatureFramework(opts.Framework) == "symfony" {
 		commands = frameworksymfony.NewCommandIndex(index.GrammarOf)
 		templates = frameworksymfony.NewTemplates(opts.RootPath, index)
 		handlers = frameworksymfony.NewMessageHandlers()
@@ -170,6 +200,7 @@ func New(opts Options) *Bootstrapped {
 	ws := &Bootstrapped{
 		RootPath:               opts.RootPath,
 		Framework:              opts.Framework,
+		Sources:                indexing.SourcesFor(opts.Framework),
 		vendorCacheDir:         opts.VendorCacheDir,
 		Logger:                 opts.Logger,
 		Index:                  index,
@@ -186,6 +217,8 @@ func New(opts Options) *Bootstrapped {
 		SymfonyMessageHandlers: handlers,
 		SymfonyForms:           forms,
 		SymfonyBundles:         bundles,
+		ShopwareConfig:         shopwareConfig,
+		DrupalHooks:            drupalHooks,
 		SchemaCache:            models.NewSchemaCache(),
 		Views:                  frameworklaravel.NewViews(opts.RootPath),
 		Translations:           frameworklaravel.NewTranslationResolver(opts.RootPath),
@@ -257,6 +290,8 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	ws.AnalyzeModels()
 	ws.ScanSymfonyCommands()
 	ws.ScanSymfonyMessageHandlers()
+	ws.ScanDrupalHooks()
+	ws.ScanShopwareEntities()
 	ws.Index.WarmSearchIndexes()
 	ws.Index.MarkReady()
 	return nil
@@ -283,18 +318,28 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	var ideHelperFiles []string
 	var complete bool
 	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
-		complete = indexing.WalkScope(ws.RootPath, current.exclude, ws.projectFiles.Admit, func(path string) {
+		complete = indexing.WalkScope(ws.RootPath, ws.Sources, current.exclude, ws.projectFiles.Admit, func(path string) {
 			uri := symbols.PathToURI(path)
-			// Blade views declare no symbols; only their place is kept, for
-			// references and rename, and their PHP is read when it's needed.
+			// Blade views declare no symbols, but a Livewire 4 single-file
+			// component's class; only their place is kept, for references
+			// and rename, and their PHP is read when it's needed.
 			if indexing.IsBlade(path) {
 				submit(func() func() {
-					if ws.ViewData != nil {
-						if content, err := textpos.ReadText(path); err == nil {
-							ws.ViewData.IndexFile(uri, content)
+					var prepared *symbols.PreparedFile
+					if content, err := textpos.ReadText(path); err == nil {
+						ws.ViewData.IndexFile(uri, content)
+						// A Livewire 4 single-file component's class.
+						if class, ok := livewire.ClassSource(content); ok {
+							prepared = ws.Index.PrepareFile(uri, class, symbols.SourceProject)
 						}
 					}
-					return func() { ws.Index.AddTemplateFile(uri) }
+					return func() {
+						if prepared != nil {
+							ws.Index.CommitFile(prepared)
+						}
+						ws.Index.AddTemplateFile(uri)
+						ws.filesIndexed.Add(1)
+					}
 				})
 				return
 			}
@@ -312,7 +357,10 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 				ws.WordPressTemplates.IndexFile(uri, content)
 				ws.ValidationExtensions.IndexFile(uri, content)
 				ws.ValidationHelpers.IndexFile(uri, content)
-				return func() { ws.Index.CommitFile(prepared) }
+				return func() {
+					ws.Index.CommitFile(prepared)
+					ws.filesIndexed.Add(1)
+				}
 			})
 		})
 	})
@@ -357,8 +405,20 @@ func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
 		return nil
 	})
 }
+// FilesIndexed is how many files IndexWorkspace and the Composer pass have
+// put in the index since the workspace was made, both counted as each file
+// is committed. It only grows, so a caller reporting progress reads it at the
+// start and subtracts. The total isn't known ahead: the walk runs only a few
+// files ahead of the parsing.
+func (ws *Bootstrapped) FilesIndexed() int64 {
+	if ws == nil {
+		return 0
+	}
+	return ws.filesIndexed.Load()
+}
+
 func (ws *Bootstrapped) WalkSources(dir string, visit func(path string, info fs.FileInfo) error) {
-	indexing.WalkSources(ws.RootPath, dir, ws.current.Load().exclude, visit)
+	indexing.WalkSources(ws.RootPath, dir, ws.Sources, ws.current.Load().exclude, visit)
 }
 
 func (ws *Bootstrapped) excludedDir(path string) bool {
@@ -392,6 +452,10 @@ func (ws *Bootstrapped) indexComposerDependenciesCached(editorOwns func(path str
 // register Laravel validation rules: it is read again when it is read back.
 const mayRegisterValidation = 1
 
+// vendorCommitBatch is how many vendor files are committed to the index
+// under one lock.
+const vendorCommitBatch = 256
+
 func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) bool, cache *indexing.VendorCache) int {
 
 	if ws.Aliases != nil {
@@ -400,6 +464,16 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 
 	vendorFiles := map[string]struct{}{}
 	cached := 0
+	// Files are committed in batches, in walk order: one lock per file
+	// keeps the workers, which read the index before parsing, waiting.
+	batch := make([]*symbols.PreparedFile, 0, vendorCommitBatch)
+	commit := func(p *symbols.PreparedFile) {
+		batch = append(batch, p)
+		if len(batch) == vendorCommitBatch {
+			ws.Index.CommitFiles(batch)
+			batch = batch[:0]
+		}
+	}
 	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
 		indexVendorFile := func(path string) {
 			uri := symbols.PathToURI(path)
@@ -416,11 +490,12 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 					stamp, cacheable = indexing.StampOf(path)
 				}
 				if cacheable {
-					if commit := ws.readCachedVendorFile(cache, path, uri, stamp); commit != nil {
+					if read := ws.readCachedVendorFile(cache, path, uri, stamp, commit); read != nil {
 						return func() {
-							commit()
+							read()
 							cached++
 							vendorFiles[uri] = struct{}{}
+							ws.filesIndexed.Add(1)
 						}
 					}
 				}
@@ -438,8 +513,9 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 					payload, cacheable = symbols.EncodePrepared(prepared)
 				}
 				return func() {
-					ws.Index.CommitFile(prepared)
+					commit(prepared)
 					vendorFiles[uri] = struct{}{}
+					ws.filesIndexed.Add(1)
 					if cacheable {
 						cache.Add(path, stamp, flags, payload)
 					}
@@ -462,17 +538,21 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 					prepared := ws.Index.PrepareFile(uri, content, symbols.SourceProject)
 					ws.ValidationExtensions.IndexFile(uri, content)
 					ws.ValidationHelpers.IndexFile(uri, content)
-					return func() { ws.Index.CommitFile(prepared) }
+					return func() {
+						commit(prepared)
+						ws.filesIndexed.Add(1)
+					}
 				})
 			case entry.IsVendor:
 				indexing.WalkFiles(entry.Path, indexing.Workers(), func(path string, _ fs.DirEntry) {
-					if strings.HasSuffix(path, ".php") {
+					if strings.HasSuffix(path, ".php") || ws.Sources.Has(path) && !indexing.IsTemplate(path) {
 						indexVendorFile(path)
 					}
 				})
 			}
 		}
 	})
+	ws.Index.CommitFiles(batch)
 	removed := ws.Index.RemoveVendorFilesExcept(vendorFiles)
 	for uri := range ws.vendorFiles.Replace(vendorFiles) {
 		if _, kept := vendorFiles[uri]; !kept {
@@ -486,7 +566,7 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 
 // readCachedVendorFile reads the file at path back from cache when it holds
 // it with stamp, and returns what commits it, or nil.
-func (ws *Bootstrapped) readCachedVendorFile(cache *indexing.VendorCache, path, uri string, stamp indexing.Stamp) func() {
+func (ws *Bootstrapped) readCachedVendorFile(cache *indexing.VendorCache, path, uri string, stamp indexing.Stamp, commit func(*symbols.PreparedFile)) func() {
 	cached := cache.Lookup(path, stamp)
 	if cached == nil {
 		return nil
@@ -503,7 +583,7 @@ func (ws *Bootstrapped) readCachedVendorFile(cache *indexing.VendorCache, path, 
 		ws.ValidationExtensions.IndexFile(uri, content)
 	}
 	return func() {
-		ws.Index.CommitFile(prepared)
+		commit(prepared)
 		cache.Hit(path)
 	}
 }
@@ -523,7 +603,7 @@ func (ws *Bootstrapped) ScanAuthorization() {
 	}
 	var files []string
 	ws.WalkSources(ws.RootPath, func(path string, _ fs.FileInfo) error {
-		if indexing.IsPHPSource(path) && !indexing.IsBlade(path) {
+		if ws.Sources.Has(path) && !indexing.IsBlade(path) {
 			files = append(files, path)
 		}
 		return nil
@@ -540,7 +620,7 @@ func (ws *Bootstrapped) ScanRoutes() error {
 			return err
 		}
 	}
-	if ws.Framework == "symfony" {
+	if config.FeatureFramework(ws.Framework) == "symfony" {
 		ws.SymfonyRoutes = frameworksymfony.DiscoverRoutes(ws.Index, ws.SymfonyBundles)
 	}
 	return nil
@@ -555,9 +635,11 @@ func (ws *Bootstrapped) AnalyzeModelClasses() {
 	if ws == nil {
 		return
 	}
-	switch ws.Framework {
+	switch config.FeatureFramework(ws.Framework) {
 	case "laravel":
 		ws.castDependents.replaceAll(models.AnalyzeEloquentModels(ws.Index, ws.RootPath))
+		// Livewire computed properties are members made from methods too.
+		livewire.AddAllComputedProperties(ws.Index)
 	case "symfony":
 		models.AnalyzeDoctrineEntities(ws.Index, ws.RootPath)
 	}
@@ -611,6 +693,26 @@ func (ws *Bootstrapped) ScanSymfonyMessageHandlers() {
 	ws.SymfonyMessageHandlers.ReplaceWith(frameworksymfony.DiscoverMessageHandlers(ws.Index))
 }
 
+// ScanDrupalHooks finds the hooks a Drupal site documents in its *.api.php
+// files and the functions and methods that implement them. It reads the
+// index only, so it runs once indexing is done.
+func (ws *Bootstrapped) ScanDrupalHooks() {
+	if ws == nil || ws.DrupalHooks == nil {
+		return
+	}
+	ws.DrupalHooks.ReplaceWith(frameworkdrupal.DiscoverHooks(ws.Index))
+}
+
+// ScanShopwareEntities finds the DAL entities a Shopware project's indexed
+// code defines, whose repositories are container services. It reads the
+// index only, so it runs once indexing is done.
+func (ws *Bootstrapped) ScanShopwareEntities() {
+	if ws == nil {
+		return
+	}
+	ws.Container.ScanShopwareEntities()
+}
+
 // UpdateFile keeps what the workspace derives file by file current after
 // uri was re-indexed with source: the models it declares, its console
 // commands and its Messenger handlers. Its work grows with the file only.
@@ -619,9 +721,14 @@ func (ws *Bootstrapped) UpdateFile(uri, source string) {
 		return
 	}
 	ws.AnalyzeModelFile(uri, source)
+	if config.FeatureFramework(ws.Framework) == "laravel" {
+		livewire.AddComputedProperties(ws.Index, uri)
+	}
 	ws.SymfonyCommands.UpdateFile(uri, source)
 	ws.SymfonyMessageHandlers.UpdateFile(ws.Index, uri)
 	ws.SymfonyForms.UpdateFile(uri)
+	ws.DrupalHooks.UpdateFile(ws.Index, uri)
+	ws.Container.UpdateShopwareEntities(uri)
 }
 
 // AnalyzeModelFile re-runs model analysis for the models declared in one file

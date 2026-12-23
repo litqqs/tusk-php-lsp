@@ -1,14 +1,15 @@
 package analyzer
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"sort"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/rule"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
 )
 
 type importCodeActionLine struct {
@@ -87,11 +88,11 @@ func (a *Analyzer) importOrganizeImportsAction(uri string, toks codeTokens, tree
 		if importKindOrder(left.useStmt.Kind) != importKindOrder(right.useStmt.Kind) {
 			return importKindOrder(left.useStmt.Kind) < importKindOrder(right.useStmt.Kind)
 		}
-		if !strings.EqualFold(left.useStmt.FullName, right.useStmt.FullName) {
-			return strings.ToLower(left.useStmt.FullName) < strings.ToLower(right.useStmt.FullName)
+		if !token.EqualFold(left.useStmt.FullName, right.useStmt.FullName) {
+			return token.FoldName(left.useStmt.FullName) < token.FoldName(right.useStmt.FullName)
 		}
-		if !strings.EqualFold(left.useStmt.Alias, right.useStmt.Alias) {
-			return strings.ToLower(left.useStmt.Alias) < strings.ToLower(right.useStmt.Alias)
+		if !token.EqualFold(left.useStmt.Alias, right.useStmt.Alias) {
+			return token.FoldName(left.useStmt.Alias) < token.FoldName(right.useStmt.Alias)
 		}
 		return left.text < right.text
 	})

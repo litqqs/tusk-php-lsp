@@ -5,15 +5,19 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/models"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type Provider struct {
@@ -32,6 +36,8 @@ type Provider struct {
 	symfonyTemplates    *frameworksymfony.Templates
 	symfonyForms        *frameworksymfony.FormTypes
 	symfonyBundles      *frameworksymfony.BundleCatalog
+	shopwareConfig      *frameworkshopware.ConfigKeys
+	drupalHooks         *frameworkdrupal.Hooks
 	validation          *frameworklaravel.ValidationRules
 	// lazyDocumentation and lazyDetail leave those properties of member
 	// items to completionItem/resolve, for clients that ask for them later.
@@ -98,6 +104,12 @@ func (p *Provider) SetSymfonyTemplates(templates *frameworksymfony.Templates) {
 // the name argument of a console application's find(), get() and has().
 func (p *Provider) SetSymfonyCommands(commands *frameworksymfony.CommandIndex) {
 	p.symfonyCommands = commands
+}
+
+// SetShopwareConfig gives completion the settings a Shopware project's
+// config.xml files declare, for the key SystemConfigService takes.
+func (p *Provider) SetShopwareConfig(keys *frameworkshopware.ConfigKeys) {
+	p.shopwareConfig = keys
 }
 
 // SetSymfonyBundles gives completion the routes the app imports from its
@@ -172,6 +184,9 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 			return sanitizeCompletions(items)
 		}
 	}
+	if hook, ok := p.drupalHookArg(r, ctx); ok {
+		return sanitizeCompletions(p.completeDrupalHooks(hook))
+	}
 	rk := newNameRanker(file.Namespace, file.Uses)
 
 	switch ctx.AccessKind {
@@ -222,8 +237,17 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 				return sanitizeCompletions(p.completeAuthNames(name, pos))
 			}
 		}
+		if p.framework == "laravel" && frameworklaravel.FilamentFieldArg(r, file, arg) {
+			return sanitizeCompletions(p.completeFilamentFields(r, uri, source, file, arg, pos))
+		}
 	}
-	if p.framework == "symfony" && inArg {
+	if inArg && p.shopwareConfig != nil {
+		receiverType := func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) }
+		if keyCtx, ok := frameworkshopware.ConfigKeyArg(p.index, arg, receiverType); ok {
+			return sanitizeCompletions(p.completeShopwareConfigKeys(keyCtx, pos))
+		}
+	}
+	if config.FeatureFramework(p.framework) == "symfony" && inArg {
 		if frameworksymfony.IsRouteNameArg(arg) {
 			return sanitizeCompletions(p.completeSymfonyRouteNames(arg.Partial, arg.Quote))
 		}
@@ -237,7 +261,7 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 			}
 		}
 	}
-	if p.framework == "symfony" && p.symfonyForms != nil {
+	if config.FeatureFramework(p.framework) == "symfony" && p.symfonyForms != nil {
 		if keyArg, ok := ctx.ArrayKeyArg(); ok {
 			receiverType := func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) }
 			if formType, ok := frameworksymfony.FormOptionsArg(p.index, keyArg, receiverType, func(name string) string { return r.ResolveClassName(name, file) }); ok {
@@ -249,7 +273,7 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 			}
 		}
 	}
-	if p.framework == "symfony" {
+	if config.FeatureFramework(p.framework) == "symfony" {
 		parameterArg, ok := arg, inArg
 		if !ok {
 			parameterArg, ok = ctx.AttributeArg()
@@ -283,7 +307,7 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	if w := strings.Fields(strings.TrimSpace(prefix)); len(w) > 0 {
 		lastWord = w[len(w)-1]
 	}
-	if lastWord == "" || strings.HasPrefix("$this", strings.ToLower(lastWord)) {
+	if lastWord == "" || strings.HasPrefix("$this", strings.ToLower(lastWord)) { // not a PHP name
 		if file != nil {
 			if resolve.FindEnclosingClass(file, pos) != "" {
 				items = append(items, protocol.CompletionItem{
@@ -324,10 +348,10 @@ func filterByPrefix(items []protocol.CompletionItem, prefix string) []protocol.C
 	if prefix == "" {
 		return items
 	}
-	lp := strings.ToLower(prefix)
+	lp := token.FoldName(prefix)
 	var filtered []protocol.CompletionItem
 	for _, item := range items {
-		if strings.HasPrefix(strings.ToLower(item.Label), lp) {
+		if strings.HasPrefix(token.FoldName(item.Label), lp) {
 			filtered = append(filtered, item)
 		}
 	}

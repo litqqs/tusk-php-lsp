@@ -1,12 +1,13 @@
 package resolve
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // Receiver is the receiver of the member access at a position: its type,
@@ -54,6 +55,21 @@ func (r *Resolver) CallTypeAt(source string, pos textpos.Position, file *parser.
 	return ResolvedType{}
 }
 
+// PropertyTypeAt is the type of the property read at pos, `->name` or
+// `?->name`, as the chain types it: with the type arguments its PHPDoc or
+// the container (InjectedProperty) gives it.
+func (r *Resolver) PropertyTypeAt(source string, pos textpos.Position, file *parser.FileNode) ResolvedType {
+	if file == nil {
+		return ResolvedType{}
+	}
+	lines := r.Lines(source)
+	t := r.syntaxTree(lines, file)
+	if access, ok := ast.MemberAccessAt(t.root, t.offset(pos)).(*ast.PropertyFetch); ok {
+		return r.typeOf(t, access, nil, ExprContext{Lines: lines, Pos: pos, File: file})
+	}
+	return ResolvedType{}
+}
+
 // ReceiverTypeAt is the type of ReceiverAt's receiver.
 func (r *Resolver) ReceiverTypeAt(source string, pos textpos.Position, file *parser.FileNode) ResolvedType {
 	recv, _ := r.ReceiverAt(source, pos, file)
@@ -87,7 +103,7 @@ func (r *Resolver) nodeContext(file *parser.FileNode, e ast.Expr) (*syntaxTree, 
 // self, static or parent, so SELF:: and Parent:: resolve like their lower-case
 // forms; any other name is returned as it is.
 func ClassKeyword(target string) string {
-	switch lower := strings.ToLower(target); lower {
+	switch lower := token.FoldName(target); lower {
 	case "self", "static", "parent":
 		return lower
 	}
@@ -115,7 +131,7 @@ func (r *Resolver) ResolveClassNameLoose(name string, file *parser.FileNode) str
 	// Check use statements
 	parts := strings.SplitN(name, "\\", 2)
 	for _, u := range file.Uses {
-		if symbols.EqualFold(u.Alias, parts[0]) {
+		if token.EqualFold(u.Alias, parts[0]) {
 			if len(parts) > 1 {
 				return r.declaredClassName(u.FullName + "\\" + parts[1])
 			}

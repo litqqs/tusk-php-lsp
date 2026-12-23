@@ -4,9 +4,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // ImportReferencesOf finds which of uses, the imports of src, src refers to:
@@ -272,7 +272,7 @@ func nameHead(name string) (head string, qualified, ok bool) {
 	if rest == "" || rest[0] != '\\' {
 		return head, false, true
 	}
-	if strings.EqualFold(head, "namespace") {
+	if token.EqualFold(head, "namespace") {
 		return "", false, false
 	}
 	return head, true, true

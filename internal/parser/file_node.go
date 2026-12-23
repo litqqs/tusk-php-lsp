@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/strict"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 func ParseFile(source string, version token.Version) *FileNode {
@@ -272,14 +272,14 @@ func (b *fileNodeBuilder) define(call *ast.Call) (ConstantNode, bool) {
 
 func (b *fileNodeBuilder) callsGlobalDefine(callee string) bool {
 	if fullyQualified, ok := strings.CutPrefix(callee, "\\"); ok {
-		return strings.EqualFold(fullyQualified, "define")
+		return token.EqualFold(fullyQualified, "define")
 	}
 	for _, u := range b.ns.Uses {
-		if u.Kind == "function" && strings.EqualFold(u.Alias, callee) {
-			return strings.EqualFold(u.FullName, "define")
+		if u.Kind == "function" && token.EqualFold(u.Alias, callee) {
+			return token.EqualFold(u.FullName, "define")
 		}
 	}
-	return strings.EqualFold(callee, "define")
+	return token.EqualFold(callee, "define")
 }
 
 func (b *fileNodeBuilder) argument(args *ast.ArgList, position int, name string) ast.Expr {
@@ -458,8 +458,8 @@ func (b *fileNodeBuilder) body(members []ast.Member, readonly bool) classBody {
 			}
 			method := b.method(m)
 			body.methods = append(body.methods, method)
-			if strings.EqualFold(method.Name, "__construct") {
-				body.properties = append(body.properties, b.promoted(m.Params, readonly)...)
+			if token.EqualFold(method.Name, "__construct") {
+				body.properties = append(body.properties, b.promoted(m.Params, readonly, method.DocComment)...)
 			}
 		case *ast.Property:
 			body.properties = append(body.properties, b.properties(m, readonly)...)
@@ -575,12 +575,19 @@ func (b *fileNodeBuilder) properties(p *ast.Property, readonly bool) []PropertyN
 	return nodes
 }
 
-func (b *fileNodeBuilder) promoted(params []*ast.Param, readonly bool) []PropertyNode {
+// promoted are the properties a constructor promotes. One with no docblock
+// of its own takes the type the constructor's @param gives its parameter, as
+// PHPStan reads it: `@param EntityRepository<ProductCollection> $products`.
+func (b *fileNodeBuilder) promoted(params []*ast.Param, readonly bool, ctorDoc string) []PropertyNode {
 	var nodes []PropertyNode
 	for _, p := range params {
 		mods := modifiers(p.Modifiers)
 		if !mods.promotes || p.Var == nil {
 			continue
+		}
+		doc := b.doc(p.Doc)
+		if doc == "" && ctorDoc != "" {
+			doc = promotedParamDoc(ctorDoc, b.text(p.Var))
 		}
 		line, col := b.position(p.Var.Start)
 		nodes = append(nodes, PropertyNode{
@@ -591,7 +598,7 @@ func (b *fileNodeBuilder) promoted(params []*ast.Param, readonly bool) []Propert
 			SetVisibility: mods.setVisibility,
 			IsReadonly:    mods.readonly || readonly,
 			Attributes:    b.attributes(p.Attrs),
-			DocComment:    b.doc(p.Doc),
+			DocComment:    doc,
 			StartLine:     line,
 			StartCol:      col,
 			Hooks:         b.hooks(p.Hooks),
@@ -606,7 +613,7 @@ func (b *fileNodeBuilder) hooks(hooks []*ast.PropertyHook) []PropertyHook {
 		if h.Name == nil {
 			continue
 		}
-		if kind := strings.ToLower(b.text(h.Name)); kind == "get" || kind == "set" {
+		if kind := token.FoldName(b.text(h.Name)); kind == "get" || kind == "set" {
 			kinds = append(kinds, PropertyHook{Kind: kind})
 		}
 	}
@@ -816,9 +823,14 @@ func (b *fileNodeBuilder) typeText(t ast.Type) string {
 }
 
 func (b *fileNodeBuilder) scalar(e ast.Expr) string {
-	switch e.(type) {
+	switch e := e.(type) {
 	case *ast.Literal, *ast.ConstFetch:
 		return b.text(e)
+	case *ast.ClassConstFetch:
+		// X::class names a class, as Filament's `$model = Customer::class`.
+		if _, named := e.Class.(*ast.ConstFetch); named && e.Name != nil && token.EqualFold(b.text(e.Name), "class") {
+			return b.text(e)
+		}
 	}
 	return ""
 }

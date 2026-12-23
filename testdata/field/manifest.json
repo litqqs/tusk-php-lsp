@@ -94,5 +94,35 @@
     "exclude": [
       "Test"
     ]
+  },
+  {
+    "name": "drupal",
+    "fetch": "scripts/fetch-drupal.sh",
+    "root": "testdata/drupal",
+    "paths": [
+      "web/core/lib",
+      "web/core/modules",
+      "web/modules/contrib"
+    ],
+    "exclude": [
+      "tests",
+      "Tests",
+      "phpstan_rules",
+      "coding_standards"
+    ]
+  },
+  {
+    "name": "shopware",
+    "fetch": "scripts/fetch-shopware.sh",
+    "root": "testdata/shopware",
+    "paths": [
+      "vendor/shopware/core",
+      "custom/plugins"
+    ],
+    "exclude": [
+      "Test",
+      "DevOps",
+      "vendor-bin"
+    ]
   }
 ]

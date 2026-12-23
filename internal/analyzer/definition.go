@@ -3,15 +3,18 @@ package analyzer
 import (
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // DefinitionResult is the extended return shape from FindDefinitionWithManual.
@@ -53,7 +56,7 @@ func (a *Analyzer) classKeywordFQN(word string, ctx *sourcectx.CursorContext) st
 	if ctx == nil || ctx.AccessKind != sourcectx.AccessNone || ctx.EnclosingFQN == "" {
 		return ""
 	}
-	switch strings.ToLower(word) {
+	switch token.FoldName(word) {
 	case "self", "static":
 		return ctx.EnclosingFQN
 	case "parent":
@@ -120,6 +123,9 @@ func (a *Analyzer) resolveDefinitionSymbol(r *resolve.Resolver, uri, source stri
 	if l := a.frameworkDefinition(r, ctx); l != nil {
 		return definitionTarget{loc: l}
 	}
+	if l := a.filamentFieldDefinition(r, uri, source, ctx); l != nil {
+		return definitionTarget{loc: l}
+	}
 	return a.symbolTarget(r, uri, source, ctx)
 }
 
@@ -127,15 +133,21 @@ func (a *Analyzer) frameworkDefinition(r *resolve.Resolver, ctx *sourcectx.Curso
 	if l := a.symfonyFormOptionDefinition(r, ctx); l != nil {
 		return l
 	}
+	if l := a.drupalHookDefinition(r, ctx); l != nil {
+		return l
+	}
 	if arg, ok := ctx.CallArg(); ok {
 		if l := a.definitionForCallArg(r, arg, ctx.File); l != nil {
 			return l
 		}
-	} else if arg, ok := ctx.AttributeArg(); ok && a.framework == "symfony" {
+	} else if arg, ok := ctx.AttributeArg(); ok && config.FeatureFramework(a.framework) == "symfony" {
 		if l := a.symfonyParameterDefinition(r, arg, ctx.File); l != nil {
 			return l
 		}
 		if l := a.symfonyTemplateDefinition(r, arg, ctx.File); l != nil {
+			return l
+		}
+		if l := a.autowireServiceDefinition(arg); l != nil {
 			return l
 		}
 	}
@@ -262,7 +274,15 @@ func (a *Analyzer) definitionForCallArg(r *resolve.Resolver, arg ast.CallArg, fi
 			return a.authNameDefinition(r, file, name)
 		}
 	}
-	if a.framework == "symfony" {
+	if a.shopwareConfig != nil {
+		if ctx, ok := frameworkshopware.ConfigKeyArg(a.index, arg, func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) }); ok {
+			if field := a.shopwareConfig.Find(ctx.Key); field != nil {
+				return &protocol.Location{URI: field.URI, Range: field.Range}
+			}
+			return nil
+		}
+	}
+	if config.FeatureFramework(a.framework) == "symfony" {
 		return a.symfonyCallArgDefinition(r, arg, file)
 	}
 	return nil
@@ -295,7 +315,7 @@ func (a *Analyzer) symfonyCallArgDefinition(r *resolve.Resolver, arg ast.CallArg
 // symfonyFormOptionDefinition is where the form type of an options array
 // defines the option whose key the cursor is on, or nil.
 func (a *Analyzer) symfonyFormOptionDefinition(r *resolve.Resolver, ctx *sourcectx.CursorContext) *protocol.Location {
-	if a.symfonyForms == nil || a.framework != "symfony" {
+	if a.symfonyForms == nil || config.FeatureFramework(a.framework) != "symfony" {
 		return nil
 	}
 	arg, ok := ctx.ArrayKeyArg()
@@ -332,6 +352,23 @@ func (a *Analyzer) symfonyTemplateDefinition(r *resolve.Resolver, arg ast.CallAr
 	return nil
 }
 
+// FindYAMLDefinition answers go-to-definition in a YAML document: in a
+// Symfony config file or a Drupal services file, the service it references
+// with `@…`, or the container parameter or env key it references in `%…%`.
+func (a *Analyzer) FindYAMLDefinition(uri, source string, pos protocol.Position) *protocol.Location {
+	if !container.IsConfigYAML(a.framework, uri) {
+		return nil
+	}
+	if ref, ok := frameworksymfony.YAMLServiceIn(source, pos); ok {
+		return a.serviceLocation(ref.Name)
+	}
+	ctx, ok := frameworksymfony.YAMLParameterIn(source, pos)
+	if !ok {
+		return nil
+	}
+	return a.parameterLocation(ctx)
+}
+
 // symfonyParameterDefinition is where the container parameter or env key a
 // parameter argument names is defined, or nil.
 func (a *Analyzer) symfonyParameterDefinition(r *resolve.Resolver, arg ast.CallArg, file *parser.FileNode) *protocol.Location {
@@ -339,7 +376,30 @@ func (a *Analyzer) symfonyParameterDefinition(r *resolve.Resolver, arg ast.CallA
 		return nil
 	}
 	ctx, ok := frameworksymfony.ParameterArg(a.index, arg, func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) })
-	if !ok || ctx.Name == "" {
+	if !ok {
+		return nil
+	}
+	return a.parameterLocation(ctx)
+}
+
+// autowireServiceDefinition is where the service #[Autowire] names is
+// defined: its configuration, or for a Shopware repository the entity's
+// definition.
+func (a *Analyzer) autowireServiceDefinition(arg ast.CallArg) *protocol.Location {
+	id, ok := frameworksymfony.AutowireService(arg)
+	if !ok || a.container == nil {
+		return nil
+	}
+	if binding := a.container.LookupBinding(id); binding != nil && binding.DefinitionURI != "" {
+		return &protocol.Location{URI: binding.DefinitionURI, Range: binding.Definition}
+	}
+	return nil
+}
+
+// parameterLocation is where the container parameter or env key ctx names
+// is defined, or nil.
+func (a *Analyzer) parameterLocation(ctx *frameworksymfony.ParameterContext) *protocol.Location {
+	if ctx.Name == "" {
 		return nil
 	}
 	if ctx.Kind == frameworksymfony.ParameterEnv {
@@ -372,7 +432,7 @@ func (a *Analyzer) definitionForVariable(r *resolve.Resolver, varName string, so
 func (a *Analyzer) definitionForContainerArg(r *resolve.Resolver, ctx *sourcectx.CursorContext, preferType bool) *protocol.Location {
 	file := ctx.File
 	call, args := ast.CallAt(file.Tree, ctx.Offset)
-	if call == nil || len(args.Args) == 0 || container.ResolvingArgs(file.Source, call) == nil {
+	if call == nil || len(args.Args) == 0 || !a.container.ResolvesFromContainer(r, file.Source, file, call) {
 		return nil
 	}
 	first := args.Args[0].Value

@@ -1,19 +1,20 @@
 package analyzer
 
 import (
+	"context"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/scope"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // parameterOwner is the function or method that declares the parameter
@@ -35,7 +36,7 @@ func (a *Analyzer) parameterOwner(uri string, binding *scope.Binding) *symbols.S
 	}
 	var owner *symbols.Symbol
 	for _, sym := range a.index.GetFileSymbols(uri) {
-		if sym.Kind != kind || !symbols.EqualFold(sym.Name, binding.Scope.Name) || !containsRange(binding.Scope.Range, sym.Range) || comparePosition(sym.Range.End, binding.Decl.Start) > 0 {
+		if sym.Kind != kind || !token.EqualFold(sym.Name, binding.Scope.Name) || !containsRange(binding.Scope.Range, sym.Range) || comparePosition(sym.Range.End, binding.Decl.Start) > 0 {
 			continue
 		}
 		if owner == nil || comparePosition(owner.Range.Start, sym.Range.Start) < 0 {
@@ -56,7 +57,7 @@ func (a *Analyzer) promotedParameterOwner(prop *symbols.Symbol, uri, source stri
 		src = a.index.GetFileSource(prop.URI)
 	}
 	binding := scope.Collect(src).BindingAt(prop.Range.Start)
-	if binding == nil || binding.Name != prop.Name || binding.Scope == nil || !symbols.EqualFold(binding.Scope.Name, "__construct") {
+	if binding == nil || binding.Name != prop.Name || binding.Scope == nil || !token.EqualFold(binding.Scope.Name, "__construct") {
 		return nil
 	}
 	return a.parameterOwner(prop.URI, binding)
@@ -73,7 +74,7 @@ func containsRange(outer, inner protocol.Range) bool {
 // the constructor) and in `parent::__construct(…)`. A call that can't be
 // resolved is left as it is. source is uri's text, which may be newer than
 // the index's.
-func (a *Analyzer) namedArgumentEdits(callable *symbols.Symbol, param, newName string, readDocument func(string) string, uri, source string) map[string][]protocol.TextEdit {
+func (a *Analyzer) namedArgumentEdits(ctx context.Context, callable *symbols.Symbol, param, newName string, readDocument func(string) string, uri, source string) map[string][]protocol.TextEdit {
 	label, newLabel := strings.TrimPrefix(param, "$"), strings.TrimPrefix(newName, "$")
 	if callable == nil || label == "" || label == newLabel || !passesByName(callable, param) {
 		return nil
@@ -91,7 +92,7 @@ func (a *Analyzer) namedArgumentEdits(callable *symbols.Symbol, param, newName s
 	if !slices.Contains(uris, uri) {
 		uris = append(uris, uri)
 	}
-	labels := a.namedArgumentLabels(uris, label, read)
+	labels := a.namedArgumentLabels(ctx, uris, label, read)
 
 	r := a.engine.Resolver()
 	changes := map[string][]protocol.TextEdit{}
@@ -142,7 +143,7 @@ func (a *Analyzer) calledCallable(r *resolve.Resolver, uri, source string, call 
 }
 
 func sameSymbol(a, b *symbols.Symbol) bool {
-	return a != nil && b != nil && (a == b || a.Kind == b.Kind && a.URI == b.URI && a.Range == b.Range && symbols.EqualFold(a.Name, b.Name))
+	return a != nil && b != nil && (a == b || a.Kind == b.Kind && a.URI == b.URI && a.Range == b.Range && token.EqualFold(a.Name, b.Name))
 }
 
 type namedLabel struct{ label, colon uint32 }
@@ -150,8 +151,8 @@ type namedLabel struct{ label, colon uint32 }
 // namedArgumentLabels finds, in each file of uris, the tokens spelled label
 // and followed by a colon, with where that colon ends: the named arguments that may pass a
 // parameter of that name. Reading and lexing run on one worker per CPU, as
-// they do for references.
-func (a *Analyzer) namedArgumentLabels(uris []string, label string, read func(string) string) [][]namedLabel {
+// they do for references, and stop taking files once ctx is done.
+func (a *Analyzer) namedArgumentLabels(ctx context.Context, uris []string, label string, read func(string) string) [][]namedLabel {
 	found := make([][]namedLabel, len(uris))
 	probe := &symbols.Symbol{Name: label}
 	next := atomic.Int64{}
@@ -159,7 +160,7 @@ func (a *Analyzer) namedArgumentLabels(uris []string, label string, read func(st
 	for range min(runtime.GOMAXPROCS(0), len(uris)) {
 		wg.Go(func() {
 			var buf []lexer.Token
-			for i := int(next.Add(1) - 1); i < len(uris); i = int(next.Add(1) - 1) {
+			for i := int(next.Add(1) - 1); i < len(uris) && ctx.Err() == nil; i = int(next.Add(1) - 1) {
 				src := read(uris[i])
 				if src == "" {
 					src = a.sourceOf(uris[i], probe, nil)

@@ -19,17 +19,17 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/introspect"
 	"github.com/Tusk-PHP/lsp/internal/lsp"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/session"
 	"github.com/Tusk-PHP/lsp/internal/strict"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 	"github.com/Tusk-PHP/lsp/internal/unuseddeps"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 var (
-	version    = "0.21.0"
+	version    = "0.23.0"
 	showVer    = flag.Bool("version", false, "Print version and exit")
 	logFile    = flag.String("log", "", "Log file path (default: stderr)")
 	transport  = flag.String("transport", "stdio", "Transport: stdio")

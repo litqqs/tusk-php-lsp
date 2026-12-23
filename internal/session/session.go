@@ -22,6 +22,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/hover"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/inlayhint"
+	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/workspace"
 )
@@ -113,6 +114,8 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.completion.SetSymfonyTemplates(ws.SymfonyTemplates)
 	s.completion.SetSymfonyForms(ws.SymfonyForms)
 	s.completion.SetSymfonyBundles(ws.SymfonyBundles)
+	s.completion.SetShopwareConfig(ws.ShopwareConfig)
+	s.completion.SetDrupalHooks(ws.DrupalHooks)
 	if ws.Authorization != nil {
 		s.diag.Authorization, s.diag.AuthNames = ws.Authorization, s.completion
 	}
@@ -124,6 +127,8 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.hover.SetLaravelAuthorization(ws.Authorization)
 	s.hover.SetArrayResolver(ws.ArrayKeys)
 	s.hover.SetEnvKeys(ws.EnvKeys)
+	s.hover.SetShopwareConfig(ws.ShopwareConfig)
+	s.hover.SetDrupalHooks(ws.DrupalHooks)
 
 	validationRules := frameworklaravel.NewValidationRules(ws.Index, ws.ValidationExtensions, ws.ValidationHelpers, read)
 	s.completion.SetValidationRules(validationRules)
@@ -146,6 +151,8 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.analyzer.SetSymfonyForms(ws.SymfonyForms)
 	s.analyzer.SetSymfonyMessageHandlers(ws.SymfonyMessageHandlers)
 	s.analyzer.SetSymfonyBundles(ws.SymfonyBundles)
+	s.analyzer.SetShopwareConfig(ws.ShopwareConfig)
+	s.analyzer.SetDrupalHooks(ws.DrupalHooks)
 	s.SetConfig(cfg)
 	return s
 }
@@ -191,6 +198,13 @@ func (s *Session) SetConfig(cfg *config.Config) {
 // save meanwhile keeps its own.
 func (s *Session) ReanalyzeSaved() {
 	s.diag.ReanalyzeSaved()
+}
+
+// RecheckSaved works out the on-save rules' findings again for every saved
+// file it holds findings for, against the index as it is now, after another
+// file's declarations changed; a newer save meanwhile keeps its own.
+func (s *Session) RecheckSaved() {
+	s.diag.RecheckSaved()
 }
 
 // Analyze returns a file's diagnostics while it is being edited: the fast
@@ -242,7 +256,9 @@ func (s *Session) NativeFindings(uri, source string) []checks.Finding {
 func (s *Session) SourceFiles() []string {
 	var paths []string
 	for _, uri := range s.ws.Index.GetAllFileURIs() {
-		if path, err := symbols.URIToPath(uri); err == nil && indexing.IsPHPSource(path) {
+		// A Blade view that declares a Livewire component's class is
+		// indexed too: it is listed with the views below.
+		if path, err := symbols.URIToPath(uri); err == nil && s.ws.Sources.Has(path) && !indexing.IsBlade(path) {
 			paths = append(paths, path)
 		}
 	}
@@ -289,3 +305,33 @@ func (s *Session) Blade() *blade.Features { return s.blade }
 // ViewTypes types the variables Blade views receive; nil outside a Laravel
 // app.
 func (s *Session) ViewTypes() *frameworklaravel.ViewTypes { return s.viewTypes }
+
+// FindTools looks for the external tools (PHPStan, Pint) again, after
+// Composer changed the project's packages.
+func (s *Session) FindTools() {
+	s.diag.FindTools()
+}
+
+// CanFormat reports whether Format can run: the project has Pint and
+// pintEnabled is on.
+func (s *Session) CanFormat() bool {
+	return s.diag.CanFormat()
+}
+
+// Format returns the edits Pint makes to a document's text, under the
+// project's Pint configuration, with columns in bytes. Pint runs on a
+// temporary copy, so the file on disk is never touched. Without Pint, or when
+// it fails, there are no edits; failures go to the log. The result is never
+// nil, so no edits is an empty list.
+func (s *Session) Format(ctx context.Context, source string) []protocol.TextEdit {
+	formatted, ok := s.diag.Format(ctx, source)
+	if !ok {
+		return []protocol.TextEdit{}
+	}
+	edits := diagnostics.FormatEdits(source, formatted)
+	out := make([]protocol.TextEdit, len(edits))
+	for i, e := range edits {
+		out[i] = protocol.TextEdit{Range: e.Range, NewText: e.NewText}
+	}
+	return out
+}

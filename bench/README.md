@@ -95,6 +95,9 @@ that formatting differences do not matter:
   the whole key pass
 - *references* — a minimum count plus the files that must appear
 - *documentSymbol* / *workspaceSymbol* — the expected names must appear
+- *rename* — the edit must touch every file in `files` and none in
+  `unedited`, with between `minCount` and `maxCount` text edits in all; the
+  edit is never applied
 - *diagnostics* — a finding on the expected line whose message uses any of
   several accepted wordings, or, for the clean file, no error or warning at all
 
@@ -189,6 +192,8 @@ How to read the tables:
 | `sylius` | `testdata/sylius` (fetched: `bash scripts/fetch-sylius.sh`) | ~29.6k PHP files with full `vendor/` | the Symfony reference app: container, Doctrine entities and repositories, routes, translations, API Platform |
 | `woocommerce` | `testdata/woocommerce` (fetched: `bash scripts/fetch-woocommerce.sh`) | ~5.2k PHP files: WordPress plus the plugin and its `vendor/` | the WordPress reference app: hooks, template variables, globals, `define()` constants, docblock-typed code |
 | `mageos` | `testdata/mageos` (fetched: `bash scripts/fetch-mageos.sh`) | ~55k PHP files, Magento under `vendor/` | the Magento 2 reference app: `di.xml` preferences and plugins, generated factories, service contracts, layout |
+| `drupal` | `testdata/drupal` (fetched: `bash scripts/fetch-drupal.sh`) | ~21k PHP files: Drupal 11 core and 48 contrib modules under `web/`, plus `vendor/` | the Drupal reference app: services, entity storage, routes, plugins, hooks, procedural code in `.module` files |
+| `shopware` | `testdata/shopware` (fetched: `bash scripts/fetch-shopware.sh`) | ~21k PHP files: Shopware's core, storefront and administration under `vendor/`, four plugins in `custom/plugins` | the Shopware 6 reference app: DAL repositories and criteria, plugin services in PHP and XML, plugin config |
 
 `laravel` and `symfony` are the repository's existing test fixtures, so the suite
 tracks the same code the unit tests do. `filament` is the Filament demo app at a
@@ -198,7 +203,7 @@ be wrong — it must never reach the conformance corpus.
 
 ## Reference apps and pass marks
 
-`filament`, `sylius`, `woocommerce` and `mageos` are the reference apps for
+`filament`, `sylius`, `woocommerce`, `mageos`, `drupal` and `shopware` are the reference apps for
 1.0.0, one per framework (Tusk-PHP/lsp#431). `make reference-apps` fetches
 them; `make bench-reference` benchmarks this server on them and checks the
 run against `bench/passmarks.json` (`-passmarks`): per workspace, the
@@ -234,6 +239,26 @@ offset from its start, so it survives edits above it:
   "tags": ["laravel", "eloquent"]
 }
 ```
+
+A case can change something first, with `before`, to measure the server
+while it catches up:
+
+- `"before": {"typing": {"anchor": "...", "offset": 9, "text": "customer->name;", "rounds": 10}}`
+  types `text` at that caret one character at a time and deletes it again,
+  `rounds` times (300 `didChange` notifications here), before every warm-up
+  and timed call. Edits are sent as ranges when the server asked for
+  incremental sync, as the whole text otherwise; the document ends as it
+  started.
+- `"before": {"writeFile": {"path": "app/Models/Probe.php", "text": "<?php ..."}}`
+  writes the file while the server runs and sends
+  `workspace/didChangeWatchedFiles`, as a branch switch or a generator would.
+  The case is then asked until it passes, for up to `timeoutSec` (10), and the
+  time that took is recorded as `settleMs`. The file is put back as it was, or
+  removed, after the case.
+
+Their latency is reported on its own row (`completion after typing`,
+`workspaceSymbol after a disk change`), so it can't skew the plain cases' numbers,
+and pass marks can name those rows.
 
 Two rules of thumb, learned from writing the first suite:
 

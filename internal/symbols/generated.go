@@ -2,7 +2,7 @@ package symbols
 
 import (
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // ClassGenerator supplies classes a framework writes at build time, such as
@@ -80,14 +80,14 @@ func (idx *Index) ensureGenerated(fqn string) bool {
 		sym.URI = origin.URI
 		sym.Range = origin.Range
 	}
-	key := FoldName(from)
+	key := token.FoldName(from)
 	idx.generatedFrom[key] = appendUnique(idx.generatedFrom[key], uri)
 	return true
 }
 
 // dropGeneratedFromLocked removes the classes generated from fqn.
 func (idx *Index) dropGeneratedFromLocked(fqn string) {
-	key := FoldName(fqn)
+	key := token.FoldName(fqn)
 	uris, ok := idx.generatedFrom[key]
 	if !ok {
 		return
@@ -112,7 +112,7 @@ func (idx *Index) classLikeFoldLocked(fqn string) bool {
 	if sym := idx.symbols[fqn]; sym.IsClassLike() {
 		return true
 	}
-	for _, candidate := range idx.foldIndex[FoldName(fqn)] {
+	for _, candidate := range idx.foldIndex[token.FoldName(fqn)] {
 		if sym := idx.symbols[candidate]; sym.IsClassLike() {
 			return true
 		}

@@ -10,8 +10,9 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // Doctrine SQL type → PHP type mapping.
@@ -115,7 +116,7 @@ func doctrineEntities(file *parser.FileNode) []doctrineEntity {
 
 func (e doctrineEntity) attribute(attrs []parser.AttributeDef, kind string) *parser.AttributeDef {
 	for i := range attrs {
-		if strings.EqualFold(e.class.Namespace.ResolveClassName(attrs[i].Name), doctrineMapping+kind) {
+		if token.EqualFold(e.class.Namespace.ResolveClassName(attrs[i].Name), doctrineMapping+kind) {
 			return &attrs[i]
 		}
 	}
@@ -125,7 +126,7 @@ func (e doctrineEntity) attribute(attrs []parser.AttributeDef, kind string) *par
 func (e doctrineEntity) annotation(doc, kind string) (parser.AttributeArgs, bool) {
 	return findDocAnnotation(doc, func(name string) bool {
 		short := name[strings.LastIndexByte(name, '\\')+1:]
-		return strings.EqualFold(short, kind) && strings.EqualFold(e.class.Namespace.ResolveClassName(name), doctrineMapping+kind)
+		return token.EqualFold(short, kind) && token.EqualFold(e.class.Namespace.ResolveClassName(name), doctrineMapping+kind)
 	})
 }
 

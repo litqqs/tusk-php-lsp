@@ -6,10 +6,10 @@ import (
 
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type fakeMessengerConfig struct {
@@ -114,7 +114,7 @@ func TestUnhandledMessage(t *testing.T) {
 		"short handles":     {"#[AsMessageHandler(handles: Unhandled::class)] final class Any { public function __invoke($m): void {} }", ready, `$bus->dispatch(new Unhandled());`, ""},
 		"inherited handler": {"abstract class Base { #[AsMessageHandler] public function on(\\App\\Message\\Handled $m): void {} }", ready, `$bus->dispatch(new Unhandled());`, ""},
 		"allow_no_handlers": {"", fakeMessengerConfig{analyzed: true, cfg: frameworksymfony.MessengerConfig{AllowNoHandlers: true}}, `$bus->dispatch(new Unhandled());`, ""},
-		"routed":            {"", fakeMessengerConfig{analyzed: true, cfg: frameworksymfony.MessengerConfig{Routed: map[string]bool{symbols.FoldName(`App\Message\Unhandled`): true}}}, `$bus->dispatch(new Unhandled());`, ""},
+		"routed":            {"", fakeMessengerConfig{analyzed: true, cfg: frameworksymfony.MessengerConfig{Routed: map[string]bool{token.FoldName(`App\Message\Unhandled`): true}}}, `$bus->dispatch(new Unhandled());`, ""},
 		"routes all":        {"", fakeMessengerConfig{analyzed: true, cfg: frameworksymfony.MessengerConfig{RoutesAll: true}}, `$bus->dispatch(new Unhandled());`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

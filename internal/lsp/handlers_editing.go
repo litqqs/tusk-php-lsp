@@ -1,7 +1,7 @@
 package lsp
 
 import (
-	"encoding/json"
+	"context"
 
 	"github.com/Tusk-PHP/lsp/internal/analyzer"
 	"github.com/Tusk-PHP/lsp/internal/composer/cardhover"
@@ -132,8 +132,8 @@ func (s *Server) handleRename(msg *jsonRPCMessage) {
 		s.sendResponse(msg.ID, nil)
 		return
 	}
-	s.answerInBackground(msg, req, func() any {
-		return p.workspaceEditOut(req.workspaceEdit(s.analyzer.Rename(req.uri, req.source, req.pos, params.NewName, s.getDocumentReader())))
+	s.answerInBackground(msg, req, func(ctx context.Context) any {
+		return p.workspaceEditOut(req.workspaceEdit(s.analyzer.Rename(ctx, req.uri, req.source, req.pos, params.NewName, s.openDocumentReader())))
 	})
 }
 
@@ -170,14 +170,4 @@ func (s *Server) handleInlayHint(msg *jsonRPCMessage) {
 		}
 	}
 	s.sendResponse(msg.ID, filtered)
-}
-func (s *Server) handleFormatting(msg *jsonRPCMessage) {
-	var params protocol.FormattingParams
-	if json.Unmarshal(msg.Params, &params) != nil {
-		s.sendError(msg.ID, -32602, "Invalid params")
-		return
-	}
-	req := s.phpDocument(params.TextDocument.URI)
-	result := s.formatter.FormatCode(req.source)
-	s.sendResponse(msg.ID, result)
 }

@@ -6,9 +6,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/ast"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // SymfonyBundlePackages reads config/bundles.php at rootPath and returns the
@@ -83,7 +83,7 @@ func bundleClasses(src string) []string {
 			continue
 		}
 		class, ok := fetch.Class.(*ast.ConstFetch)
-		if !ok || !strings.EqualFold(fetch.Name.Bounds().Text(src), "class") {
+		if !ok || !token.EqualFold(fetch.Name.Bounds().Text(src), "class") {
 			continue
 		}
 		fqns = append(fqns, resolveClassName(class.Name, imports, src))
@@ -111,7 +111,7 @@ func classImports(file *ast.File, src string) map[string]string {
 			if item.Alias != nil {
 				alias = item.Alias.Text(src)
 			}
-			imports[strings.ToLower(alias)] = fqn
+			imports[token.FoldName(alias)] = fqn
 		}
 	}
 	return imports
@@ -126,7 +126,7 @@ func resolveClassName(name *ast.Name, imports map[string]string, src string) str
 		return text[len(`namespace\`):]
 	}
 	first, rest, qualified := strings.Cut(text, `\`)
-	fqn, ok := imports[strings.ToLower(first)]
+	fqn, ok := imports[token.FoldName(first)]
 	if !ok {
 		return text
 	}

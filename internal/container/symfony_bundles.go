@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
+	"github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
@@ -26,12 +28,21 @@ type bundleDir struct {
 // configuration (Sylius resources). Bundles whose class isn't indexed are
 // skipped.
 func (ca *ContainerAnalyzer) findBundleDirs() ([]bundleDir, []string) {
-	if ca.framework != "symfony" {
+	if config.FeatureFramework(ca.framework) != "symfony" {
 		return nil, nil
 	}
 	var dirs []bundleDir
 	var classFiles []string
-	for _, b := range frameworksymfony.Bundles(ca.rootPath, ca.index.GrammarOf) {
+	bundles := frameworksymfony.Bundles(ca.rootPath, ca.index.GrammarOf)
+	if ca.framework == "shopware" {
+		// A shop loads its plugins from the database, not bundles.php: each
+		// plugin under custom/, or the plugin opened on its own, is a bundle
+		// in every environment.
+		for _, class := range shopware.PluginClasses(ca.rootPath) {
+			bundles = append(bundles, frameworksymfony.Bundle{Class: class, All: true})
+		}
+	}
+	for _, b := range bundles {
 		sym := ca.index.Lookup(b.Class)
 		if sym == nil || !sym.Kind.IsClassLike() {
 			continue
@@ -74,17 +85,20 @@ func (ca *ContainerAnalyzer) bundleOf(path string) (bundleDir, bool) {
 // isBundlesFile reports whether path is config/bundles.php, whose change
 // changes which bundles' configuration is read.
 func (ca *ContainerAnalyzer) isBundlesFile(path string) bool {
-	return ca.framework == "symfony" && path == filepath.Join(ca.symfonyConfigDir(), "bundles.php")
+	return config.FeatureFramework(ca.framework) == "symfony" && path == filepath.Join(ca.symfonyConfigDir(), "bundles.php")
 }
 
-// parseBundleConfig reads a bundle's PHP or YAML service file, at the bundle
+// parseBundleConfig reads a bundle's PHP, YAML or XML service file, at the bundle
 // phase and only in the environments the bundle is enabled in.
 func (ca *ContainerAnalyzer) parseBundleConfig(path, content string) []part {
 	b, _ := ca.bundleOf(path)
 	var parts []part
-	if filepath.Ext(path) == ".php" {
+	switch filepath.Ext(path) {
+	case ".php":
 		parts = ca.parseSymfonyPHPConfigFile(path, content)
-	} else {
+	case ".xml":
+		parts = ca.parseSymfonyServicesXML(path, content, phaseSymfonyBundle)
+	default:
 		parts = parseSymfonyServicesYAML(path, content)
 		parts = append(parts, parseResourceYAML(path, content, phaseSymfonyBundle, when{})...)
 	}

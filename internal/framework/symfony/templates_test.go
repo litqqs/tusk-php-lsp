@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 func writeTemplateProject(t *testing.T) (string, *symbols.Index) {
@@ -157,5 +157,103 @@ class ProductController extends \Symfony\Bundle\FrameworkBundle\Controller\Abstr
 		if got := ok && TemplateNameArg(idx, arg, receiverType, resolveClass); got != want {
 			t.Errorf("%s: got %v, want %v", code, got, want)
 		}
+	}
+}
+
+// @!Namespace names a bundle's own template past the app's override, and is
+// offered only once typed.
+func TestTemplatesBundleOriginal(t *testing.T) {
+	root, idx := writeTemplateProject(t)
+	templates := NewTemplates(root, idx)
+	bundle := symbols.PathToURI(filepath.Join(root, "vendor/acme/demo-bundle/templates/layout.html.twig"))
+	if got := templates.Find("@!AcmeDemo/layout.html.twig"); got == nil || got.URI != bundle {
+		t.Errorf("Find(@!AcmeDemo/layout.html.twig) = %+v, want the bundle's own file", got)
+	}
+	if got := templates.Find("@AcmeDemo/layout.html.twig"); got == nil || got.URI == bundle {
+		t.Errorf("Find(@AcmeDemo/layout.html.twig) = %+v, want the app's override", got)
+	}
+	var names []string
+	for _, tpl := range templates.Matching("@!") {
+		names = append(names, tpl.Name)
+	}
+	if want := "@!AcmeDemo/cart/index.html.twig @!AcmeDemo/layout.html.twig @!Legacy/old.html.twig"; strings.Join(names, " ") != want {
+		t.Errorf("Matching(@!) = %v, want %s", names, want)
+	}
+	for _, tpl := range templates.Matching("@") {
+		if strings.HasPrefix(tpl.Name, "@!") {
+			t.Errorf("Matching(@) offers %s", tpl.Name)
+		}
+	}
+	if templates.Find("@!AcmeDemo/missing.html.twig") != nil {
+		t.Error("found a template the bundle doesn't have")
+	}
+}
+
+// twig.paths adds folders, under a namespace or the main one, and a change
+// to twig.yaml reads them again.
+func TestTemplatesTwigPaths(t *testing.T) {
+	root, idx := writeTemplateProject(t)
+	write := func(rel, content string) {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("emails/welcome.html.twig", "")
+	write("legacy/old/page.html.twig", "")
+	write("shared/base.html.twig", "shared wins over templates/")
+	// A link inside the project to a folder outside it.
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outside, "inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "inner", "secret.html.twig"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	write("config/packages/twig.yaml", `twig:
+    default_path: '%kernel.project_dir%/templates'
+    paths:
+        '%kernel.project_dir%/emails': email   # namespaced
+        '%kernel.project_dir%/legacy': ~
+        'shared': null
+        '%env(THEMES_DIR)%': theme
+        '/': root
+        '%kernel.project_dir%/../outside': outside
+        'escape/inner': escaped
+
+when@test:
+    twig:
+        strict_variables: true
+`)
+	templates := NewTemplates(root, idx)
+	for name, rel := range map[string]string{
+		"@email/welcome.html.twig": "emails/welcome.html.twig",
+		"old/page.html.twig":       "legacy/old/page.html.twig",
+		"base.html.twig":           "shared/base.html.twig",
+		"product/show.html.twig":   "templates/product/show.html.twig",
+	} {
+		if got := templates.Find(name); got == nil || got.URI != symbols.PathToURI(filepath.Join(root, rel)) {
+			t.Errorf("Find(%s) = %+v, want %s", name, got, rel)
+		}
+	}
+	for _, ns := range []string{"@root/", "@outside/", "@escaped/"} {
+		if got := templates.Matching(ns); len(got) != 0 {
+			t.Errorf("a folder outside the project was read: Matching(%s) = %+v", ns, got)
+		}
+	}
+	if got := templates.Matching("@email/"); len(got) != 1 {
+		t.Errorf("Matching(@email/) = %+v", got)
+	}
+
+	write("config/packages/twig.yaml", "twig:\n    paths:\n        - 'emails'\n")
+	templates.FilesChanged([]string{filepath.Join(root, "config/packages/twig.yaml")})
+	if templates.Find("@email/welcome.html.twig") != nil || templates.Find("welcome.html.twig") == nil {
+		t.Error("a change to twig.yaml wasn't read: want emails/ in the main namespace now")
 	}
 }

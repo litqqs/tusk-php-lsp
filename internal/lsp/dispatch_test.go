@@ -14,26 +14,29 @@ import (
 )
 
 var capabilityRequests = map[string][]string{
-	"completionProvider":        {"textDocument/completion", "completionItem/resolve"},
-	"hoverProvider":             {"textDocument/hover"},
-	"definitionProvider":        {"textDocument/definition"},
-	"typeHierarchyProvider":     {"textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes"},
-	"documentLinkProvider":      {"textDocument/documentLink"},
-	"declarationProvider":       {"textDocument/declaration"},
-	"typeDefinitionProvider":    {"textDocument/typeDefinition"},
-	"implementationProvider":    {"textDocument/implementation"},
-	"referencesProvider":        {"textDocument/references"},
-	"documentSymbolProvider":    {"textDocument/documentSymbol"},
-	"documentHighlightProvider": {"textDocument/documentHighlight"},
-	"foldingRangeProvider":      {"textDocument/foldingRange"},
-	"workspaceSymbolProvider":   {"workspace/symbol"},
-	"signatureHelpProvider":     {"textDocument/signatureHelp"},
-	"renameProvider":            {"textDocument/prepareRename", "textDocument/rename"},
-	"codeActionProvider":        {"textDocument/codeAction"},
-	"executeCommandProvider":    {"workspace/executeCommand"},
-	"inlayHintProvider":         {"textDocument/inlayHint"},
-	"selectionRangeProvider":    {"textDocument/selectionRange"},
-	"semanticTokensProvider":    {"textDocument/semanticTokens/full"},
+	"completionProvider":         {"textDocument/completion", "completionItem/resolve"},
+	"hoverProvider":              {"textDocument/hover"},
+	"definitionProvider":         {"textDocument/definition"},
+	"typeHierarchyProvider":      {"textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes"},
+	"documentLinkProvider":       {"textDocument/documentLink"},
+	"declarationProvider":        {"textDocument/declaration"},
+	"typeDefinitionProvider":     {"textDocument/typeDefinition"},
+	"implementationProvider":     {"textDocument/implementation"},
+	"referencesProvider":         {"textDocument/references"},
+	"documentSymbolProvider":     {"textDocument/documentSymbol"},
+	"documentHighlightProvider":  {"textDocument/documentHighlight"},
+	"linkedEditingRangeProvider": {"textDocument/linkedEditingRange"},
+	"foldingRangeProvider":       {"textDocument/foldingRange"},
+	"workspaceSymbolProvider":    {"workspace/symbol"},
+	"signatureHelpProvider":      {"textDocument/signatureHelp"},
+	"renameProvider":             {"textDocument/prepareRename", "textDocument/rename"},
+	"codeActionProvider":         {"textDocument/codeAction"},
+	"executeCommandProvider":     {"workspace/executeCommand"},
+	"inlayHintProvider":          {"textDocument/inlayHint"},
+	"selectionRangeProvider":     {"textDocument/selectionRange"},
+	"semanticTokensProvider":     {"textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range"},
+	"callHierarchyProvider":      {"textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"},
+	"documentFormattingProvider": {"textDocument/formatting"},
 }
 
 var capabilitiesWithoutRequests = map[string]bool{
@@ -43,6 +46,7 @@ var capabilitiesWithoutRequests = map[string]bool{
 }
 
 func TestEveryAdvertisedCapabilityHasAHandler(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 
@@ -93,6 +97,7 @@ func TestEveryAdvertisedCapabilityHasAHandler(t *testing.T) {
 }
 
 func TestEveryAdvertisedCommandIsHandled(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 
@@ -116,6 +121,7 @@ func TestEveryAdvertisedCommandIsHandled(t *testing.T) {
 }
 
 func TestDeclarationThroughTheServer(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 	h.readResponse(h.send("initialize", initParams()))
@@ -136,6 +142,7 @@ func TestDeclarationThroughTheServer(t *testing.T) {
 }
 
 func TestMalformedParamsAreRejectedAsInvalidParams(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 	h.readResponse(h.send("initialize", initParams()))
@@ -146,6 +153,7 @@ func TestMalformedParamsAreRejectedAsInvalidParams(t *testing.T) {
 }
 
 func TestMalformedNotificationGetsNoReply(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 	h.readResponse(h.send("initialize", initParams()))
@@ -171,6 +179,7 @@ func TestMalformedNotificationGetsNoReply(t *testing.T) {
 }
 
 func TestCommandArgumentsAreValidated(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 	h.readResponse(h.send("initialize", initParams()))
@@ -227,6 +236,7 @@ func BenchmarkDecodeParams(b *testing.B) {
 }
 
 func TestNotificationsBeforeInitializeAreDropped(t *testing.T) {
+	t.Parallel()
 	var out, logs bytes.Buffer
 	s := NewServer(strings.NewReader(""), &out, log.New(&logs, "", 0))
 	s.SetStrict(true)
@@ -251,6 +261,7 @@ func TestNotificationsBeforeInitializeAreDropped(t *testing.T) {
 }
 
 func TestRequestsBeforeInitializeAreRejectedAsServerNotInitialized(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	defer h.close()
 	for _, method := range []string{"textDocument/hover", "shutdown"} {

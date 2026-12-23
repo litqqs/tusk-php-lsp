@@ -1,5 +1,6 @@
 build/
 *.exe
+*.test
 *.log
 node_modules/
 out/
@@ -22,6 +23,8 @@ bench/results/
 testdata/sylius/
 testdata/woocommerce/
 testdata/mageos/
+testdata/drupal/
+testdata/shopware/
 testdata/.downloads/
 
 # Nix

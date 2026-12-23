@@ -1,6 +1,6 @@
-.PHONY: build install test clean dev cross-build wasm vendor-hash conformance conformance-pr bench bench-install bench-self field-run field-baseline field-baseline-update filament-workspace reference-apps bench-reference
+.PHONY: build install test clean dev cross-build wasm vendor-hash conformance conformance-pr bench bench-install bench-self field-run field-baseline field-baseline-update patch-coverage filament-workspace reference-apps bench-reference
 
-VERSION ?= 0.21.0
+VERSION ?= 0.23.0
 BINARY  := tusk-php
 LDFLAGS := -ldflags="-s -w -X main.version=$(VERSION)"
 
@@ -59,21 +59,28 @@ field-baseline: build
 field-baseline-update: build
 	bash scripts/field-baseline.sh --update $(NAME)
 
+# The share of this branch's changed lines the tests in their own package run,
+# as Codecov's patch check counts it. BASE=origin/main by default.
+patch-coverage:
+	bash scripts/patch-coverage.sh $(or $(BASE),origin/main)
+
 # Fetch the Filament demo app into testdata/filament (pinned; reused when current).
 filament-workspace:
 	bash scripts/fetch-filament.sh
 
 # Fetch the reference apps (one per framework, pinned) into testdata/: the
-# Filament demo, Sylius, WooCommerce on WordPress and Mage-OS.
+# Filament demo, Sylius, WooCommerce on WordPress, Mage-OS, Drupal CMS and Shopware.
 reference-apps:
 	bash scripts/fetch-filament.sh
 	bash scripts/fetch-sylius.sh
 	bash scripts/fetch-woocommerce.sh
 	bash scripts/fetch-mageos.sh
+	bash scripts/fetch-drupal.sh
+	bash scripts/fetch-shopware.sh
 
 # Benchmark this server on the reference apps and hold it to bench/passmarks.json.
 # WORKSPACES=sylius runs one.
-REFERENCE_APPS := filament,sylius,woocommerce,mageos
+REFERENCE_APPS := filament,sylius,woocommerce,mageos,drupal,shopware
 
 bench-reference: build
 	go run ./bench/lspbench -servers tusk-php -workspaces $(or $(WORKSPACES),$(REFERENCE_APPS)) -passmarks bench/passmarks.json

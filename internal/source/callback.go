@@ -4,8 +4,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // Callback is the receiver of a callable array, [receiver, 'method'] or
@@ -102,7 +102,7 @@ func (d *Document) callbackReceiver(tokens []lexer.Token, first, last int) *Call
 			return &Callback{Class: `\` + strings.TrimPrefix(class, `\`)}
 		}
 	}
-	if colons := last - 1; colons > first && tokens[colons].Kind == token.DoubleColon && strings.EqualFold(tokens[last].Text(d.source), "class") {
+	if colons := last - 1; colons > first && tokens[colons].Kind == token.DoubleColon && token.EqualFold(tokens[last].Text(d.source), "class") {
 		if class := d.sourceOf(tokens, first, colons-1); class != "" {
 			return &Callback{Class: class}
 		}

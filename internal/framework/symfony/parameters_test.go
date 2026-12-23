@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 func TestParameterArg(t *testing.T) {
@@ -94,6 +94,39 @@ class FrozenParameterBag extends ParameterBag {}
 	} {
 		if got := IsParameterBag(idx, fqn); got != want {
 			t.Errorf("IsParameterBag(%q) = %v, want %v", fqn, got, want)
+		}
+	}
+}
+
+func TestAutowireService(t *testing.T) {
+	for _, c := range []struct{ src, want string }{
+		{`#[Autowire(service: 'app.tr|ansport')]`, "app.transport"},
+		{`#[Autowire(null, 'app.tr|ansport')]`, "app.transport"},
+		{`#[Autowire('@app.tr|ansport')]`, "app.transport"},
+		{`#[Autowire(value: '@app.tr|ansport')]`, "app.transport"},
+		// An escaped @ is a string, a %name% a parameter, not a service.
+		{`#[Autowire('@@lite|ral')]`, ""},
+		{`#[Autowire('%app.na|me%')]`, ""},
+		{`#[Autowire(service: '|')]`, ""},
+		{`#[Autowire(env: 'AP|P_ENV')]`, ""},
+		{`#[Autowire(expression: 'serv|ice("a")')]`, ""},
+		{`#[Autowire(service: ['app.tr|ansport'])]`, ""},
+		{`#[Route('@app.tr|ansport')]`, ""},
+		{`foo('@app.tr|ansport');`, ""},
+	} {
+		src := "<?php\n" + strings.Replace(c.src, "|", "", 1)
+		if strings.HasPrefix(c.src, "#[") {
+			src += "\nfunction f($x) {}"
+		}
+		off := uint32(len("<?php\n") + strings.Index(c.src, "|"))
+		tree := phpparser.Parse(src, token.Latest)
+		arg, ok := ast.AttributeArgAt(tree, src, off)
+		if !ok {
+			arg, _ = ast.CallArgAt(tree, src, off)
+		}
+		got, ok := AutowireService(arg)
+		if got != c.want || ok != (c.want != "") {
+			t.Errorf("%s: %q, %v; want %q", c.src, got, ok, c.want)
 		}
 	}
 }

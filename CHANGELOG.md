@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-21
+
+### Added
+
+- **Drupal services:** every module's and core's `*.services.yml` is read, so `\Drupal::service('id')` and `$container->get('id')` are typed, and service ids complete and go to their registration, including `'@…'` references in services YAML. Hook classes in `src/Hook/` are known as services. A service a decorator or a service provider replaces is typed as its interface, as what it is depends on the modules enabled.
+- **Drupal hooks:** hovering a `#[Hook]` method or a `mymodule_cron()` function shows the documentation of `hook_cron()`. A hook name in `#[Hook('…')]`, `invokeAll()`, `invoke()` or `alter()` completes from the site's `*.api.php` files and goes to its `hook_<name>()`, and find references on `hook_<name>()` lists every implementation, the `hook_form_FORM_ID_alter` family included.
+- **Shopware DAL repositories:** `product.repository` and your plugins' own `<entity>.repository` services give `ProductEntity` and the like from `search()`, `getEntities()`, `first()`, `get()` and loops, whether fetched with `get()`, injected through `#[Autowire]`, `services.xml` or `services.php`, or typed by a constructor's `@param`. Repository ids complete and go to their entity definition.
+- **Shopware plugin config keys:** plugin and core settings keys complete in `SystemConfigService`'s `get()`, `getString()`, `getInt()`, `getFloat()`, `getBool()`, `set()` and `delete()`, go to their field in `config.xml`, and show its type, label and default on hover.
+- **Livewire views know their component:** in a Livewire view, `$this` is the component, with completion, hover and go to definition on its methods, properties and `#[Computed]` properties. Its public properties are typed variables, listed first when you type `$`, and the data `render()` passes is typed. This covers class components (Livewire 3 and 4, following `class_namespace` and `view_path` in `config/livewire.php`) and Livewire 4 single-file and multi-file components, and a view's public and computed properties are never reported as undefined.
+- **Symfony parameters in YAML:** inside `'%…%'` in the YAML files under `config/`, container parameter names complete and go to their definition, and inside `%env(…)%` the `.env` keys do, with processors such as `int:` skipped. Editors must send YAML files to the server, which the VS Code and Zed extensions do from their next release.
+- **Call hierarchy:** Show Call Hierarchy lists who calls a function, method or constructor across the workspace and what it calls, following the same resolution as find references and go to definition.
+- **Linked editing** for local variables and parameters: editing one occurrence inside a function, method, closure (its `use` list included) or arrow function edits the others as you type, in editors that support `textDocument/linkedEditingRange`.
+- **Format Document with Laravel Pint:** when your project has Pint, Format Document and format on save run it under your `pint.json` on the text in the editor, without touching the file on disk, and change only the lines Pint reformats. Formatting is offered as soon as Composer installs Pint, with no restart.
+- **Indexing progress** in editors that support it (VS Code, Zed): the files indexed at startup and after a Composer change are counted, and find references, rename and workspace symbol search show progress when the editor asks for it.
+- **PHP manual descriptions:** hovering a builtin function or method shows the manual's description of it, its parameters and its return value, beneath the signature.
+
+### Changed
+
+- Semantic highlighting answers range requests, so the visible part of a large file is coloured first, and delta requests, so only the changed tokens are sent after an edit. Tokens are recoloured once indexing finishes, in editors that support `workspace/semanticTokens/refresh`.
+- Cancelling a find references or rename stops the search between files, and the server answers with `RequestCancelled` instead of finishing work the editor no longer needs.
+- PHPStan's `template-type<>` is understood, and a generic class written without type arguments passes its templates' defaults, or else their bounds, to its parents.
+- A promoted constructor property without a docblock of its own takes the type the constructor's `@param` gives it, and hover on a property shows the type arguments it has where it's read.
+- A Symfony or Drupal service declared with `parent:` and no class of its own takes its parent's class.
+- Test coverage in hover cards is a one-line footer, such as "Coverage — 33% · 2 of 6 lines · CRAP 8.74".
+- The parser allocates slightly less while editing files with syntax errors.
+
+### Fixed
+
+- Renaming a variable with the cursor on `"${name}"` in a string renames the variable, instead of a constant or function of the same name.
+- YAML and other non-PHP documents an editor opens are no longer answered or diagnosed as PHP.
+
+## [0.22.0] - 2026-12-20
+
+### Added
+
+- **Filament closures:** untyped `$record`, `$get`, `$set`, `$livewire`, `$component` and a toggle's `$state` in closures passed to Filament components get the type Filament injects, so completion, hover and go to definition work on them. `$record` is the model of the resource or relation manager the code belongs to.
+- **Filament `$get()` and `$set()`:** the field path completes with the names of the form fields in the same schema (after `../` steps out of a repeater too), and go to definition lands on the field's `make()` call.
+- **Symfony XML services:** services configured in `services.xml`, by the app, a bundle or a Shopware plugin, are known. `get()` of their ids is typed and the ids go to their definition, with the app's own configuration overriding a bundle's.
+- **Symfony parameters** set in `config/packages` YAML and by bundles' extensions (`setParameter()`) complete and go to their definition in `getParameter()`, `param()` and `#[Autowire(param: …)]`.
+- **Twig template names** from folders added with `twig.paths` in `config/packages/twig.yaml` complete and go to the template under their namespace, and `@!Namespace/…` names a bundle's own template past the app's override.
+- **Shopware 6 detection:** shops, and plugins opened on their own, are detected and get every Symfony feature, with a plugin's PHP, YAML and XML service configuration read as a bundle's. `framework` also accepts `shopware`.
+- **Drupal PHP files:** in a Drupal project, `.module`, `.install`, `.theme`, `.inc`, `.profile` and `.engine` files are indexed and watched like `.php`, so their functions resolve, go to definition and aren't flagged as unknown, and they're analysed when the editor sends them as PHP.
+- **Go to implementation** finds classes that implement an interface through a sub-interface, and works on traits and trait methods.
+
+### Changed
+
+- **Faster startup on large projects:** the project's files and its Composer dependencies are read and parsed on several cores at once, and Doctrine entities and Eloquent models are analysed in parallel. The first cross-file answer on a Magento 2 (Mage-OS) install arrives in about 1.8 s instead of 4.2 s, and on Sylius in about 0.6 s instead of 1.6 s.
+- **Reopening a project is much faster:** the language server and `tusk-php mcp` keep the index of the project's Composer dependencies on disk and read back the `vendor` files that haven't changed instead of parsing them again. A Magento 2 project is ready in about 0.75 s instead of 1.5 s. The cache lives under the user cache directory (`~/Library/Caches/tusk-php` on macOS, `~/.cache/tusk-php` on Linux), starts over after a server update or a Composer install, and `--cache-dir` moves it (`--cache-dir=` turns it off).
+- After `composer install` or `composer update`, the dependencies are indexed once, when Composer has finished, and only the packages that changed are parsed again. On Windows the dependency cache still starts over after a Composer change.
+- **Lower memory use:** the index takes about a quarter less memory on large projects, and the server, `tusk-php mcp` and `tusk-php check` collect garbage more often (`GOGC=50`) on machines with more than two CPUs, cutting peak memory at startup by about a quarter (Mage-OS 890 → 640 MB, Sylius 440 → 340 MB). The server and `tusk-php mcp` hand unused memory back to the system once indexing finishes. Set `GOGC` or `GOMEMLIMIT` in the server's environment to tune it yourself; when either is set, Tusk PHP leaves Go's collector alone.
+- Find references and rename are several times faster on widely used symbols in large projects (about 330 ms → 60 ms for a common exception class across Magento 2's 48,000 files), and document highlights, references and rename are faster on long files.
+- Go to implementation, and the hover that lists implementations, are much faster on large projects (an interface with a thousand implementations on Magento 2: 180 ms → under 1 ms).
+- Completion, hover and other requests sent right after a fast burst of typing answer sooner: the edited file is re-indexed once for the burst instead of once per keystroke.
+- The MCP tool `laravel_model_schema` reads only the requested model's relations, so a call on a project with hundreds of models takes about 1 ms instead of hundreds of milliseconds.
+- Class, function and method names with non-ASCII letters match the way PHP matches them: only the letters A–Z ignore case, so `Ätna` and `ätna` are different names in completion, navigation and diagnostics.
+
+### Fixed
+
+- Open files update their diagnostics when you change a signature, type, parent class, method or model relation in another file, after you pause typing or save, instead of keeping stale errors until they are edited themselves.
+- Classes that extend a class imported as `Resource` inherit from it.
+- "Move to namespace" is offered in files that declare only a trait, and "Copy Namespace" there copies the trait's full name.
+- `tusk-php deps usage` counts every class a package declares, including those in sub-namespaces, and only your own code's references to it, so packages no longer show as 100% used and packages that share a namespace get their own counts. `--root .` works the same as an absolute path.
+
 ## [0.21.0] - 2026-12-17
 
 ### Added

@@ -5,13 +5,13 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type hinter struct {
@@ -252,7 +252,7 @@ func (h *hinter) obvious(e ast.Expr) bool {
 	case *ast.Binary:
 		return h.obvious(n.Left)
 	case *ast.ConstFetch:
-		switch strings.ToLower(h.text(n)) {
+		switch token.FoldName(h.text(n)) {
 		case "true", "false", "null":
 			return true
 		}

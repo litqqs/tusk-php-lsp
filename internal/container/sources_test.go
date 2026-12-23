@@ -39,7 +39,7 @@ func seed(ca *ContainerAnalyzer, bindings ...ServiceBinding) {
 	ca.view.Store(next)
 }
 
-func writeProjectFile(t *testing.T, root, rel, content string) string {
+func writeProjectFile(t testing.TB, root, rel, content string) string {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -447,7 +447,7 @@ func TestUpdateReportsAServicesConfigItCannotRead(t *testing.T) {
 }
 
 func TestOnlySymfonyWatchesItsServicesConfig(t *testing.T) {
-	if got := NewContainerAnalyzer(symbols.NewIndex(), "/app", "symfony").WatchGlobs(); !slices.Equal(got, []string{"**/config/services.yaml", "**/config/services_*.yaml", "**/config/services.yml", "**/config/services_*.yml", "**/config/packages/**/*.yaml", "**/config/packages/**/*.yml", "**/.env", "**/.env.*"}) {
+	if got := NewContainerAnalyzer(symbols.NewIndex(), "/app", "symfony").WatchGlobs(); !slices.Equal(got, []string{"**/config/services.yaml", "**/config/services_*.yaml", "**/config/services.yml", "**/config/services_*.yml", "**/config/packages/**/*.yaml", "**/config/packages/**/*.yml", "**/config/services.xml", "**/config/services_*.xml", "**/config/services/**/*.xml", "**/Resources/config/**/*.xml", "**/.env", "**/.env.*"}) {
 		t.Errorf("symfony watches %v", got)
 	}
 	if got := NewContainerAnalyzer(symbols.NewIndex(), "/app", "laravel").WatchGlobs(); got != nil {

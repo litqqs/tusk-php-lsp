@@ -109,6 +109,17 @@ func (p *Provider) SetConfig(cfg *config.Config) {
 	if current := p.settings.Load(); current != nil && current.cfg == cfg {
 		return
 	}
+	p.setTools(cfg)
+}
+
+// FindTools looks for PHPStan and Pint again under the current settings:
+// after Composer changed the project's packages, one may have been installed
+// or removed.
+func (p *Provider) FindTools() {
+	p.setTools(p.settings.Load().cfg)
+}
+
+func (p *Provider) setTools(cfg *config.Config) {
 	next := &settings{cfg: cfg, phpstan: newPHPStanRunner(p.rootPath, cfg, p.logger), pint: newPintRunner(p.rootPath, cfg, p.logger)}
 	prev := p.settings.Swap(next)
 	if prev == nil || prev.sameTools(next) {
@@ -385,11 +396,22 @@ func (p *Provider) stopToolRunsLocked() {
 // one meanwhile; one worked out under settings replaced meanwhile is worked
 // out again.
 func (p *Provider) ReanalyzeSaved() {
-	for p.reanalyzeStale() {
+	for p.reanalyze(func(found savedFindings, current *settings) bool { return found.settings != current }) {
 	}
 }
 
-func (p *Provider) reanalyzeStale() bool {
+// RecheckSaved works out the on-save rules' findings again for every saved
+// source, against the index as it is now: for after another file's
+// declarations changed, which those findings may read (a model's relations,
+// a class's members). A result is replaced only if no newer save stored one
+// meanwhile.
+func (p *Provider) RecheckSaved() {
+	p.reanalyze(func(savedFindings, *settings) bool { return true })
+}
+
+// reanalyze works out again the saved findings that redo selects, and
+// reports whether it found any.
+func (p *Provider) reanalyze(redo func(found savedFindings, current *settings) bool) bool {
 	type saved struct {
 		uri, source string
 		gen         uint64
@@ -398,7 +420,7 @@ func (p *Provider) reanalyzeStale() bool {
 	p.mu.RLock()
 	var stale []saved
 	for uri, found := range p.saveResults {
-		if found.settings != current {
+		if redo(found, current) {
 			stale = append(stale, saved{uri: uri, source: found.source, gen: found.gen})
 		}
 	}

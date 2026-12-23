@@ -9,7 +9,7 @@ Back to the [README](../README.md).
 | `tuskPhpLsp.enable` | `true` | Enable/disable the extension |
 | `tuskPhpLsp.executablePath` | `""` | Custom path to the binary |
 | `tuskPhpLsp.phpVersion` | `"8.6"` | Target PHP version (`7.4`, `8.0`-`8.6`), used when `composer.json` requires none. It decides which builtins exist and how files are parsed; without it the `php` on your PATH decides; with neither, builtins follow `8.6` and any version from `7.4` to `8.6` may be parsed. With a `composer.json` PHP constraint, builtins follow the oldest version it admits, and files are parsed with the versions it admits. Where several versions are possible, each file is first parsed as the newest one it has no syntax error on, or as the newest when it has errors on all of them; after an edit it keeps that version, and moves to the newest once that parses it without errors. |
-| `tuskPhpLsp.framework` | `"auto"` | Framework: `auto`, `laravel`, `symfony`, `magento`, `drupal`, `wordpress`, `none` |
+| `tuskPhpLsp.framework` | `"auto"` | Framework: `auto`, `laravel`, `symfony`, `shopware`, `magento`, `drupal`, `wordpress`, `none`. A Shopware 6 shop or plugin gets every Symfony feature too |
 | `tuskPhpLsp.diagnostics.enable` | `true` | Enable diagnostics |
 | `tuskPhpLsp.diagnostics.phpstan.enable` | `true` | Run PHPStan on save |
 | `tuskPhpLsp.diagnostics.pint.enable` | `true` | Run Laravel Pint on save |
@@ -79,6 +79,14 @@ PHPStan and Pint run when you save a PHP file, one run per file at a time: savin
 
 Both are read from `.tusk-php.json` and from the client's `initializationOptions`. `0` keeps the default; a negative value is reported, and the default applies. A run stopped at its timeout is written to the log. Which binaries and configuration the tools use is in [Diagnostics](diagnostics.md#phpstan).
 
+### Formatting with Pint
+
+When the project has Laravel Pint (`vendor/bin/pint`, `pint` on your `PATH`, or `pintPath`) and `pintEnabled` is on, the server offers Format Document (`textDocument/formatting`), so the editor's format command and format on save run Pint. Pint formats a temporary copy of the text in the editor, unsaved changes included, under the project's `pint.json` (or `pintConfig`); the file on disk isn't touched, and only the lines Pint changes are replaced. The editor's own formatting options, such as tab size, are ignored: Pint's configuration decides. Blade and other templates are left alone, as Pint would reformat their markup.
+
+When Pint fails or takes longer than `pintTimeoutMs`, the document is left as it is and the reason is written to the log, without a message in the editor. Format Selection isn't offered: Pint has no way to format only part of a file.
+
+Format Document follows Pint as it comes and goes: after Composer installs or removes Pint (the server sees `composer.lock` or `vendor/composer/installed.json` change), or `pintEnabled` or `pintPath` changes, the editor offers it or stops offering it, with no restart. This needs a client that lets servers register formatting while running, as VS Code, Zed and Neovim do. With other clients, whether it's offered is decided when the server starts: restart it after installing Pint. A Pint installed outside the project, on your `PATH`, is found on the next settings change or restart.
+
 ### What applies without a restart
 
 Save `.tusk-php.json`, or have the client send `workspace/didChangeConfiguration` with settings shaped like `initializationOptions` (Zed and Neovim send their `settings` this way), and the server reads its configuration again. Those settings apply over `initializationOptions` instead of replacing them, and settings with no Tusk PHP option in them, such as the empty object Zed sends when its `settings` are unset, change nothing; a client that sends no settings still makes the server read the file again. A `.tusk-php.json` that can't be read, such as a half-edited save with a syntax error, is reported and the last version that could be read stays in use. Open files are checked again with the new settings. These apply straight away:
@@ -88,7 +96,7 @@ Save `.tusk-php.json`, or have the client send `workspace/didChangeConfiguration
 | `phpVersion`, `extensions`, `phpBinary`, `phpDetectTimeoutMs` | The PHP profile: builtins, completion, hover and `builtin-unavailable`. Changes to `"php"` or `ext-*` in `composer.json` apply the same way. |
 | `diagnosticsEnabled` | Turning it off clears the open files' diagnostics; turning it on checks them again. |
 | `diagnosticRules`, `diagnosticIgnore` | Which findings are reported, and with which severity. Findings of the on-save rules are worked out again for files you have saved. |
-| `phpstanEnabled`, `phpstanPath`, `phpstanLevel`, `phpstanConfig`, `phpstanTimeoutMs`, `pintEnabled`, `pintPath`, `pintConfig`, `pintTimeoutMs` | The next save runs the tools with the new settings. Runs still going are stopped, and findings from the old settings are dropped. |
+| `phpstanEnabled`, `phpstanPath`, `phpstanLevel`, `phpstanConfig`, `phpstanTimeoutMs`, `pintEnabled`, `pintPath`, `pintConfig`, `pintTimeoutMs` | The next save runs the tools with the new settings, and the next Format Document runs Pint with them. Runs still going are stopped, and findings from the old settings are dropped. Format Document is offered or withdrawn to match ([Formatting with Pint](#formatting-with-pint)). |
 | `excludePaths`, `maxIndexFiles` | The index, in the background: files in a newly excluded directory or past the new limit leave it, and files now included are indexed. A file open in the editor stays, and so do files that Composer's autoloader loads, such as `vendor` packages. |
 | `ai.denyPaths`, `ai.allowedRoots` | Which files the MCP tools read and return, from the next tool call. |
 | `inlayHints`, `autoImport.aliasStyle`, `php_manual_locale`, `php_manual_open_on_definition`, `composer.hover.enable`, `composer.openOnDefinition`, `introspection.verbosity` | The next request. |

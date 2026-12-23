@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"strings"
 )
 
@@ -36,9 +37,7 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 	if sym == nil || sym.Name == "" {
 		return ""
 	}
-	// Only PHP's own builtins are in the PHP manual, not a framework's
-	// built-in stubs.
-	if !IsBuiltin(sym) || strings.HasPrefix(sym.URI, "builtin://") && !isPHPBuiltinURI(sym.URI) {
+	if !inPHPManual(sym) {
 		return ""
 	}
 
@@ -51,7 +50,7 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 
 	switch sym.Kind {
 	case KindFunction:
-		slug := strings.ReplaceAll(FoldName(sym.Name), "_", "-")
+		slug := strings.ReplaceAll(token.FoldName(sym.Name), "_", "-")
 		return base + "function." + slug + ".php"
 
 	case KindClass, KindInterface, KindTrait, KindEnum:
@@ -63,7 +62,7 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 			return ""
 		}
 		ownerSlug := classSlug(fqnOrName(owner))
-		method := FoldName(sym.Name)
+		method := token.FoldName(sym.Name)
 		method = strings.TrimPrefix(method, "__")
 		return base + ownerSlug + "." + method + ".php"
 
@@ -72,21 +71,21 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 			return ""
 		}
 		ownerSlug := classSlug(fqnOrName(owner))
-		prop := FoldName(strings.TrimPrefix(sym.Name, "$"))
+		prop := token.FoldName(strings.TrimPrefix(sym.Name, "$"))
 		return base + "class." + ownerSlug + ".php#" + ownerSlug + ".props." + prop
 
 	case KindConstant:
 		if owner != nil {
 			// Class constant
 			ownerSlug := classSlug(fqnOrName(owner))
-			constName := FoldName(sym.Name)
+			constName := token.FoldName(sym.Name)
 			return base + "class." + ownerSlug + ".php#" + ownerSlug + ".constants." + constName
 		}
 		page, ok := constantManualPage(constantExtension(sym))
 		if !ok {
 			return ""
 		}
-		slug := constantSlug.Replace(FoldName(fqnOrName(sym)))
+		slug := constantSlug.Replace(token.FoldName(fqnOrName(sym)))
 		return base + page + ".constants.php#constant." + slug
 	}
 
@@ -94,6 +93,12 @@ func PHPManualURL(sym *Symbol, owner *Symbol, locale string) string {
 }
 
 // fqnOrName returns the FQN if non-empty, else the Name.
+// inPHPManual reports whether sym is one of PHP's own builtins, which the PHP
+// manual documents, and not a framework's built-in stubs.
+func inPHPManual(sym *Symbol) bool {
+	return IsBuiltin(sym) && (!strings.HasPrefix(sym.URI, "builtin://") || isPHPBuiltinURI(sym.URI))
+}
+
 func fqnOrName(sym *Symbol) string {
 	if sym.FQN != "" {
 		return sym.FQN
@@ -106,7 +111,7 @@ func fqnOrName(sym *Symbol) string {
 // then remaining backslashes are replaced with hyphens and the result is lowercased.
 func classSlug(fqn string) string {
 	fqn = strings.TrimLeft(fqn, "\\")
-	return strings.ReplaceAll(FoldName(fqn), "\\", "-")
+	return strings.ReplaceAll(token.FoldName(fqn), "\\", "-")
 }
 
 func constantExtension(sym *Symbol) string {

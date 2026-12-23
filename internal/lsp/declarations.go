@@ -1,10 +1,8 @@
 package lsp
 
 import (
-	"strings"
-
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type declarationKind uint8
@@ -28,7 +26,9 @@ type declaration struct {
 	static bool
 }
 
-func declarationsOf(src string, file *ast.File) []declaration {
+// declarationsOf returns the declarations in file whose node overlaps
+// within, skipping the parts of the tree outside it.
+func declarationsOf(src string, file *ast.File, within ast.Span) []declaration {
 	var out []declaration
 	add := func(kind declarationKind, name *ast.Identifier, node ast.Span) {
 		if name != nil {
@@ -36,6 +36,9 @@ func declarationsOf(src string, file *ast.File) []declaration {
 		}
 	}
 	ast.Walk(file, func(n ast.Node) bool {
+		if bounds := n.Bounds(); bounds.End < within.Start || bounds.Start > within.End {
+			return false
+		}
 		switch n := n.(type) {
 		case *ast.ClassDecl:
 			add(declaredClass, n.Name, n.Span)
@@ -57,7 +60,7 @@ func declarationsOf(src string, file *ast.File) []declaration {
 				return true
 			}
 			out = append(out, declaration{kind: declaredMethod, name: n.Name.Span, node: n.Span, static: hasModifier(n.Modifiers, token.Static)})
-			if strings.EqualFold(n.Name.Text(src), "__construct") {
+			if token.EqualFold(n.Name.Text(src), "__construct") {
 				for _, param := range n.Params {
 					if len(param.Modifiers) > 0 {
 						out = appendVariable(out, declaredProperty, param.Var)

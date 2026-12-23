@@ -9,15 +9,17 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type ServiceBinding struct {
@@ -32,6 +34,9 @@ type ServiceBinding struct {
 	// TypeArgs are the type arguments of a generic Concrete, such as the
 	// model of a Sylius resource's repository.
 	TypeArgs []string
+	// Arguments are the services the configuration passes to Concrete's
+	// constructor, by the parameter's position ("0") or name ("$repo").
+	Arguments map[string]string
 }
 
 type ContainerAnalyzer struct {
@@ -61,10 +66,15 @@ type ContainerAnalyzer struct {
 
 	// resourceDirs are the DependencyInjection folders of the app's
 	// bundles, whose Configuration.php declares Sylius resources
-	// (sylius_resources.go), found with bundleDirs.
+	// (sylius_resources.go) and whose extension sets parameters, found with
+	// bundleDirs.
 	resourceDirs atomic.Pointer[[]string]
 	// analyzed is set once Analyze has read the configuration.
 	analyzed atomic.Bool
+
+	// entities are a Shopware project's DAL entities, whose repositories
+	// are services (shopware_entities.go); nil for any other framework.
+	entities *frameworkshopware.Entities
 }
 
 func NewContainerAnalyzer(index *symbols.Index, rootPath, framework string) *ContainerAnalyzer {
@@ -75,6 +85,9 @@ func NewContainerAnalyzer(index *symbols.Index, rootPath, framework string) *Con
 		framework: framework,
 	}
 	ca.view.Store(newBindingSet(nil))
+	if framework == "shopware" {
+		ca.entities = frameworkshopware.NewEntities()
+	}
 	return ca
 }
 
@@ -93,11 +106,11 @@ func (ca *ContainerAnalyzer) RootPath() string {
 }
 
 func (ca *ContainerAnalyzer) ResolveDependency(typeName string) *ServiceBinding {
-	return ca.view.Load().resolve(typeName, map[string]bool{})
+	return ca.withEntity(typeName, ca.view.Load().resolve(typeName, map[string]bool{}))
 }
 
 func (ca *ContainerAnalyzer) LookupBinding(name string) *ServiceBinding {
-	return ca.view.Load().bindings[name]
+	return ca.withEntity(name, ca.view.Load().bindings[name])
 }
 
 // ResolveFacade checks whether classFQN is a Laravel Facade (extends
@@ -160,7 +173,7 @@ func parseFacadeAccessorReturn(source string, grammars phpparser.GrammarRange) s
 		if !ok || accessor != "" {
 			return accessor == ""
 		}
-		if method.Name == nil || method.Body == nil || !strings.EqualFold(method.Name.Bounds().Text(source), "getFacadeAccessor") {
+		if method.Name == nil || method.Body == nil || !token.EqualFold(method.Name.Bounds().Text(source), "getFacadeAccessor") {
 			return false
 		}
 		for _, stmt := range method.Body.Stmts {
@@ -175,7 +188,9 @@ func parseFacadeAccessorReturn(source string, grammars phpparser.GrammarRange) s
 }
 
 func (ca *ContainerAnalyzer) GetBindings() map[string]*ServiceBinding {
-	return maps.Clone(ca.view.Load().bindings)
+	bindings := maps.Clone(ca.view.Load().bindings)
+	ca.addEntityBindings(bindings)
+	return bindings
 }
 
 type InjectedDependency struct {
@@ -205,7 +220,7 @@ func (ca *ContainerAnalyzer) AnalyzeConstructorInjection(classFQN string) []Inje
 	// The Autowire list is indexed by parameter position (0-based) so it is
 	// independent of whether the AST parser correctly captures param names.
 	var autowireList []autowireAttr
-	if ca.framework == "symfony" {
+	if config.FeatureFramework(ca.framework) == "symfony" {
 		if data, err := symbols.ReadURIText(sym.URI); err == nil {
 			autowireList = constructorAutowire(data, sym.FQN, ca.index.GrammarOf(sym.URI))
 		}
@@ -256,11 +271,11 @@ const autowireFQN = `Symfony\Component\DependencyInjection\Attribute\Autowire`
 func constructorAutowire(source, classFQN string, grammars phpparser.GrammarRange) []autowireAttr {
 	file := parser.ParseFileIn(source, grammars)
 	for _, cls := range file.Classes {
-		if !strings.EqualFold(cls.FullName, classFQN) {
+		if !token.EqualFold(cls.FullName, classFQN) {
 			continue
 		}
 		for _, method := range cls.Methods {
-			if !strings.EqualFold(method.Name, "__construct") {
+			if !token.EqualFold(method.Name, "__construct") {
 				continue
 			}
 			attrs := make([]autowireAttr, len(method.Params))
@@ -275,7 +290,7 @@ func constructorAutowire(source, classFQN string, grammars phpparser.GrammarRang
 
 func autowireOf(ns *parser.NamespaceNode, attrs []parser.AttributeDef) autowireAttr {
 	for _, attr := range attrs {
-		if !strings.EqualFold(ns.ResolveClassName(attr.Name), autowireFQN) {
+		if !token.EqualFold(ns.ResolveClassName(attr.Name), autowireFQN) {
 			continue
 		}
 		for _, arg := range []struct {
@@ -298,7 +313,7 @@ func autowireOf(ns *parser.NamespaceNode, attrs []parser.AttributeDef) autowireA
 }
 
 func defaultBindings(framework string) []ServiceBinding {
-	switch framework {
+	switch config.FeatureFramework(framework) {
 	case "laravel":
 		return laravelDefaults
 	case "symfony":
@@ -350,7 +365,7 @@ func (ca *ContainerAnalyzer) parseLaravelProvider(path string, content string) p
 		if len(call.args) > 1 {
 			concrete = cmp.Or(calls.serviceName(call.args[1].Value), abstract)
 		}
-		bindings = append(bindings, ServiceBinding{Abstract: abstract, Concrete: concrete, Singleton: strings.EqualFold(call.method, "singleton"), Source: path})
+		bindings = append(bindings, ServiceBinding{Abstract: abstract, Concrete: concrete, Singleton: token.EqualFold(call.method, "singleton"), Source: path})
 	}
 	return bindings
 }
@@ -485,6 +500,10 @@ func parseSymfonyServicesYAML(path, content string) []part {
 			def.class = value
 		case "alias":
 			def.setAlias(value)
+		case "parent":
+			def.parent = value
+		case "decorates":
+			def.decorates = value
 		case "shared":
 			def.sharing = sharingShared
 			if value == "false" {
@@ -520,6 +539,7 @@ func parseSymfonyServicesYAML(path, content string) []part {
 
 type configCall struct {
 	at     uint32
+	nameAt uint32
 	method string
 	owner  ast.Expr
 	args   []*ast.Arg
@@ -553,8 +573,8 @@ func (c configCalls) named(methods ...string) []configCall {
 			return true
 		}
 		method := c.text(name)
-		if slices.ContainsFunc(methods, func(m string) bool { return strings.EqualFold(m, method) }) {
-			calls = append(calls, configCall{at: call.Start, method: method, owner: call.Object, args: call.Args.Args})
+		if slices.ContainsFunc(methods, func(m string) bool { return token.EqualFold(m, method) }) {
+			calls = append(calls, configCall{at: call.Start, nameAt: name.Start, method: method, owner: call.Object, args: call.Args.Args})
 		}
 		return true
 	})
@@ -569,7 +589,7 @@ func (c configCalls) serviceName(e ast.Expr) string {
 		return value
 	}
 	fetch, ok := e.(*ast.ClassConstFetch)
-	if !ok || !strings.EqualFold(c.text(fetch.Name), "class") {
+	if !ok || !token.EqualFold(c.text(fetch.Name), "class") {
 		return ""
 	}
 	class, ok := fetch.Class.(*ast.ConstFetch)
@@ -604,7 +624,7 @@ func (c configCalls) isParameterBag(owner ast.Expr, bags map[string]bool) bool {
 		if !ok {
 			return false
 		}
-		switch strings.ToLower(c.text(name)) {
+		switch token.FoldName(c.text(name)) {
 		case "parameters":
 			return true
 		case "set":
@@ -645,7 +665,7 @@ func (c configCalls) argument(list *ast.ArgList, name string, position int) ast.
 
 func (c configCalls) isNull(e ast.Expr) bool {
 	fetch, ok := e.(*ast.ConstFetch)
-	return ok && fetch.Name != nil && strings.EqualFold(c.text(fetch.Name), "null")
+	return ok && fetch.Name != nil && token.EqualFold(c.text(fetch.Name), "null")
 }
 
 func leadingIndent(s string) int {

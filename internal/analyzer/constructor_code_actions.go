@@ -4,10 +4,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // constructorClass is what generating a constructor needs to know about a
@@ -97,7 +97,7 @@ func constructorClassOf(toks codeTokens, decl *ast.ClassDecl) constructorClass {
 	for _, member := range decl.Members {
 		switch m := member.(type) {
 		case *ast.Method:
-			if m.Name != nil && strings.EqualFold(m.Name.Text(toks.src), "__construct") {
+			if m.Name != nil && token.EqualFold(m.Name.Text(toks.src), "__construct") {
 				class.hasConstructor = true
 			}
 			if class.methodLine < 0 && m.Name != nil {

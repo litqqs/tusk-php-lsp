@@ -2,6 +2,7 @@ package symbols
 
 import (
 	"fmt"
+	"github.com/Tusk-PHP/parser/token"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -17,12 +18,12 @@ func TestCompareFoldMatchesFoldName(t *testing.T) {
 	sign := func(c int) int { return max(-1, min(1, c)) }
 	for _, a := range words {
 		for _, b := range words {
-			want := strings.Compare(FoldName(a), FoldName(b))
+			want := strings.Compare(token.FoldName(a), token.FoldName(b))
 			if got := compareFold(a, b); sign(got) != want {
 				t.Errorf("compareFold(%q, %q) = %d, want %d", a, b, got, want)
 			}
-			lp := FoldName(b)
-			if got, want := hasFoldPrefix(a, lp), strings.HasPrefix(FoldName(a), lp); got != want {
+			lp := token.FoldName(b)
+			if got, want := hasFoldPrefix(a, lp), strings.HasPrefix(token.FoldName(a), lp); got != want {
 				t.Errorf("hasFoldPrefix(%q, %q) = %v, want %v", a, lp, got, want)
 			}
 		}
@@ -167,5 +168,28 @@ func TestPrefixSearchFoldsASCIIOnly(t *testing.T) {
 	syms, _ = idx.SearchByFQNPrefix("NS\\Äp")
 	if len(syms) != 1 || syms[0].Name != "Äpfel" {
 		t.Errorf("SearchByFQNPrefix(NS\\Äp) = %v, want only Äpfel", syms)
+	}
+}
+
+// TestSymbolsWithFQNPrefix checks that every symbol under a namespace comes
+// back, at any depth and in any letter case, and nothing from a sibling
+// namespace that shares the prefix's leading letters.
+func TestSymbolsWithFQNPrefix(t *testing.T) {
+	idx := NewIndex()
+	idx.IndexFile("file:///a.php", "<?php\nnamespace Pkg;\nclass Top {}\nfunction helper() {}\n")
+	idx.IndexFile("file:///b.php", "<?php\nnamespace Pkg\\Sub\\Deep;\ninterface Inner {}\n")
+	idx.IndexFile("file:///c.php", "<?php\nnamespace PkgOther;\nclass Outside {}\n")
+
+	var got []string
+	for _, sym := range idx.SymbolsWithFQNPrefix(`pkg\`) {
+		got = append(got, sym.FQN)
+	}
+	slices.Sort(got)
+	want := []string{`Pkg\Sub\Deep\Inner`, `Pkg\Top`, `Pkg\helper`}
+	if !slices.Equal(got, want) {
+		t.Errorf(`SymbolsWithFQNPrefix(pkg\) = %v, want %v`, got, want)
+	}
+	if got := idx.SymbolsWithFQNPrefix(`Nope\`); len(got) != 0 {
+		t.Errorf(`SymbolsWithFQNPrefix(Nope\) = %v, want nothing`, got)
 	}
 }

@@ -2,7 +2,9 @@ package analyzer
 
 import (
 	"github.com/Tusk-PHP/lsp/internal/container"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
@@ -25,6 +27,8 @@ type Analyzer struct {
 	symfonyHandlers     *frameworksymfony.MessageHandlers
 	symfonyForms        *frameworksymfony.FormTypes
 	symfonyBundles      *frameworksymfony.BundleCatalog
+	shopwareConfig      *frameworkshopware.ConfigKeys
+	drupalHooks         *frameworkdrupal.Hooks
 	// clientCommands lists the commands the client handles itself, from the
 	// clientCommands initialization option. Code actions whose result only
 	// makes sense client-side (e.g. copying to the clipboard) are offered only
@@ -79,6 +83,13 @@ func (a *Analyzer) SetSymfonyCommands(commands *frameworksymfony.CommandIndex) {
 // its bundles, for route names.
 func (a *Analyzer) SetSymfonyBundles(bundles *frameworksymfony.BundleCatalog) {
 	a.symfonyBundles = bundles
+}
+
+// SetShopwareConfig gives go-to-definition the settings a Shopware
+// project's config.xml files declare, so a SystemConfigService key leads to
+// its field.
+func (a *Analyzer) SetShopwareConfig(keys *frameworkshopware.ConfigKeys) {
+	a.shopwareConfig = keys
 }
 
 // SetClientCommands records the commands the client says it handles itself.

@@ -4,9 +4,9 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/types"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 func configArgContext(arg ast.CallArg) (configPath, partial, quote string, ok bool) {
@@ -31,13 +31,13 @@ func (p *Provider) completeConfigKeys(configPath, partial, quote string) []proto
 	}
 
 	var items []protocol.CompletionItem
-	lpartial := strings.ToLower(partial)
+	lpartial := strings.ToLower(partial) // not a PHP name
 
 	for _, k := range keys {
 		if k.Key == "" {
 			continue
 		}
-		if lpartial != "" && !strings.HasPrefix(strings.ToLower(k.Key), lpartial) {
+		if lpartial != "" && !strings.HasPrefix(strings.ToLower(k.Key), lpartial) { // not a PHP name
 			continue
 		}
 

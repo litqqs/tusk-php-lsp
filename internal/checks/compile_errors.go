@@ -6,11 +6,11 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/scope"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type CompileErrorRule struct {
@@ -333,7 +333,7 @@ func (c *compileChecker) declare(d *ast.Declare) {
 			c.report(dir.Value, "declare("+name+") value must be a literal")
 			continue
 		}
-		if !strings.EqualFold(name, "strict_types") {
+		if !token.EqualFold(name, "strict_types") {
 			continue
 		}
 		switch {
@@ -513,7 +513,7 @@ func (c *compileChecker) namedType(t ast.Type) string {
 	if !ok {
 		return ""
 	}
-	return strings.ToLower(c.text(named.Name))
+	return token.FoldName(c.text(named.Name))
 }
 
 func (c *compileChecker) allowsNull(t ast.Type) bool {
@@ -531,6 +531,6 @@ func (c *compileChecker) isNull(e ast.Expr) bool {
 	if !ok {
 		return false
 	}
-	name := strings.ToLower(c.text(fetch.Name))
+	name := token.FoldName(c.text(fetch.Name))
 	return name == "null" || name == `\null`
 }

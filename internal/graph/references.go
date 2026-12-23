@@ -1,13 +1,14 @@
 package graph
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/types"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // builtinTypeDenylist is the set of PHP built-in/pseudo-type names that must
@@ -21,7 +22,7 @@ var builtinTypeDenylist = map[string]bool{
 
 // isBuiltinType reports whether name is in the denylist (case-insensitive).
 func isBuiltinType(name string) bool {
-	return builtinTypeDenylist[strings.ToLower(name)]
+	return builtinTypeDenylist[token.FoldName(name)]
 }
 
 // normalizeTypeTargets decomposes a PHP type string (which may be a union,

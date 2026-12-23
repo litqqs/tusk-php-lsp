@@ -4,10 +4,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 var supportedRouteMethods = map[string]bool{
@@ -168,7 +168,7 @@ func (r *routeReader) use(u *ast.Use) {
 		if r.imports == nil {
 			r.imports = make(map[string]string)
 		}
-		r.imports[strings.ToLower(alias)] = full
+		r.imports[token.FoldName(alias)] = full
 	}
 }
 
@@ -388,7 +388,7 @@ func (r *routeReader) classConst(e ast.Expr) (string, bool) {
 		return "", false
 	}
 	name, ok := fetch.Name.(*ast.IdentifierExpr)
-	if !ok || !strings.EqualFold(r.text(name), "class") {
+	if !ok || !token.EqualFold(r.text(name), "class") {
 		return "", false
 	}
 	class, ok := fetch.Class.(*ast.ConstFetch)
@@ -403,7 +403,7 @@ func (r *routeReader) className(name string) string {
 		return full
 	}
 	first, rest, qualified := strings.Cut(name, `\`)
-	if full, ok := r.imports[strings.ToLower(first)]; ok {
+	if full, ok := r.imports[token.FoldName(first)]; ok {
 		if qualified {
 			return full + `\` + rest
 		}

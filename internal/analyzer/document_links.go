@@ -9,10 +9,10 @@ import (
 	"strings"
 
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 var commentURL = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `\[\]{}]+`)
@@ -178,7 +178,7 @@ func (e *pathExpr) term() (string, bool) {
 
 func (e *pathExpr) globalName(name string) (string, bool) {
 	switch {
-	case strings.EqualFold(name, "dirname"):
+	case token.EqualFold(name, "dirname"):
 		return e.dirname()
 	case name == "DIRECTORY_SEPARATOR":
 		return string(filepath.Separator), true

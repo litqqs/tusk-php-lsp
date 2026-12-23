@@ -3,7 +3,7 @@ package scope
 import (
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/token"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // readsVariablesByName reports whether the code at token i reaches the
@@ -34,7 +34,7 @@ func readsVariablesByName(t *tokens, i int) bool {
 		if t.kind(i+1) != token.LeftParen || prev == token.New {
 			return false
 		}
-		switch strings.ToLower(strings.TrimPrefix(t.text(i), `\`)) {
+		switch token.FoldName(strings.TrimPrefix(t.text(i), `\`)) {
 		case "compact", "extract", "get_defined_vars":
 			return true
 		case "parse_str":

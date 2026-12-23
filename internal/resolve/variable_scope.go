@@ -4,9 +4,9 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/scope"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // variableScope says where a variable lives, so that type lookups don't pick up
@@ -208,7 +208,7 @@ func (r *Resolver) closureParamType(param *scope.Binding, lines []string, file *
 				}
 			}
 		}
-		return ResolvedType{}
+		return r.injectedParam(param, lines, file)
 	case *ast.UnionType, *ast.IntersectionType:
 		return ResolvedType{FQN: t.text(declared)}
 	}

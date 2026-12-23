@@ -4,11 +4,11 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // ValidationRuleSlot is the rule under the cursor in a validation rule
@@ -71,7 +71,7 @@ func MayValidate(tokens []lexer.Token, src string) bool {
 // validationName reports whether an unqualified name is one MayValidate
 // looks for.
 func validationName(name string) bool {
-	switch strings.ToLower(name) {
+	switch token.FoldName(name) {
 	case "validate", "validatewithbag", "validateonly", "validator", "rules", "rule":
 		return true
 	}

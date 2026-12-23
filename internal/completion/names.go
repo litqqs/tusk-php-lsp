@@ -3,10 +3,12 @@ package completion
 import (
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 func (p *Provider) completeNew(search string, rk nameRanker, file *parser.FileNode, site sourcectx.UseSite) []protocol.CompletionItem {
@@ -33,7 +35,7 @@ func (p *Provider) completeUse(search string, rk nameRanker) []protocol.Completi
 	var items []protocol.CompletionItem
 	_, nsSegs := p.index.SearchByFQNPrefix("")
 	for _, seg := range nsSegs {
-		if search == "" || strings.HasPrefix(strings.ToLower(seg), strings.ToLower(search)) {
+		if search == "" || token.HasPrefixFold(seg, search) {
 			items = append(items, protocol.CompletionItem{
 				Label:    seg,
 				Kind:     protocol.CompletionItemKindModule,
@@ -67,7 +69,7 @@ func (p *Provider) completeAttribute(prefix string, rk nameRanker, file *parser.
 	attrs := [][2]string{
 		{"Override", "PHP 8.3"}, {"Deprecated", "PHP 8.4"}, {"SensitiveParameter", "Sensitive in stack traces"}, {"AllowDynamicProperties", "Allow dynamic props"},
 	}
-	if p.framework == "symfony" {
+	if config.FeatureFramework(p.framework) == "symfony" {
 		attrs = append(attrs, [2]string{"Route", "Define route"}, [2]string{"AsController", "Register controller"}, [2]string{"AsCommand", "Register command"}, [2]string{"Autowire", "Autowire service"}, [2]string{"AsEventListener", "Event listener"}, [2]string{"AsMessageHandler", "Message handler"})
 	}
 	seen := map[string]bool{}
@@ -113,12 +115,12 @@ func (p *Provider) completeNamespacePath(search string, rk nameRanker) []protoco
 		// User is mid-segment: "Illuminate\Fo" → search prefix "Illuminate\" with filter "Fo"
 		if idx := strings.LastIndex(fqnPrefix, "\\"); idx >= 0 {
 			nsPrefix := fqnPrefix[:idx+1] // "Illuminate\"
-			filter := strings.ToLower(fqnPrefix[idx+1:])
+			filter := token.FoldName(fqnPrefix[idx+1:])
 			syms, nsSegs := p.index.SearchByFQNPrefix(nsPrefix)
 
 			// Add matching namespace segments
 			for _, seg := range nsSegs {
-				if filter == "" || strings.HasPrefix(strings.ToLower(seg), filter) {
+				if filter == "" || strings.HasPrefix(token.FoldName(seg), filter) {
 					items = append(items, protocol.CompletionItem{
 						Label:    seg,
 						Kind:     protocol.CompletionItemKindModule,
@@ -129,7 +131,7 @@ func (p *Provider) completeNamespacePath(search string, rk nameRanker) []protoco
 			}
 			// Add matching direct symbols
 			for _, sym := range syms {
-				if filter != "" && !strings.HasPrefix(strings.ToLower(sym.Name), filter) {
+				if filter != "" && !strings.HasPrefix(token.FoldName(sym.Name), filter) {
 					continue
 				}
 				item := protocol.CompletionItem{
@@ -184,7 +186,7 @@ func (p *Provider) completeGlobal(prefix string, rk nameRanker, file *parser.Fil
 	if len(words) > 0 {
 		search = words[len(words)-1]
 	}
-	lsearch := strings.ToLower(search)
+	lsearch := token.FoldName(search)
 	// PHP primitive types — highest priority
 	for _, t := range []string{"string", "int", "float", "bool", "array", "object", "callable", "iterable", "void", "never", "null", "mixed", "self", "static", "true", "false"} {
 		if search == "" || strings.HasPrefix(t, lsearch) {
@@ -271,7 +273,7 @@ func importedConstants(file *parser.FileNode, lsearch string) []parser.UseNode {
 	}
 	var uses []parser.UseNode
 	for _, u := range file.Uses {
-		if u.Kind == "const" && strings.HasPrefix(strings.ToLower(u.Alias), lsearch) {
+		if u.Kind == "const" && strings.HasPrefix(token.FoldName(u.Alias), lsearch) {
 			uses = append(uses, u)
 		}
 	}

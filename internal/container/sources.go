@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
@@ -28,6 +30,9 @@ const (
 	// phaseSymfonyBundle is the app's bundles' own service configuration,
 	// applied first so the app's configuration overrides it.
 	phaseSymfonyBundle
+	// phaseSymfonyExtension is the parameters a bundle's extension sets in
+	// its DependencyInjection code, which the app's configuration overrides.
+	phaseSymfonyExtension
 	// phaseSymfonyPackageConfig is a YAML file under config/packages, read
 	// only for its Messenger configuration.
 	phaseSymfonyPackageConfig
@@ -38,6 +43,14 @@ const (
 	phaseSymfonyPackages
 	phaseSymfonyAttributeAlias
 	phaseSymfonyClass
+	// phaseDrupalServices is core's and an extension's *.services.yml, and
+	// phaseDrupalHook the hook classes Drupal registers without YAML
+	// (drupal_services.go).
+	phaseDrupalServices
+	phaseDrupalHook
+	// phaseDrupalProvider is a service provider, read for the services it
+	// changes.
+	phaseDrupalProvider
 )
 
 type contribution interface {
@@ -72,32 +85,31 @@ func (ca *ContainerAnalyzer) Analyze() error {
 }
 
 func (ca *ContainerAnalyzer) readEnvironment() (string, error) {
-	if ca.framework != "symfony" {
+	if config.FeatureFramework(ca.framework) != "symfony" {
 		return "", nil
 	}
 	return frameworksymfony.Environment(ca.rootPath, ca.index.GrammarOf)
 }
 
 func (ca *ContainerAnalyzer) isDotenvFile(path string) bool {
-	return ca.framework == "symfony" && filepath.Dir(path) == filepath.Clean(ca.rootPath) && frameworksymfony.IsDotenvFile(filepath.Base(path))
+	return config.FeatureFramework(ca.framework) == "symfony" && filepath.Dir(path) == filepath.Clean(ca.rootPath) && frameworksymfony.IsDotenvFile(filepath.Base(path))
 }
 
 // readAll reads and parses every file the bindings come from. A Symfony
 // app's bundles bring hundreds of service files, so they're parsed on one
 // worker per CPU.
 func (ca *ContainerAnalyzer) readAll(seq uint64) map[string]source {
-	type file struct {
-		path  string
-		phase sourcePhase
+	var files []sourceFile
+	if ca.isDrupal() {
+		files = ca.drupalFiles()
 	}
-	var files []file
 	for _, dir := range ca.sourceDirs() {
 		filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
 			if phase, ok := ca.phaseOf(path); ok {
-				files = append(files, file{path, phase})
+				files = append(files, sourceFile{path, phase})
 			}
 			return nil
 		})
@@ -124,6 +136,13 @@ func (ca *ContainerAnalyzer) readAll(seq uint64) map[string]source {
 		}
 	}
 	return found
+}
+
+// sourceFile is a file the bindings are read from, and the phase it's read
+// at.
+type sourceFile struct {
+	path  string
+	phase sourcePhase
 }
 
 func (ca *ContainerAnalyzer) storeAll(seq uint64, env string, found map[string]source) {
@@ -177,6 +196,12 @@ func (ca *ContainerAnalyzer) Update(paths ...string) error {
 		}
 		path = ca.resourceConfigurationOf(path)
 		phase, ok := ca.phaseOf(path)
+		if !ok && ca.isDrupal() && ca.isSource(path) {
+			// A file read before is gone, or no longer one the bindings
+			// come from (its extension's .info.yml went): drop it.
+			changed[path] = source{seq: seq}
+			continue
+		}
 		if !ok {
 			continue
 		}
@@ -199,6 +224,14 @@ func (ca *ContainerAnalyzer) Update(paths ...string) error {
 		errs = append(errs, ca.Analyze())
 	}
 	return errors.Join(errs...)
+}
+
+// isSource reports whether the bindings are read from path now.
+func (ca *ContainerAnalyzer) isSource(path string) bool {
+	ca.sourcesMu.Lock()
+	defer ca.sourcesMu.Unlock()
+	_, ok := ca.sources[path]
+	return ok
 }
 
 func (ca *ContainerAnalyzer) read(seq uint64, path string, phase sourcePhase) (source, error) {
@@ -241,13 +274,16 @@ func (ca *ContainerAnalyzer) setEnvironment(seq uint64, env string) {
 
 // WatchGlobs returns the file watcher globs for sources the editor's PHP
 // globs don't cover: a Symfony project's services YAML files and the dotenv
-// files its environment is read from, and a Magento project's di.xml, layout
-// XML and module declarations.
+// files its environment is read from, a Magento project's di.xml, layout
+// XML and module declarations, and a Drupal site's services files.
 func (ca *ContainerAnalyzer) WatchGlobs() []string {
+	if ca.isDrupal() {
+		return frameworkdrupal.ServicesWatchGlobs()
+	}
 	if ca.framework == "magento" {
 		return append([]string{"**/etc/di.xml", "**/etc/*/di.xml"}, frameworkmagento.LayoutWatchGlobs()...)
 	}
-	if ca.framework != "symfony" {
+	if config.FeatureFramework(ca.framework) != "symfony" {
 		return nil
 	}
 	globs := make([]string, 0, 2*len(symfonyServicesYAMLFiles))
@@ -256,11 +292,12 @@ func (ca *ContainerAnalyzer) WatchGlobs() []string {
 		globs = append(globs, "**/config/"+name, "**/config/"+strings.TrimSuffix(name, ext)+"_*"+ext)
 	}
 	globs = append(globs, "**/config/packages/**/*.yaml", "**/config/packages/**/*.yml")
+	globs = append(globs, "**/config/services.xml", "**/config/services_*.xml", "**/config/services/**/*.xml", "**/Resources/config/**/*.xml")
 	return append(globs, frameworksymfony.DotenvGlobs()...)
 }
 
 func (ca *ContainerAnalyzer) sourceDirs() []string {
-	switch ca.framework {
+	switch config.FeatureFramework(ca.framework) {
 	case "laravel":
 		return []string{ca.laravelProvidersDir()}
 	case "symfony":
@@ -330,9 +367,37 @@ func (ca *ContainerAnalyzer) isSymfonyServicesYAML(path string) bool {
 	return ok && env != "" && (ext == ".yaml" || ext == ".yml")
 }
 
+// isSymfonyServicesXML reports whether path is the app's XML service
+// configuration: config/services.xml, an environment's
+// config/services_<env>.xml, or a file under config/services/ they import.
+func (ca *ContainerAnalyzer) isSymfonyServicesXML(path string) bool {
+	if filepath.Ext(path) != ".xml" {
+		return false
+	}
+	configDir := ca.symfonyConfigDir()
+	if within(filepath.Join(configDir, "services"), path) {
+		return true
+	}
+	if filepath.Dir(path) != configDir {
+		return false
+	}
+	base := strings.TrimSuffix(filepath.Base(path), ".xml")
+	return base == "services" || (strings.HasPrefix(base, "services_") && base != "services_")
+}
+
+// parseSymfonyServices reads a services file in YAML or XML.
+func (ca *ContainerAnalyzer) parseSymfonyServices(path, content string, phase sourcePhase) []part {
+	if filepath.Ext(path) == ".xml" {
+		return ca.parseSymfonyServicesXML(path, content, phase)
+	}
+	return parseSymfonyServicesYAML(path, content)
+}
+
 func (ca *ContainerAnalyzer) phaseOf(path string) (sourcePhase, bool) {
 	php := filepath.Ext(path) == ".php"
-	switch ca.framework {
+	switch config.FeatureFramework(ca.framework) {
+	case "drupal":
+		return drupalPhaseOf(path)
 	case "laravel":
 		if php && within(ca.laravelProvidersDir(), path) {
 			return phaseLaravelProvider, true
@@ -342,18 +407,21 @@ func (ca *ContainerAnalyzer) phaseOf(path string) (sourcePhase, bool) {
 		if ca.isResourceConfiguration(path) {
 			return phaseResourceDefaults, true
 		}
+		if ca.isExtensionFile(path) {
+			return phaseSymfonyExtension, true
+		}
 		if ca.isPackageConfigYAML(path) {
 			return phaseSymfonyPackages, true
 		}
 		if _, ok := ca.bundleOf(path); ok {
 			switch filepath.Ext(path) {
-			case ".php", ".yaml", ".yml":
+			case ".php", ".yaml", ".yml", ".xml":
 				return phaseSymfonyBundle, true
 			}
 			return 0, false
 		}
 		switch {
-		case ca.isSymfonyServicesYAML(path):
+		case ca.isSymfonyServicesYAML(path), ca.isSymfonyServicesXML(path):
 			return phaseSymfonyServicesYAML, true
 		case php && within(configDir, path):
 			return phaseSymfonyServicesPHP, true
@@ -373,7 +441,7 @@ func within(dir, path string) bool {
 
 func (ca *ContainerAnalyzer) parse(phase sourcePhase, path, content string) []part {
 	parts := ca.parseParts(phase, path, content)
-	if ca.framework == "symfony" {
+	if config.FeatureFramework(ca.framework) == "symfony" {
 		parts = withMessenger(path, content, phase, parts)
 	}
 	return parts
@@ -388,11 +456,19 @@ func (ca *ContainerAnalyzer) parseParts(phase sourcePhase, path, content string)
 	case phaseResourceDefaults:
 		return ca.parseResourceDefaults(path, content)
 	case phaseSymfonyPackages:
-		return parseResourceYAML(path, content, phase, ca.symfonyConfigFileWhen(path))
+		fileWhen := ca.symfonyConfigFileWhen(path)
+		return append(parseResourceYAML(path, content, phase, fileWhen), packageParameters(path, content, fileWhen)...)
+	case phaseSymfonyExtension:
+		parts := ca.parseExtensionParameters(path, content)
+		if within(ca.symfonySrcDir(), path) {
+			// The app's own classes are services too.
+			parts = append(parts, ca.parseSymfonyClasses(path, content)...)
+		}
+		return parts
 	case phaseSymfonyBundle:
 		return ca.parseBundleConfig(path, content)
 	case phaseSymfonyServicesYAML:
-		parts := parseSymfonyServicesYAML(path, content)
+		parts := ca.parseSymfonyServices(path, content, phase)
 		if fileWhen := ca.symfonyConfigFileWhen(path); !fileWhen.always() {
 			for i := range parts {
 				parts[i].when = fileWhen.and(parts[i].when)
@@ -401,6 +477,12 @@ func (ca *ContainerAnalyzer) parseParts(phase sourcePhase, path, content string)
 		return parts
 	case phaseSymfonyServicesPHP:
 		return ca.parseSymfonyPHPConfigFile(path, content)
+	case phaseDrupalServices:
+		return parseDrupalServices(path, content)
+	case phaseDrupalHook:
+		return ca.parseDrupalHooks(path, content)
+	case phaseDrupalProvider:
+		return ca.parseDrupalProvider(path, content)
 	default:
 		return ca.parseSymfonyClasses(path, content)
 	}
@@ -427,7 +509,12 @@ func (ca *ContainerAnalyzer) rebuild() *bindingSet {
 		p.part.contribution.apply(set)
 	}
 	set.bindResources()
+	set.resolveParents()
 	set.resolveAliases()
+	if ca.isDrupal() {
+		set.forgetAlteredClasses()
+	}
+	set.indexInjections()
 	set.sortParameters()
 	set.resolveHandlerTags()
 	return set
@@ -466,10 +553,20 @@ type bindingSet struct {
 	pendingTags []configuredTag
 	handlerTags []frameworksymfony.ConfiguredHandler
 	messenger   frameworksymfony.MessengerConfig
+	// parents are the parent services of the services defined without a
+	// class of their own, which take their parent's.
+	parents map[string]string
+	// altered are the services whose class something other than their
+	// definition changes: a decorator, or a Drupal service provider
+	// (drupal_services.go).
+	altered map[string]bool
+	// injections are the service arguments the configuration passes each
+	// class's constructor (injected.go).
+	injections map[string]map[string]string
 }
 
 func newBindingSet(defaults []ServiceBinding) *bindingSet {
-	set := &bindingSet{bindings: make(map[string]*ServiceBinding, len(defaults)), configured: make(map[string]bool), bundled: make(map[string]bool), parameters: make(map[string]Parameter)}
+	set := &bindingSet{bindings: make(map[string]*ServiceBinding, len(defaults)), configured: make(map[string]bool), bundled: make(map[string]bool), parameters: make(map[string]Parameter), parents: make(map[string]string), altered: make(map[string]bool)}
 	for _, b := range defaults {
 		set.bindings[b.Abstract] = &b
 	}
@@ -491,6 +588,25 @@ func (set *bindingSet) resolve(name string, seen map[string]bool) *ServiceBindin
 		}
 	}
 	return binding
+}
+
+// resolveParents gives each service defined with a parent and no class the
+// class of its nearest ancestor that has one.
+func (set *bindingSet) resolveParents() {
+	for id, parent := range set.parents {
+		child := set.bindings[id]
+		seen := map[string]bool{id: true}
+		for parent != "" && !seen[parent] {
+			seen[parent] = true
+			if _, inherits := set.parents[parent]; !inherits {
+				if b := set.bindings[parent]; b != nil && (b.Concrete != parent || isClassName(parent)) {
+					child.Concrete = b.Concrete
+				}
+				break
+			}
+			parent = set.parents[parent]
+		}
+	}
 }
 
 func (set *bindingSet) resolveAliases() {
@@ -562,17 +678,24 @@ const (
 )
 
 type serviceDefinition struct {
-	id      string
-	source  string
-	at      textpos.Position
-	class   string
-	alias   string
-	sharing sharing
-	tags    []string
+	id     string
+	source string
+	at     textpos.Position
+	class  string
+	alias  string
+	// decorates is the service a YAML definition decorates, which it
+	// replaces in the container.
+	decorates string
+	sharing   sharing
+	tags      []string
 	// parent is the parent service a PHP definition names, and handlerTags
 	// its messenger.message_handler tags (messenger_tags.go).
 	parent      string
 	handlerTags []handlerTag
+	// args are the services the configuration passes the constructor
+	// (injected.go), and argCount how many positional arguments it has.
+	args     map[string]string
+	argCount int
 }
 
 func (d *serviceDefinition) setAlias(target string) {
@@ -610,6 +733,14 @@ func (set *bindingSet) define(d serviceDefinition) {
 	b := set.ensure(d.id, d.source, d.at)
 	if d.class != "" {
 		b.Concrete = d.class
+		delete(set.parents, d.id)
+	} else if d.parent != "" {
+		// A definition replaces the one before: the class is the parent's.
+		b.Concrete = d.id
+		set.parents[d.id] = d.parent
+	}
+	if d.decorates != "" {
+		set.altered[d.decorates] = true
 	}
 	if d.alias != "" {
 		b.Alias = d.alias
@@ -621,4 +752,7 @@ func (set *bindingSet) define(d serviceDefinition) {
 		b.Singleton = false
 	}
 	b.Tags = append(b.Tags, d.tags...)
+	if len(d.args) > 0 {
+		b.Arguments = d.args
+	}
 }

@@ -2,11 +2,11 @@ package container
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 const (
@@ -201,7 +201,7 @@ func (c configCalls) isAttribute(attr *ast.Attribute, fqn string) bool {
 		return false
 	}
 	line, col := c.lines.Position(attr.Name.Start)
-	return strings.EqualFold(c.file.NamespaceAt(line, col).ResolveClassName(c.text(attr.Name)), fqn)
+	return token.EqualFold(c.file.NamespaceAt(line, col).ResolveClassName(c.text(attr.Name)), fqn)
 }
 
 func (c configCalls) classAt(offset uint32) (int, bool) {

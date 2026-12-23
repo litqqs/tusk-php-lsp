@@ -5,11 +5,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/lexer"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/lexer"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type routeFile struct {
@@ -137,7 +137,7 @@ func (f *routeFile) pathValue(e ast.Expr, rootPath string) (string, bool) {
 		return left + right, ok
 	case *ast.Call:
 		callee, ok := e.Callee.(*ast.ConstFetch)
-		if !ok || callee.Name == nil || rootPath == "" || !strings.EqualFold(strings.TrimPrefix(callee.Name.Span.Text(f.src), `\`), "base_path") || e.Args == nil {
+		if !ok || callee.Name == nil || rootPath == "" || !token.EqualFold(strings.TrimPrefix(callee.Name.Span.Text(f.src), `\`), "base_path") || e.Args == nil {
 			return "", false
 		}
 		switch len(e.Args.Args) {

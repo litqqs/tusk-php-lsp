@@ -10,11 +10,11 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type Route struct {
@@ -252,7 +252,7 @@ func (r routeReader) attributes(groups []*ast.AttributeGroup) []routeAttribute {
 			}
 			line, col := r.lines.Position(attr.Name.Bounds().Start)
 			name := r.file.NamespaceAt(line, col).ResolveClassName(attr.Name.Bounds().Text(r.src))
-			if !slices.ContainsFunc(routeAttributeFQNs, func(fqn string) bool { return strings.EqualFold(name, fqn) }) {
+			if !slices.ContainsFunc(routeAttributeFQNs, func(fqn string) bool { return token.EqualFold(name, fqn) }) {
 				continue
 			}
 			route := routeAttribute{AttrRange: r.rangeOf(group.Span)}

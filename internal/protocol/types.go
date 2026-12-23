@@ -273,6 +273,9 @@ type InitializeParams struct {
 					} `json:"resolveSupport"`
 				} `json:"completionItem"`
 			} `json:"completion"`
+			Formatting struct {
+				DynamicRegistration bool `json:"dynamicRegistration"`
+			} `json:"formatting"`
 		} `json:"textDocument"`
 		General struct {
 			PositionEncodings []string `json:"positionEncodings"`
@@ -281,11 +284,15 @@ type InitializeParams struct {
 			ShowDocument struct {
 				Support bool `json:"support"`
 			} `json:"showDocument"`
+			WorkDoneProgress bool `json:"workDoneProgress"`
 		} `json:"window"`
 		Workspace struct {
 			DidChangeWatchedFiles struct {
 				DynamicRegistration bool `json:"dynamicRegistration"`
 			} `json:"didChangeWatchedFiles"`
+			SemanticTokens struct {
+				RefreshSupport bool `json:"refreshSupport"`
+			} `json:"semanticTokens"`
 		} `json:"workspace"`
 	} `json:"capabilities"`
 }
@@ -298,6 +305,23 @@ type Registration struct {
 	ID              string `json:"id"`
 	Method          string `json:"method"`
 	RegisterOptions any    `json:"registerOptions,omitempty"`
+}
+
+type UnregistrationParams struct {
+	// Unregisterations is spelled as the LSP spells it.
+	Unregisterations []Unregistration `json:"unregisterations"`
+}
+
+type Unregistration struct {
+	ID     string `json:"id"`
+	Method string `json:"method"`
+}
+
+// TextDocumentRegistrationOptions registers a request for the documents
+// DocumentSelector picks; nil sends null, which leaves it to the client's own
+// document selector.
+type TextDocumentRegistrationOptions struct {
+	DocumentSelector any `json:"documentSelector"`
 }
 
 type DidChangeWatchedFilesRegistrationOptions struct {
@@ -426,6 +450,14 @@ type SelectionRange struct {
 	Parent *SelectionRange `json:"parent,omitempty"`
 }
 
+// LinkedEditingRanges are the ranges that change together as one is edited,
+// the result of textDocument/linkedEditingRange. WordPattern is the regular
+// expression (JavaScript syntax) the new text must match.
+type LinkedEditingRanges struct {
+	Ranges      []Range `json:"ranges"`
+	WordPattern string  `json:"wordPattern,omitempty"`
+}
+
 // SemanticTokensLegend defines the token types and modifiers for semantic tokens.
 type SemanticTokensLegend struct {
 	TokenTypes     []string `json:"tokenTypes"`
@@ -434,14 +466,22 @@ type SemanticTokensLegend struct {
 
 // SemanticTokensOptions configures semantic tokens support.
 type SemanticTokensOptions struct {
-	Legend SemanticTokensLegend `json:"legend"`
-	Full   bool                 `json:"full"`
-	Range  bool                 `json:"range"`
+	Legend SemanticTokensLegend      `json:"legend"`
+	Full   SemanticTokensFullOptions `json:"full"`
+	Range  bool                      `json:"range"`
 }
 
-// SemanticTokens is the response for textDocument/semanticTokens/full.
+// SemanticTokensFullOptions is the full option of SemanticTokensOptions:
+// Delta advertises textDocument/semanticTokens/full/delta.
+type SemanticTokensFullOptions struct {
+	Delta bool `json:"delta"`
+}
+
+// SemanticTokens is the response for textDocument/semanticTokens/full and
+// /range, and for /full/delta when it sends the whole result.
 type SemanticTokens struct {
-	Data []uint32 `json:"data"`
+	ResultID string   `json:"resultId,omitempty"`
+	Data     []uint32 `json:"data"`
 }
 
 // SemanticTokensParams is the params for textDocument/semanticTokens/full.
@@ -449,33 +489,63 @@ type SemanticTokensParams struct {
 	TextDocument TextDocumentIdentifier `json:"textDocument"`
 }
 
+// SemanticTokensRangeParams is the params for textDocument/semanticTokens/range.
+type SemanticTokensRangeParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Range        Range                  `json:"range"`
+}
+
+// SemanticTokensDeltaParams is the params for textDocument/semanticTokens/full/delta.
+type SemanticTokensDeltaParams struct {
+	TextDocument     TextDocumentIdentifier `json:"textDocument"`
+	PreviousResultID string                 `json:"previousResultId"`
+}
+
+// SemanticTokensDelta is the response for textDocument/semanticTokens/full/delta
+// when the previous result is known: edits to its data.
+type SemanticTokensDelta struct {
+	ResultID string               `json:"resultId,omitempty"`
+	Edits    []SemanticTokensEdit `json:"edits"`
+}
+
+// SemanticTokensEdit replaces DeleteCount numbers of the previous data,
+// starting at Start, with Data.
+type SemanticTokensEdit struct {
+	Start       uint32   `json:"start"`
+	DeleteCount uint32   `json:"deleteCount"`
+	Data        []uint32 `json:"data,omitempty"`
+}
+
 // ServerCapabilities declares server capabilities.
 type ServerCapabilities struct {
-	PositionEncoding          string                    `json:"positionEncoding"`
-	TextDocumentSync          TextDocumentSyncOptions   `json:"textDocumentSync"`
-	CompletionProvider        *CompletionOptions        `json:"completionProvider,omitempty"`
-	HoverProvider             bool                      `json:"hoverProvider"`
-	DefinitionProvider        bool                      `json:"definitionProvider"`
-	TypeHierarchyProvider     bool                      `json:"typeHierarchyProvider"`
-	DocumentLinkProvider      *DocumentLinkOptions      `json:"documentLinkProvider,omitempty"`
-	DeclarationProvider       bool                      `json:"declarationProvider"`
-	TypeDefinitionProvider    bool                      `json:"typeDefinitionProvider"`
-	ImplementationProvider    bool                      `json:"implementationProvider"`
-	ReferencesProvider        bool                      `json:"referencesProvider"`
-	DocumentSymbolProvider    bool                      `json:"documentSymbolProvider"`
-	DocumentHighlightProvider bool                      `json:"documentHighlightProvider"`
-	FoldingRangeProvider      bool                      `json:"foldingRangeProvider"`
-	WorkspaceSymbolProvider   bool                      `json:"workspaceSymbolProvider"`
-	SignatureHelpProvider     *SignatureHelpOptions     `json:"signatureHelpProvider,omitempty"`
-	RenameProvider            *RenameOptions            `json:"renameProvider,omitempty"`
-	CodeActionProvider        *CodeActionOptions        `json:"codeActionProvider,omitempty"`
-	ExecuteCommandProvider    *ExecuteCommandOptions    `json:"executeCommandProvider,omitempty"`
-	InlayHintProvider         *InlayHintOptions         `json:"inlayHintProvider,omitempty"`
-	SelectionRangeProvider    bool                      `json:"selectionRangeProvider,omitempty"`
-	SemanticTokensProvider    *SemanticTokensOptions    `json:"semanticTokensProvider,omitempty"`
-	Experimental              *ExperimentalCapabilities `json:"experimental,omitempty"`
-
-	DocumentFormattingProvider bool `json:"documentFormattingProvider"`
+	PositionEncoding           string                    `json:"positionEncoding"`
+	TextDocumentSync           TextDocumentSyncOptions   `json:"textDocumentSync"`
+	CompletionProvider         *CompletionOptions        `json:"completionProvider,omitempty"`
+	HoverProvider              bool                      `json:"hoverProvider"`
+	DefinitionProvider         bool                      `json:"definitionProvider"`
+	TypeHierarchyProvider      bool                      `json:"typeHierarchyProvider"`
+	LinkedEditingRangeProvider bool                      `json:"linkedEditingRangeProvider"`
+	DocumentLinkProvider       *DocumentLinkOptions      `json:"documentLinkProvider,omitempty"`
+	DeclarationProvider        bool                      `json:"declarationProvider"`
+	TypeDefinitionProvider     bool                      `json:"typeDefinitionProvider"`
+	ImplementationProvider     bool                      `json:"implementationProvider"`
+	ReferencesProvider         bool                      `json:"referencesProvider"`
+	DocumentSymbolProvider     bool                      `json:"documentSymbolProvider"`
+	DocumentHighlightProvider  bool                      `json:"documentHighlightProvider"`
+	FoldingRangeProvider       bool                      `json:"foldingRangeProvider"`
+	WorkspaceSymbolProvider    bool                      `json:"workspaceSymbolProvider"`
+	SignatureHelpProvider      *SignatureHelpOptions     `json:"signatureHelpProvider,omitempty"`
+	RenameProvider             *RenameOptions            `json:"renameProvider,omitempty"`
+	CodeActionProvider         *CodeActionOptions        `json:"codeActionProvider,omitempty"`
+	ExecuteCommandProvider     *ExecuteCommandOptions    `json:"executeCommandProvider,omitempty"`
+	InlayHintProvider          *InlayHintOptions         `json:"inlayHintProvider,omitempty"`
+	SelectionRangeProvider     bool                      `json:"selectionRangeProvider,omitempty"`
+	SemanticTokensProvider     *SemanticTokensOptions    `json:"semanticTokensProvider,omitempty"`
+	Experimental               *ExperimentalCapabilities `json:"experimental,omitempty"`
+	CallHierarchyProvider      bool                      `json:"callHierarchyProvider"`
+	// DocumentFormattingProvider is advertised only when the project has
+	// Laravel Pint and pintEnabled is on.
+	DocumentFormattingProvider bool `json:"documentFormattingProvider,omitempty"`
 }
 
 // ExperimentalCapabilities advertises the server's requests outside the LSP spec.
@@ -588,6 +658,12 @@ type PrepareRenameResult struct {
 }
 
 // --- Workspace edit types ---
+
+// DocumentFormattingParams are the params of textDocument/formatting. The
+// formatting options are not read: the project's Pint configuration decides.
+type DocumentFormattingParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+}
 
 // TextEdit is a textual edit applicable to a text document.
 type TextEdit struct {
@@ -829,6 +905,24 @@ type TypeHierarchyItemParams struct {
 	Item TypeHierarchyItem `json:"item"`
 }
 
+// CallHierarchyItem has the same shape as TypeHierarchyItem; its data names
+// the function or method, or nothing for a file's top-level code.
+type CallHierarchyItem = TypeHierarchyItem
+
+type CallHierarchyItemParams struct {
+	Item CallHierarchyItem `json:"item"`
+}
+
+type CallHierarchyIncomingCall struct {
+	From       CallHierarchyItem `json:"from"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
+type CallHierarchyOutgoingCall struct {
+	To         CallHierarchyItem `json:"to"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
 type DocumentLinkOptions struct {
 	ResolveProvider bool `json:"resolveProvider"`
 }
@@ -840,4 +934,39 @@ type DocumentLinkParams struct {
 type DocumentLink struct {
 	Range  Range  `json:"range"`
 	Target string `json:"target"`
+}
+
+// WorkDoneProgressParams is the token a client may send with a request for
+// the server to report that request's progress on. It is a string or an
+// integer, echoed back as it came.
+type WorkDoneProgressParams struct {
+	WorkDoneToken json.RawMessage `json:"workDoneToken,omitempty"`
+}
+
+type WorkDoneProgressCreateParams struct {
+	Token any `json:"token"`
+}
+
+// ProgressParams is a $/progress notification; Value is a
+// WorkDoneProgressBegin, WorkDoneProgressReport or WorkDoneProgressEnd. The
+// server sends no percentage: see the lsp package's reportIndexing.
+type ProgressParams struct {
+	Token any `json:"token"`
+	Value any `json:"value"`
+}
+
+type WorkDoneProgressBegin struct {
+	Kind    string `json:"kind"` // "begin"
+	Title   string `json:"title"`
+	Message string `json:"message,omitempty"`
+}
+
+type WorkDoneProgressReport struct {
+	Kind    string `json:"kind"` // "report"
+	Message string `json:"message,omitempty"`
+}
+
+type WorkDoneProgressEnd struct {
+	Kind    string `json:"kind"` // "end"
+	Message string `json:"message,omitempty"`
 }

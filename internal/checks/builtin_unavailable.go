@@ -2,14 +2,15 @@ package checks
 
 import (
 	"fmt"
+	"github.com/Tusk-PHP/parser/token"
 	"slices"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // BuiltinUnavailableRule reports usages of PHP builtins that are not
@@ -236,7 +237,7 @@ func builtinFunctionAvailability(name string, ns *parser.NamespaceNode) (string,
 		if avail, ok := symbols.LookupAvailability(fqn); ok {
 			return fqn, avail, true
 		}
-		if avail, ok := symbols.LookupAvailability(strings.ToLower(fqn)); ok {
+		if avail, ok := symbols.LookupAvailability(token.FoldName(fqn)); ok {
 			return fqn, avail, true
 		}
 	}

@@ -22,7 +22,7 @@ func (s *Server) handleDidOpen(msg *jsonRPCMessage) {
 	if _, err := symbols.URIToPath(uri); err != nil {
 		s.logger.Printf("Opened a document that is not a file, kept under the client's URI: %v", err)
 	}
-	if !isPHPDocument(uri) {
+	if !s.isPHPDocument(uri) {
 		// Non-PHP documents (composer.json, tsconfig.json, …) are only
 		// stored so providers that read source — e.g. composer-hover —
 		// can serve them. We never PHP-parse or diagnose them.
@@ -80,10 +80,13 @@ func (s *Server) showDivergedFromDisk(uri string) {
 }
 
 func (s *Server) documentChanged(doc document.Snapshot) {
-	if !isPHPDocument(doc.URI) {
+	if !s.isPHPDocument(doc.URI) {
 		return
 	}
-	s.indexDocumentMaybeAsync(doc.URI, doc.Text)
+	s.holdBackIndex(doc.URI)
+	if !s.edits.queued {
+		s.indexHeldBack()
+	}
 	if s.config().DiagnosticsEnabled {
 		s.scheduleDiagnostics(doc.URI)
 	}
@@ -93,8 +96,8 @@ func (s *Server) documentChanged(doc document.Snapshot) {
 // Used to gate PHP-only paths (indexing, diagnostics) so non-PHP
 // documents — composer.json, tsconfig.json, etc. — can be opened
 // without polluting the symbol index or generating diagnostics.
-func isPHPDocument(uri string) bool {
-	return indexing.IsPHPSource(uri)
+func (s *Server) isPHPDocument(uri string) bool {
+	return indexing.SourcesFor(s.framework).Has(uri)
 }
 
 func (s *Server) handleDidClose(msg *jsonRPCMessage) {
@@ -108,10 +111,11 @@ func (s *Server) handleDidClose(msg *jsonRPCMessage) {
 	s.blade.forget(uri)
 	s.cancelDiagnostics(uri)
 	s.publishes.forget(uri)
+	s.semanticResults.forget(uri)
 	if s.analysis != nil {
 		s.analysis.Closed(uri)
 	}
-	if !isPHPDocument(uri) {
+	if !s.isPHPDocument(uri) {
 		return
 	}
 	s.docIndex.afterClose(uri, func() {
@@ -136,7 +140,7 @@ func (s *Server) handleDidSave(msg *jsonRPCMessage) {
 		if !s.docs.Save(uri, text) {
 			s.logger.Printf("didSave: %s is not open, so its saved text is not kept as an open document", uri)
 		}
-		if isPHPDocument(uri) {
+		if s.isPHPDocument(uri) {
 			s.indexDocumentMaybeAsync(uri, textpos.CoreText(text))
 		}
 	} else {
@@ -150,7 +154,7 @@ func (s *Server) handleDidSave(msg *jsonRPCMessage) {
 		})
 		s.goSafe("workspace.NamesChanged", func() { s.workspace.NamesChanged([]string{path}) })
 	}
-	if !isPHPDocument(uri) {
+	if !s.isPHPDocument(uri) {
 		return
 	}
 	if affectsComponents(s.rootPath, uri) {
@@ -215,13 +219,15 @@ func (s *Server) getDocument(uri string) string {
 	return source
 }
 
-// republishOpenDocuments re-runs diagnostics for every open document.
+// republishOpenDocuments re-runs diagnostics for every open PHP document.
 // Called after async workspace + composer indexing settles so any findings
 // that depended on a populated index (or were soft-moded during warm-up)
 // produce their authoritative result.
 func (s *Server) republishOpenDocuments() {
 	for _, doc := range s.docs.All() {
-		s.publishDiagnostics(doc)
+		if s.isPHPDocument(doc.URI) {
+			s.publishDiagnostics(doc)
+		}
 	}
 }
 

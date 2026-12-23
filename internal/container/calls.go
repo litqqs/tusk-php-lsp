@@ -1,15 +1,18 @@
 package container
 
 import (
+	"github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	"github.com/Tusk-PHP/lsp/internal/framework/wordpress"
+	"github.com/Tusk-PHP/parser/token"
 	"slices"
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 var (
@@ -41,9 +44,15 @@ func NewEngine(index *symbols.Index, ca *ContainerAnalyzer) *resolve.Engine {
 	e := resolve.NewEngine(index)
 	if ca != nil {
 		e.ContainerCall = ca.CallType
+		if config.FeatureFramework(ca.framework) == "symfony" {
+			e.InjectedProperty = ca.injectedProperty
+		}
 		if ca.framework == "magento" {
 			e.Preferences = ca.preferences
 			e.TemplateVar = ca.magentoTemplateVar
+		}
+		if ca.framework == "laravel" {
+			e.ClosureParam = laravel.FilamentClosureParam
 		}
 		if ca.framework == "wordpress" {
 			e.GlobalType = wordpress.GlobalType
@@ -59,13 +68,10 @@ func (ca *ContainerAnalyzer) CallType(r *resolve.Resolver, src string, file *par
 	if cfg, ok := laravel.ParseConfigCall(src, call); ok {
 		return ca.configType(cfg)
 	}
+	if !ca.ResolvesFromContainer(r, src, file, call) {
+		return resolve.ResolvedType{}, false
+	}
 	args := ResolvingArgs(src, call)
-	if args == nil || len(args.Args) == 0 {
-		return resolve.ResolvedType{}, false
-	}
-	if m, ok := call.(*ast.MethodCall); ok && !ca.mayBeContainer(r.ReceiverNodeType(file, m.Object)) {
-		return resolve.ResolvedType{}, false
-	}
 	abstract, ok := AbstractOf(r, src, file, args.Args[0].Value)
 	if !ok {
 		return resolve.ResolvedType{}, false
@@ -87,11 +93,14 @@ func (ca *ContainerAnalyzer) CallType(r *resolve.Resolver, src string, file *par
 func bindingType(binding *ServiceBinding) resolve.ResolvedType {
 	rt := resolve.ResolvedType{FQN: binding.Concrete}
 	for _, arg := range binding.TypeArgs {
-		rt.Params = append(rt.Params, resolve.ResolvedType{FQN: arg})
+		rt.Params = append(rt.Params, resolve.ParseGenericType(arg))
 	}
 	return rt
 }
 
+// ResolvingArgs gives the arguments of a call that resolves a service from
+// the container: app() and resolve(), get() and make() on what may be the
+// container, and Drupal's \Drupal::service().
 func ResolvingArgs(src string, call ast.Expr) *ast.ArgList {
 	switch n := call.(type) {
 	case *ast.Call:
@@ -102,25 +111,67 @@ func ResolvingArgs(src string, call ast.Expr) *ast.ArgList {
 		if slices.Contains(ResolvingMethods, ast.MethodName(src, n)) {
 			return n.Args
 		}
+	case *ast.StaticCall:
+		if drupal.IsServiceCall(src, n) {
+			return n.Args
+		}
 	}
 	return nil
 }
 
+// ResolvesFromContainer reports whether call resolves a service from the
+// container: ResolvingArgs gives its arguments, it has one, and a get() or
+// make() is called on what may be the container.
+func (ca *ContainerAnalyzer) ResolvesFromContainer(r *resolve.Resolver, src string, file *parser.FileNode, call ast.Expr) bool {
+	args := ResolvingArgs(src, call)
+	if args == nil || len(args.Args) == 0 {
+		return false
+	}
+	m, ok := call.(*ast.MethodCall)
+	return !ok || ca.mayBeContainer(r.ReceiverNodeType(file, m.Object))
+}
+
 // mayBeContainer reports whether a receiver of type rt may be the
 // container: its type is unknown, or a part of it is a container type, a
-// class that implements one, or a class the index doesn't know.
+// class that implements one, or a class the index doesn't know. In Drupal,
+// where get() on an entity, a field list or a config object is everywhere
+// and their names are often service ids too ('settings', 'path', 'state'),
+// only a container type or a class that implements one is.
 func (ca *ContainerAnalyzer) mayBeContainer(rt resolve.ResolvedType) bool {
+	if ca.isDrupal() {
+		return ca.isContainerType(rt)
+	}
 	if rt.IsEmpty() {
 		return true
 	}
 	for _, part := range rt.Parts() {
 		fqn := part.BaseFQN()
-		switch strings.ToLower(fqn) {
+		switch token.FoldName(fqn) {
 		case "", "mixed", "object":
 			return true
 		}
 		if ca.index.Lookup(fqn) == nil {
 			return true
+		}
+		for _, container := range containerTypes {
+			if ca.index.IsSubtypeOf(fqn, container) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isContainerType reports whether a part of rt is a container type or a
+// class the index knows implements one.
+func (ca *ContainerAnalyzer) isContainerType(rt resolve.ResolvedType) bool {
+	for _, part := range rt.Parts() {
+		fqn := strings.TrimPrefix(part.BaseFQN(), `\`)
+		if slices.ContainsFunc(containerTypes, func(c string) bool { return token.EqualFold(c, fqn) }) {
+			return true
+		}
+		if fqn == "" || ca.index.Lookup(fqn) == nil {
+			continue
 		}
 		for _, container := range containerTypes {
 			if ca.index.IsSubtypeOf(fqn, container) {
@@ -151,7 +202,7 @@ func AbstractOf(r *resolve.Resolver, src string, file *parser.FileNode, e ast.Ex
 		return Abstract{Name: value}, value != ""
 	}
 	fetch, ok := e.(*ast.ClassConstFetch)
-	if !ok || !strings.EqualFold(fetch.Name.Bounds().Text(src), "class") {
+	if !ok || !token.EqualFold(fetch.Name.Bounds().Text(src), "class") {
 		return Abstract{}, false
 	}
 	class, ok := fetch.Class.(*ast.ConstFetch)

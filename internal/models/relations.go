@@ -4,9 +4,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/config"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	phpparser "github.com/Tusk-PHP/parser/parser"
 )
 
 // Relation describes a directed relationship edge between two model/entity classes.
@@ -27,7 +28,7 @@ type Relation struct {
 //
 // The returned slice is sorted by FQN and deduplicated.
 func ModelClasses(index *symbols.Index, rootPath, framework string) []*symbols.Symbol {
-	switch framework {
+	switch config.FeatureFramework(framework) {
 	case "laravel":
 		return laravelModelClasses(index)
 	case "symfony":
@@ -45,7 +46,7 @@ func ModelClasses(index *symbols.Index, rootPath, framework string) []*symbols.S
 //
 // The returned slice is sorted deterministically by (SourceModel, MethodName, TargetModel).
 func ModelRelations(index *symbols.Index, rootPath, framework string) []Relation {
-	switch framework {
+	switch config.FeatureFramework(framework) {
 	case "laravel":
 		return laravelRelations(index)
 	case "symfony":
@@ -53,6 +54,23 @@ func ModelRelations(index *symbols.Index, rootPath, framework string) []Relation
 	default:
 		return nil
 	}
+}
+
+// ModelRelationsOf returns the relation edges declared by the single model or
+// entity fqn: the entries of ModelRelations whose SourceModel is fqn, in the
+// same order. For "laravel" it reads only that model's source instead of every
+// model's.
+func ModelRelationsOf(index *symbols.Index, rootPath, framework, fqn string) []Relation {
+	if framework == "laravel" {
+		return laravelRelationsOf(index, fqn)
+	}
+	var result []Relation
+	for _, relation := range ModelRelations(index, rootPath, framework) {
+		if relation.SourceModel == fqn {
+			result = append(result, relation)
+		}
+	}
+	return result
 }
 
 // --- Laravel / Eloquent ---
@@ -83,6 +101,18 @@ func laravelRelations(index *symbols.Index) []Relation {
 
 	sortRelations(relations)
 	return relations
+}
+
+func laravelRelationsOf(index *symbols.Index, fqn string) []Relation {
+	for _, model := range laravelModelClasses(index) {
+		if model.FQN != fqn {
+			continue
+		}
+		relations := extractEloquentRelations(model, index.GrammarOf(model.URI))
+		sortRelations(relations)
+		return relations
+	}
+	return nil
 }
 
 func extractEloquentRelations(model *symbols.Symbol, grammars phpparser.GrammarRange) []Relation {

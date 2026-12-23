@@ -5,8 +5,8 @@ import (
 
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // AuthName reads the Gate ability or middleware name arg holds, typing its
@@ -26,10 +26,10 @@ func (p *Provider) completeAuthNames(name frameworklaravel.AuthName, pos protoco
 		names = p.authorization.AbilityNames()
 	}
 	replace := protocol.Range{Start: protocol.Position{Line: pos.Line, Character: pos.Character - len(name.Partial)}, End: pos}
-	lowerPartial := strings.ToLower(name.Partial)
+	lowerPartial := strings.ToLower(name.Partial) // not a PHP name
 	items := make([]protocol.CompletionItem, 0, len(names))
 	for _, n := range names {
-		if !strings.HasPrefix(strings.ToLower(n), lowerPartial) {
+		if !strings.HasPrefix(strings.ToLower(n), lowerPartial) { // not a PHP name
 			continue
 		}
 		text := n

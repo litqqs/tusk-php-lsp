@@ -5,9 +5,10 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // AuthNameKind says which names a string argument takes.
@@ -132,7 +133,7 @@ func (c authCallee) matches(arg ast.CallArg) bool {
 			return false
 		}
 	}
-	return slices.ContainsFunc(c.methods, func(m string) bool { return strings.EqualFold(m, arg.Method) })
+	return slices.ContainsFunc(c.methods, func(m string) bool { return token.EqualFold(m, arg.Method) })
 }
 
 func calleeClasses(r *resolve.Resolver, file *parser.FileNode, arg ast.CallArg) []string {
@@ -197,7 +198,7 @@ func ModelClass(r *resolve.Resolver, file *parser.FileNode, e ast.Expr) string {
 	}
 	if fetch, ok := e.(*ast.ClassConstFetch); ok {
 		class, isName := fetch.Class.(*ast.ConstFetch)
-		if !isName || !strings.EqualFold(fetch.Name.Bounds().Text(file.Source), "class") {
+		if !isName || !token.EqualFold(fetch.Name.Bounds().Text(file.Source), "class") {
 			return ""
 		}
 		return r.ResolveClassName(class.Bounds().Text(file.Source), file)

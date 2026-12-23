@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 type SymbolKind uint8
@@ -79,7 +79,7 @@ type Attribute struct {
 // Attribute returns the attribute with this fully qualified name, if it has one.
 func (s *Symbol) Attribute(fqn string) *Attribute {
 	for i := range s.Attributes() {
-		if EqualFold(s.Attributes()[i].FQN, fqn) {
+		if token.EqualFold(s.Attributes()[i].FQN, fqn) {
 			return &s.Attributes()[i]
 		}
 	}
@@ -200,7 +200,7 @@ func narrowsTypes(sym *Symbol) bool {
 func (idx *Index) MayNarrow(name string) bool {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	return idx.narrowingNames[FoldName(name)] > 0
+	return idx.narrowingNames[token.FoldName(name)] > 0
 }
 
 func NewIndex() *Index {
@@ -431,6 +431,26 @@ func (idx *Index) CommitFile(p *PreparedFile) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.commitLocked(p)
+}
+
+// CommitFiles commits prepared files in order under one lock, as CommitFile
+// would one at a time; nil entries are skipped. Taking the lock once per
+// file stalls the indexing workers, whose PrepareFile reads under it.
+func (idx *Index) CommitFiles(prepared []*PreparedFile) {
+	if len(prepared) == 0 {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, p := range prepared {
+		if p != nil {
+			idx.commitLocked(p)
+		}
+	}
+}
+
+func (idx *Index) commitLocked(p *PreparedFile) {
 	if _, already := idx.indexedAlreadyLocked(p.uri, p.indexed, p.disk); already {
 		return
 	}
@@ -586,7 +606,7 @@ func (idx *Index) addSymbol(uri string, sym *Symbol) {
 		if idx.narrowingNames == nil {
 			idx.narrowingNames = make(map[string]int)
 		}
-		idx.narrowingNames[FoldName(sym.Name)]++
+		idx.narrowingNames[token.FoldName(sym.Name)]++
 	}
 	if idx.declaredOverBuiltinLocked(sym) {
 		if sym.Kind.IsMember() {
@@ -634,7 +654,7 @@ func (idx *Index) indexNamesLocked(sym *Symbol, pending pendingRemovals) {
 	if ns := namespaceForFQN(sym.FQN); !pending.byNamespace.take(ns, sym.FQN) {
 		idx.namespaceIndex[ns] = append(idx.namespaceIndex[ns], sym.FQN)
 	}
-	if key := FoldName(sym.FQN); !pending.byFold.take(key, sym.FQN) {
+	if key := token.FoldName(sym.FQN); !pending.byFold.take(key, sym.FQN) {
 		idx.sortedFQNs.add(sym.FQN)
 		idx.foldIndex[key] = append(idx.foldIndex[key], sym.FQN)
 	}
@@ -661,7 +681,7 @@ func (idx *Index) lookupFold(fqn string, match func(*Symbol) bool) *Symbol {
 	if sym := idx.symbols[fqn]; sym != nil && (match == nil || match(sym)) {
 		return sym
 	}
-	for _, candidate := range idx.foldIndex[FoldName(fqn)] {
+	for _, candidate := range idx.foldIndex[token.FoldName(fqn)] {
 		if sym := idx.symbols[candidate]; sym != nil && (match == nil || match(sym)) {
 			return sym
 		}
@@ -686,7 +706,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 			}
 		}
 		if narrowsTypes(sym) {
-			key := FoldName(sym.Name)
+			key := token.FoldName(sym.Name)
 			if idx.narrowingNames[key] <= 1 {
 				delete(idx.narrowingNames, key)
 			} else {
@@ -708,7 +728,7 @@ func (idx *Index) removeFileSymbols(uri string) {
 		pending.byName.add(sym.Name, sym.FQN)
 		if !sym.Kind.IsMember() {
 			pending.byNamespace.add(namespaceForFQN(sym.FQN), sym.FQN)
-			pending.byFold.add(FoldName(sym.FQN), sym.FQN)
+			pending.byFold.add(token.FoldName(sym.FQN), sym.FQN)
 		}
 		idx.unlinkTypeLocked(sym)
 	}
@@ -791,7 +811,7 @@ func (idx *Index) linkTypeLocked(sym *Symbol) {
 	}
 	for _, tr := range sym.Traits() {
 		idx.traitMap[fqn] = appendUnique(idx.traitMap[fqn], tr)
-		key := FoldName(tr)
+		key := token.FoldName(tr)
 		idx.traitUsersMap[key] = appendUnique(idx.traitUsersMap[key], fqn)
 	}
 }
@@ -808,7 +828,7 @@ func (idx *Index) unlinkTypeLocked(sym *Symbol) {
 	delete(idx.implementsMap, fqn)
 	idx.clearParentLocked(fqn)
 	for _, tr := range idx.traitMap[fqn] {
-		key := FoldName(tr)
+		key := token.FoldName(tr)
 		if users := removeFromSlice(idx.traitUsersMap[key], fqn); len(users) > 0 {
 			idx.traitUsersMap[key] = users
 		} else {
@@ -838,7 +858,7 @@ func enumInterfaces(declared []string, backed bool) []string {
 		implicit = append(implicit, "BackedEnum")
 	}
 	for _, iface := range implicit {
-		if !slices.ContainsFunc(declared, func(d string) bool { return EqualFold(d, iface) }) {
+		if !slices.ContainsFunc(declared, func(d string) bool { return token.EqualFold(d, iface) }) {
 			declared = append(declared, iface)
 		}
 	}
@@ -850,7 +870,7 @@ func (idx *Index) clearParentLocked(fqn string) {
 	if !ok {
 		return
 	}
-	key := FoldName(parent)
+	key := token.FoldName(parent)
 	if children := removeFromSlice(idx.childrenMap[key], fqn); len(children) > 0 {
 		idx.childrenMap[key] = children
 	} else {
@@ -1130,7 +1150,7 @@ func (idx *Index) SearchByPrefix(prefix string) []*Symbol {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	lp := FoldName(prefix)
+	lp := token.FoldName(prefix)
 	names := idx.sortedNames.keys
 	start := sort.Search(len(names), func(i int) bool {
 		return compareFold(names[i], lp) >= 0
@@ -1163,7 +1183,7 @@ func (idx *Index) SearchByFQNPrefix(prefix string) ([]*Symbol, []string) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	lp := FoldName(prefix)
+	lp := token.FoldName(prefix)
 	fqns := idx.sortedFQNs.keys
 	// Find the first FQN >= prefix (case-insensitive)
 	start := sort.Search(len(fqns), func(i int) bool {
@@ -1199,6 +1219,30 @@ func (idx *Index) SearchByFQNPrefix(prefix string) ([]*Symbol, []string) {
 		}
 	}
 	return syms, nsSegments
+}
+
+// SymbolsWithFQNPrefix returns every indexed class-like, function and
+// constant whose FQN starts with prefix (ASCII case-insensitive), at any
+// namespace depth. Unlike SearchByFQNPrefix, it does not stop at the next
+// namespace segment.
+func (idx *Index) SymbolsWithFQNPrefix(prefix string) []*Symbol {
+	idx.ensureSortedFQNs()
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	lp := token.FoldName(prefix)
+	fqns := idx.sortedFQNs.keys
+	start := sort.Search(len(fqns), func(i int) bool {
+		return compareFold(fqns[i], lp) >= 0
+	})
+	var syms []*Symbol
+	for i := start; i < len(fqns) && hasFoldPrefix(fqns[i], lp); i++ {
+		if sym, ok := idx.symbols[fqns[i]]; ok {
+			syms = append(syms, sym)
+		}
+	}
+	return syms
 }
 
 // WarmSearchIndexes eagerly builds the sorted lookup slices used by prefix and
@@ -1257,14 +1301,14 @@ func withoutAbstractsImplemented(members []*Symbol) []*Symbol {
 	concrete := make(map[string]bool)
 	for _, m := range members {
 		if m.Kind == KindMethod && !m.IsAbstract() {
-			concrete[FoldName(m.Name)] = true
+			concrete[token.FoldName(m.Name)] = true
 		}
 	}
 	if len(concrete) == 0 {
 		return members
 	}
 	return slices.DeleteFunc(members, func(m *Symbol) bool {
-		return isAbstractMethod(m) && concrete[FoldName(m.Name)]
+		return isAbstractMethod(m) && concrete[token.FoldName(m.Name)]
 	})
 }
 
@@ -1340,7 +1384,7 @@ func (idx *Index) membersLocked(own []*Symbol, traits []string, rules *traitRule
 				if declared == nil {
 					declared = methodNames(members)
 				}
-				key := FoldName(member.Name)
+				key := token.FoldName(member.Name)
 				if !declared[key] {
 					declared[key] = true
 					members = append(members, member)
@@ -1356,7 +1400,7 @@ func methodNames(members []*Symbol) map[string]bool {
 	names := make(map[string]bool, len(members))
 	for _, m := range members {
 		if m.Kind == KindMethod {
-			names[FoldName(m.Name)] = true
+			names[token.FoldName(m.Name)] = true
 		}
 	}
 	return names
@@ -1401,7 +1445,7 @@ func (idx *Index) overridesInherited(classFQN, method string, kind SymbolKind) (
 		for _, child := range sym.Children {
 			// Of a trait's methods, only abstract ones are overridden rather than
 			// just being the same method.
-			sameName := EqualFold(child.Name, method)
+			sameName := token.EqualFold(child.Name, method)
 			if kind == KindConstant {
 				sameName = child.Name == method
 			}
@@ -1440,7 +1484,7 @@ func (idx *Index) IsSubtypeOf(child, parent string) bool {
 }
 
 func (idx *Index) isSubtypeOfLocked(child, parent string) bool {
-	if EqualFold(child, parent) {
+	if token.EqualFold(child, parent) {
 		return true
 	}
 	visited := map[string]bool{child: true}
@@ -1452,7 +1496,7 @@ func (idx *Index) isSubtypeOfLocked(child, parent string) bool {
 				return
 			}
 			visited[next] = true
-			if EqualFold(next, parent) {
+			if token.EqualFold(next, parent) {
 				found = true
 				return
 			}
@@ -1483,22 +1527,6 @@ func (idx *Index) GetInheritanceChain(classFQN string) []string {
 		current = parent
 	}
 	return chain
-}
-
-// GetDescendants returns all classes that directly or indirectly extend baseFQN.
-func (idx *Index) GetDescendants(baseFQN string) []*Symbol {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	var results []*Symbol
-	for childFQN, parentFQN := range idx.inheritanceMap {
-		if idx.isDescendantOf(childFQN, baseFQN, make(map[string]bool)) {
-			if sym, ok := idx.symbols[childFQN]; ok {
-				results = append(results, sym)
-			}
-		}
-		_ = parentFQN
-	}
-	return results
 }
 
 func (idx *Index) isDescendantOf(fqn, baseFQN string, visited map[string]bool) bool {
@@ -1562,7 +1590,7 @@ func (idx *Index) RemoveVirtualMember(fqn string) {
 	}
 	idx.generation.Add(1)
 	if narrowsTypes(sym) {
-		key := FoldName(sym.Name)
+		key := token.FoldName(sym.Name)
 		if idx.narrowingNames[key] <= 1 {
 			delete(idx.narrowingNames, key)
 		} else {
@@ -1683,32 +1711,6 @@ func withSymbolReplaced(syms []*Symbol, old, replacement *Symbol) []*Symbol {
 	return syms
 }
 
-func (idx *Index) GetImplementors(ifaceFQN string) []*Symbol {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	var results []*Symbol
-	seen := make(map[string]bool)
-	for _, classFQN := range idx.reverseImplementsMap[ifaceFQN] {
-		idx.collectImplementorLocked(classFQN, seen, &results)
-	}
-	return results
-}
-
-func (idx *Index) collectImplementorLocked(classFQN string, seen map[string]bool, results *[]*Symbol) {
-	if seen[classFQN] {
-		return
-	}
-	seen[classFQN] = true
-	if sym, ok := idx.symbols[classFQN]; ok {
-		*results = append(*results, sym)
-	}
-	for childFQN, parentFQN := range idx.inheritanceMap {
-		if parentFQN == classFQN {
-			idx.collectImplementorLocked(childFQN, seen, results)
-		}
-	}
-}
-
 func (idx *Index) GetImplementedInterfaces(classFQN string) []string {
 	idx.ensureClass(classFQN)
 	idx.mu.RLock()
@@ -1753,7 +1755,7 @@ var phpBuiltinTypes = map[string]bool{
 
 // IsPHPBuiltinType returns true if the name is a PHP primitive/built-in type.
 func IsPHPBuiltinType(name string) bool {
-	return phpBuiltinTypes[FoldName(name)]
+	return phpBuiltinTypes[token.FoldName(name)]
 }
 
 // IsBuiltin reports whether the symbol comes from the PHP builtin registry
@@ -1791,11 +1793,23 @@ func resolveTypeName(name string, currentNs string, uses []parser.UseNode) strin
 		}
 		return prefix + sb.String()
 	}
-	// Built-in types are never namespace-qualified
-	if phpBuiltinTypes[FoldName(name)] {
+	// Built-in types are never namespace-qualified, except `resource`, which
+	// PHP itself doesn't reserve: a class imported under that name, such as
+	// Filament's Resource, is that class.
+	if folded := token.FoldName(name); phpBuiltinTypes[folded] && (folded != "resource" || !importsClass(uses, name)) {
 		return prefix + name
 	}
 	return prefix + parser.ResolveImportedName(name, currentNs, uses, "class")
+}
+
+// importsClass reports whether uses imports a class under the alias name.
+func importsClass(uses []parser.UseNode, name string) bool {
+	for _, u := range uses {
+		if u.Kind == "class" && token.EqualFold(u.Alias, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func appendUnique(slice []string, item string) []string {
@@ -2042,64 +2056,12 @@ func standaloneRank(s *Symbol) int {
 // setParentLocked records that fqn extends parent, in both directions.
 func (idx *Index) setParentLocked(fqn, parent string) {
 	if old, ok := idx.inheritanceMap[fqn]; ok && old != parent {
-		key := FoldName(old)
+		key := token.FoldName(old)
 		idx.childrenMap[key] = removeFromSlice(idx.childrenMap[key], fqn)
 	}
 	idx.inheritanceMap[fqn] = parent
-	key := FoldName(parent)
+	key := token.FoldName(parent)
 	idx.childrenMap[key] = appendUnique(idx.childrenMap[key], fqn)
-}
-
-// Implementations returns every class-like below fqn: the classes that extend
-// it, the interfaces that extend it, the classes that implement any of those,
-// and so on down, nearest first. Like Subclasses, it follows reverse maps and
-// visits only what is below fqn.
-func (idx *Index) Implementations(fqn string) []string {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	var out []string
-	seen := map[string]bool{FoldName(fqn): true}
-	queue := []string{fqn}
-	visit := func(names []string) {
-		for _, name := range names {
-			key := FoldName(name)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, name)
-			queue = append(queue, name)
-		}
-	}
-	for len(queue) > 0 {
-		next := queue[0]
-		queue = queue[1:]
-		idx.directSubtypesLocked(next, visit)
-	}
-	return out
-}
-
-func (idx *Index) DirectSubtypes(fqn string) []string {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	var out []string
-	seen := map[string]bool{FoldName(fqn): true}
-	idx.directSubtypesLocked(fqn, func(names []string) {
-		for _, name := range names {
-			if key := FoldName(name); !seen[key] {
-				seen[key] = true
-				out = append(out, name)
-			}
-		}
-	})
-	return out
-}
-
-func (idx *Index) directSubtypesLocked(fqn string, visit func([]string)) {
-	visit(idx.childrenMap[FoldName(fqn)])
-	visit(idx.reverseImplementsMap[fqn])
-	visit(idx.subInterfaceMap[fqn])
-	visit(idx.traitUsersMap[FoldName(fqn)])
 }
 
 func (idx *Index) DirectSupertypes(fqn string) []string {
@@ -2108,31 +2070,5 @@ func (idx *Index) DirectSupertypes(fqn string) []string {
 	defer idx.mu.RUnlock()
 	var out []string
 	idx.walkAncestors(fqn, func(next string, _ bool) { out = append(out, next) })
-	return out
-}
-
-// Subclasses returns every class that extends fqn, directly or further down,
-// nearest first. It follows the parent → children map, so it visits only the
-// classes below fqn rather than every inheritance edge. Parent names match
-// regardless of case, as in PHP.
-func (idx *Index) Subclasses(fqn string) []string {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	var out []string
-	seen := map[string]bool{FoldName(fqn): true}
-	queue := []string{fqn}
-	for len(queue) > 0 {
-		next := queue[0]
-		queue = queue[1:]
-		for _, child := range idx.childrenMap[FoldName(next)] {
-			key := FoldName(child)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, child)
-			queue = append(queue, child)
-		}
-	}
 	return out
 }

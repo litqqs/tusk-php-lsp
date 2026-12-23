@@ -2,10 +2,11 @@ package parser
 
 import (
 	"fmt"
+	"github.com/Tusk-PHP/parser/token"
 	"math/bits"
 	"strings"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 type importKinds uint8
@@ -77,11 +78,7 @@ func appendImportKey(dst []byte, name string, kinds importKinds) []byte {
 		return append(dst, name...)
 	}
 	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst = append(dst, c)
+		dst = append(dst, token.LowerASCII(name[i]))
 	}
 	return dst
 }

@@ -2,6 +2,7 @@ package hover
 
 import (
 	"fmt"
+	"github.com/Tusk-PHP/parser/token"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -9,15 +10,17 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
 	"github.com/Tusk-PHP/lsp/internal/coverage"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/types"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 type Provider struct {
@@ -31,6 +34,9 @@ type Provider struct {
 	cfg           atomic.Pointer[config.Config]
 	coverage      *coverage.Store
 	validation    *frameworklaravel.ValidationRules
+	// shopwareConfig is nil unless the framework is Shopware.
+	shopwareConfig *frameworkshopware.ConfigKeys
+	drupalHooks    *frameworkdrupal.Hooks
 }
 
 func NewProvider(index *symbols.Index, ca *container.ContainerAnalyzer, framework string) *Provider {
@@ -101,12 +107,19 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	if base, path, key, ok := arrayKeyAt(ctx); ok {
 		return p.hoverArrayKey(r, file, base, path, key)
 	}
+	if h := p.shopwareConfigHover(r, ctx, pos); h != nil {
+		return h
+	}
 	if p.framework == "laravel" && p.authorization != nil {
 		if arg, ok := ctx.CallArg(); ok && arg.Value == ast.ArgString {
 			if name, ok := frameworklaravel.AuthNameArg(r, p.index, file, arg); ok {
 				return p.hoverAuthName(r, file, name)
 			}
 		}
+	}
+
+	if h := p.drupalHookNameHover(r, ctx); h != nil {
+		return h
 	}
 
 	// Check for config key hover: config('database.connections.mysql')
@@ -142,9 +155,9 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 
 	// Handle self/static/parent keywords — resolve to enclosing class. They
 	// are keywords, so any letter case counts.
-	switch strings.ToLower(word) {
+	switch token.FoldName(word) {
 	case "self", "static", "parent":
-		word = strings.ToLower(word)
+		word = token.FoldName(word)
 	}
 	if word == "self" || word == "static" || word == "parent" {
 		if file != nil {
@@ -188,6 +201,16 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 		if sym != nil {
 			content := p.formatHover(sym)
 
+			// A property read shows the type arguments the chain gives it:
+			// its PHPDoc's, or those of the service the container injects.
+			if sym.Kind == symbols.KindProperty && ctx.AccessKind != sourcectx.AccessStatic {
+				if rt := r.PropertyTypeAt(source, pos, file); rt.IsGeneric() {
+					typed := *sym
+					typed.Type = rt.String()
+					content = p.formatHover(&typed)
+				}
+			}
+
 			// Enhance with generic return type if available
 			if sym.Kind == symbols.KindMethod {
 				if rt := r.CallTypeAt(source, pos, file); rt.IsGeneric() || (rt.Nullable && rt.FQN != "") {
@@ -209,7 +232,7 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 		if fn == nil {
 			return nil
 		}
-		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.formatHover(fn)}}
+		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.formatHover(fn) + p.drupalHookDoc(fn)}}
 	}
 
 	if ctx.Declared {
@@ -217,7 +240,7 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 		if declared == nil {
 			return nil
 		}
-		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.formatHover(declared)}}
+		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.formatHover(declared) + p.drupalHookDoc(declared)}}
 	}
 
 	// Resolve the word via use statements
@@ -357,7 +380,14 @@ func (p *Provider) formatHover(sym *symbols.Symbol) string {
 	// === 1. Header: bold FQN ===
 	sb.WriteString("**" + sym.FQN + "**\n")
 
-	doc := p.getEffectiveDocBlock(sym)
+	// The manual documents a method under the class that declares it, so
+	// inherited members link to the parent (e.g. ReflectionMethod::getParameters
+	// → reflectionfunctionabstract.*).
+	var manualOwner *symbols.Symbol
+	if sym.ParentFQN != "" {
+		manualOwner = p.index.Lookup(sym.ParentFQN)
+	}
+	doc := withManual(p.getEffectiveDocBlock(sym), sym, symbols.PHPManualDoc(sym, manualOwner))
 
 	// === 2. Code block: PHP declaration ===
 	sb.WriteString("\n" + phpFence(p.formatHoverDeclaration(sym, doc)))
@@ -384,14 +414,7 @@ func (p *Provider) formatHover(sym *symbols.Symbol) string {
 		p.appendContainerBinding(&sb, sym.FQN)
 	}
 
-	// === 8. PHP Manual link ===
-	// Owner is the *declaring* class — that's how php.net documents methods,
-	// properties, and class constants. Inherited members link to the parent
-	// (e.g. ReflectionMethod::getParameters → reflectionfunctionabstract.*).
-	var manualOwner *symbols.Symbol
-	if sym.ParentFQN != "" {
-		manualOwner = p.index.Lookup(sym.ParentFQN)
-	}
+	// === 7. PHP Manual link ===
 	locale := ""
 	if cfg := p.cfg.Load(); cfg != nil {
 		locale = cfg.PHPManualLocale
@@ -399,6 +422,9 @@ func (p *Provider) formatHover(sym *symbols.Symbol) string {
 	if url := symbols.PHPManualURL(sym, manualOwner, locale); url != "" {
 		sb.WriteString(fmt.Sprintf("\n[PHP Manual](%s)\n", url))
 	}
+
+	// === 8. Test coverage, a footer apart from the documentation ===
+	sb.WriteString(p.formatCoverage(sym))
 
 	return sb.String()
 }
@@ -444,6 +470,37 @@ func (p *Provider) appendMethodOrigin(sb *strings.Builder, sym *symbols.Symbol) 
 		}
 	}
 	// No origin to report: the header already names the declaring class.
+}
+
+// withManual fills in what a builtin's own PHPDoc leaves out from the PHP
+// manual: the summary, each parameter's description and the return value's.
+// Parameters follow the signature, so a method doesn't list the procedural
+// style's $object. doc is copied, not changed.
+func withManual(doc *parser.DocBlock, sym *symbols.Symbol, manual *symbols.ManualDoc) *parser.DocBlock {
+	if manual == nil {
+		return doc
+	}
+	merged := *doc
+	if merged.Summary == "" {
+		merged.Summary = manual.Summary
+	}
+	if merged.Return.Description == "" {
+		merged.Return.Description = manual.Returns
+	}
+	merged.Params = make([]parser.DocParam, 0, len(sym.Params))
+	for _, sp := range sym.Params {
+		param := parser.DocParam{Name: sp.Name}
+		if i := slices.IndexFunc(doc.Params, func(d parser.DocParam) bool { return d.Name == sp.Name }); i >= 0 {
+			param = doc.Params[i]
+		}
+		if param.Description == "" {
+			param.Description = manual.Params[sp.Name]
+		}
+		if param.Type != "" || param.Description != "" {
+			merged.Params = append(merged.Params, param)
+		}
+	}
+	return &merged
 }
 
 // getEffectiveDocBlock returns the docblock for a symbol, falling back to parent/interface docs.

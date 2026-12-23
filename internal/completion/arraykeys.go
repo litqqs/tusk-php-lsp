@@ -4,10 +4,10 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/types"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 func (p *Provider) completeArrayKeys(r *resolve.Resolver, file *parser.FileNode, dim ast.StringDim) []protocol.CompletionItem {
@@ -22,12 +22,12 @@ func (p *Provider) completeArrayKeys(r *resolve.Resolver, file *parser.FileNode,
 	}
 
 	var items []protocol.CompletionItem
-	lpartial := strings.ToLower(dim.Partial)
+	lpartial := strings.ToLower(dim.Partial) // not a PHP name
 	for _, k := range keys {
 		if k.Key == "" {
 			continue
 		}
-		if lpartial != "" && !strings.HasPrefix(strings.ToLower(k.Key), lpartial) {
+		if lpartial != "" && !strings.HasPrefix(strings.ToLower(k.Key), lpartial) { // not a PHP name
 			continue
 		}
 		detail := k.Type

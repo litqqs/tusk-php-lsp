@@ -5,9 +5,10 @@ import (
 	"strings"
 
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // A Symfony app registers Messenger handlers in service configuration too,
@@ -236,7 +237,7 @@ func (c configCalls) taggedService(e ast.Expr) (serviceDefinition, bool) {
 		if call.Args != nil {
 			args = call.Args.Args
 		}
-		switch strings.ToLower(c.text(name)) {
+		switch token.FoldName(c.text(name)) {
 		case "set":
 			if len(args) == 0 {
 				return d, false

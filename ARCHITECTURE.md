@@ -25,12 +25,13 @@ Every front end builds its analysis state the same way, through `workspace` (see
 
 ## Packages
 
-Packages are layered: a package imports only from its own layer or the ones above it. [AGENTS.md](AGENTS.md#architecture-today) holds the rule and the known exception.
+Packages are layered: a package imports only from its own layer or the ones above it. [AGENTS.md](AGENTS.md#architecture-today) holds the rule, and `TestLayerOrder` in `internal/conformance` enforces it.
 
 ```
 cmd/tusk-php/                 Entry point: flags, subcommands, stdio
 internal/
-├── protocol/                 1. LSP wire types, no logic
+├── textpos/ rule/ strict/    1. Positions and ranges, diagnostic codes, the strict switch
+├── protocol/                    LSP wire types, no logic
 │
 ├── document/                 2. Open documents' text and version, edits, and columns in the client's position encoding
 ├── parser/                      Declarations from the syntax tree (FileNode), PHPDoc, folding, import references
@@ -47,11 +48,13 @@ internal/
 ├── config/                   4. .tusk-php.json, client options, framework detection
 ├── composer/                    composer.json, installed.json, platform; cardhover/, lockfile/, manifest/
 ├── coverage/                    Coverage reports from PHPUnit and Pest
-├── container/                   Laravel and Symfony service container bindings
+├── container/                   Laravel, Symfony and Drupal service container bindings
 ├── models/                      Eloquent, Doctrine, migrations, database schema, array shapes
-├── framework/laravel/           Routes, views and view data, translations, components, registrations
+├── framework/laravel/           Routes, views and view data, translations, components, registrations, Filament closure parameters
 │   └── blade/                   Blade templates as virtual PHP
+├── framework/livewire/          Livewire's config, which component a view belongs to, computed properties
 ├── framework/symfony/           Routes, translations, console commands; Sylius resource configuration
+├── framework/shopware/          Whether a root is a Shopware 6 shop or plugin; the plugins a shop loads as bundles; DAL entity definitions
 ├── framework/magento/           Classes Magento generates at build time; what di.xml prefers and wires; the blocks layout XML renders templates with
 ├── framework/drupal/            Whether a root is a Drupal site, module, theme or profile, and where its web root is
 ├── framework/wordpress/         Whether a root is a WordPress site, plugin or theme; the globals core sets up; the data templates get; WP-CLI stubs
@@ -148,7 +151,9 @@ Vendor cache: what indexing each vendor file produced (its declarations, word fi
 
 `Server.Run()` reads one JSON-RPC message at a time and dispatches it (`dispatch.go`). Each handler runs under `recoverPanic`; background work runs through `goSafe`, which recovers panics too. In strict mode both re-panic.
 
-Requests are handled on the loop, so the loop does no work that grows with the workspace. Indexing, workspace-wide work, PHPStan and Pint run in the background. All output goes through one writer (`output.go`), so frames from the loop and from background goroutines never interleave.
+Requests are handled on the loop, so the loop does no work that grows with the workspace. Indexing, workspace-wide work, PHPStan and Pint run in the background. Requests that scan the workspace (references, rename) are answered off the loop under a context that `$/cancelRequest` for their id cancels (`cancel.go`): the scan stops taking files, and the request is answered `RequestCancelled` (`-32800`) instead of with a partial result. A cancel for a request already answered, or answered on the loop, does nothing. All output goes through one writer (`output.go`), so frames from the loop and from background goroutines never interleave.
+
+Progress goes to clients that advertise `window.workDoneProgress` (`lsp/progress.go`). Indexing, at startup and after a Composer change, creates a token with `window/workDoneProgress/create` and reports how many files are indexed ("12,000 files") at most every 100 ms: `workspace` counts each committed file with one atomic add, and a ticker reads the count. No percentage is given, as the walk runs only a few files ahead of the parsing and the total isn't known until the end. `textDocument/references`, `textDocument/rename` and `workspace/symbol` begin and end progress on the `workDoneToken` a client sends with them.
 
 ### Documents
 
@@ -167,21 +172,26 @@ Open documents live in a `document.Store`: each one's text and version, the path
 | `textDocument/hover` | `hover` (`composer/cardhover` for `composer.json`) |
 | `textDocument/definition`, `declaration`, `typeDefinition`, `implementation`, `references` | `analyzer` |
 | `textDocument/prepareTypeHierarchy`, `typeHierarchy/supertypes`, `typeHierarchy/subtypes` | `analyzer` |
+| `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | `analyzer` |
 | `textDocument/documentSymbol`, `workspace/symbol` | `analyzer` |
 | `textDocument/documentHighlight`, `foldingRange` | `analyzer` |
 | `textDocument/documentLink` | `analyzer` (`framework/laravel` for the path helpers) |
 | `textDocument/selectionRange` | `lsp` |
 | `textDocument/signatureHelp` | `analyzer` |
 | `textDocument/prepareRename`, `rename` | `analyzer` |
+| `textDocument/linkedEditingRange` | `analyzer`: a local variable's or parameter's occurrences in its function, from `scope` |
 | `textDocument/codeAction` | `analyzer`: import fixes, unknown-class fixes, implement missing methods, constructor and getter/setter generation, extract and inline variable |
 | `textDocument/inlayHint` | `inlayhint` |
-| `textDocument/semanticTokens/full` | `lsp` |
+| `textDocument/semanticTokens/full`, `full/delta`, `range` | `lsp`; sends `workspace/semanticTokens/refresh` once indexing finishes |
+| `textDocument/formatting` | `diagnostics` (Laravel Pint on a temporary copy), through `session`; offered while Pint is available and enabled: registered and unregistered as Composer changes or settings change, for clients that register it dynamically, otherwise decided at `initialize` |
 | `workspace/executeCommand` | `lsp`: `tuskPhpLsp.namespaceForPath`, `copyNamespace`, `moveToNamespace`, `createObject`, `copyReference`, `debugDocument` |
 | `tusk/coverageReport`, `tusk/fileCoverage` | `coverage` |
 
 The last row is behind the experimental `tuskCoverage` capability, for editors that show coverage.
 
 Blade views (`.blade.php`) are compiled to virtual PHP (`framework/laravel/blade`) with a map back to the template. Hover, completion, definition, references and diagnostics run on that PHP and are mapped back; Blade's own directives, components and view names are answered by `lsp/blade_features.go`. Blade files are not added to the symbol index.
+
+YAML documents (`.yaml`, `.yml`) are opened and kept current but never indexed or checked as PHP. `lsp/yaml.go` routes every request on one before the PHP handlers: completion and definition go to the providers' YAML entry points (`GetYAMLCompletions`, `FindYAMLDefinition`), which answer for Symfony config files (`%parameter%` and `%env(…)%` references, read by `framework/symfony`), and every other request gets an empty result.
 
 ## The MCP server
 
@@ -220,16 +230,20 @@ The packages the editor doesn't need to analyse code (everything under `internal
 
 The engine stays in this module. Moving it into a module or repository of its own was planned and dropped ([#527](https://github.com/Tusk-PHP/lsp/issues/527)): it would have to publish nearly the whole core as API that [#140](https://github.com/Tusk-PHP/lsp/issues/140) is about to change, and turn most fixes, which touch the core and an editor feature together, into two changes and a version bump.
 
+PHP's own lexer, syntax tree and parser are the exception: they live in [Tusk-PHP/parser](https://github.com/Tusk-PHP/parser), a module of their own so other tools can reuse them ([#798](https://github.com/Tusk-PHP/lsp/issues/798)). They change less often than the engine, depend on nothing in it, and are compared with PHP itself in that repository's CI.
+
 ## Project context
 
-- **`config`** merges `.tusk-php.json` with the client's `initializationOptions` and detects the framework (`artisan`, `bin/console`, `bin/magento`, Drupal core or an extension's `.info.yml`, WordPress's own files or a plugin or theme header, or `composer.json`). Every option is in [docs/configuration.md](docs/configuration.md).
+- **`config`** merges `.tusk-php.json` with the client's `initializationOptions` and detects the framework (`artisan`, Shopware's core or a plugin's Composer type, `bin/console`, `bin/magento`, Drupal core or an extension's `.info.yml`, WordPress's own files or a plugin or theme header, or `composer.json`). Every option is in [docs/configuration.md](docs/configuration.md).
 - **`composer`** reads `composer.json`, `composer.lock` and `vendor/composer/installed.json`: autoload entries, the PHP version and extensions for the builtin profile, suggested packages, and Laravel/Symfony package discovery. `cardhover`, `lockfile` and `manifest` power hover and definition inside `composer.json`.
-- **`container`**: Laravel service providers (`bind`, `singleton`, …) and framework bindings; Symfony `services.yaml`, PHP config and `#[Autowire]`, and the service config of the bundles `config/bundles.php` enables (found from their classes in the index, read below the app's own config and only in the environments each bundle is enabled in).
+- **`container`**: Laravel service providers (`bind`, `singleton`, …) and framework bindings; Symfony `services.yaml`, `services.xml` (with the files under `config/services/`; services, aliases, parents, tags, parameters and `<prototype>`, by `<when env>`), PHP config and `#[Autowire]` (a property a constructor promotes takes the type arguments of the service `#[Autowire]` or the configuration's arguments pass it, through `resolve.Engine.InjectedProperty`), and the service config of the bundles `config/bundles.php` enables (in a Shopware project, its plugins too) (found from their classes in the index, read below the app's own config and only in the environments each bundle is enabled in). A YAML service that names a `parent` and no class takes its parent's. In a Drupal site, `core/core.services.yml` and every extension's `<name>.services.yml` (beside its `.info.yml`; core, contrib, custom and a multisite's, not test modules), read with the same YAML reader, and the hook classes in each extension's `src/Hook`, registered under their class name; `framework/drupal` lists the files, as Drupal's enabled modules are only in its database. A Drupal service that a `decorates:` definition replaces, or a service provider's `alter()` changes (`setClass()` and the like on its definition, or an id it registers or aliases again), isn't typed, as what it is depends on which modules are enabled; an interface or class id aliased to one is typed as that interface or class. In Drupal, `get()` resolves a service only on a receiver typed as a container, since `get('settings')` on an entity or a typed data object isn't one. `\Drupal::service()` resolves like `$container->get()`, and an `@id` argument in a Symfony config file or a Drupal services file completes and goes to the service's registration.
 - **`models`**: Eloquent attributes, casts, relations, scopes and accessors; Doctrine entities; table columns from migrations (read from tokens) or, when configured, the live database; IDE helper files.
 - **`framework/laravel`**: routes, views and the data each view receives, translations, Blade components and provider registrations (directives, components, view namespaces), and call forwarding for facades and models.
-- **`framework/symfony`**: routes, translations and console commands; and the resources Sylius' ResourceBundle registers services for, read from a bundle's `DependencyInjection/Configuration.php` (the defaults its tree builder declares, prototypes' included, with the application name its extension's `registerResources()` passes) and from the `resources` of a bundle's YAML configuration. The container reads them from the enabled bundles' `DependencyInjection` and `Resources/config` and from `config/packages`, each overriding the one before, and binds `<app>.repository|factory|manager|controller.<name>` once every other source is applied, never over a service a file defines: a repository or factory typed with the resource's model (its default the Doctrine ORM `EntityRepository` and ResourceBundle's `Factory`), and nothing for a class it can't know (another driver's default, a parameter other than a resource's model).
+- **`framework/livewire`**: Livewire's config (`class_namespace`, `view_path`, `component_locations`), and which component a view belongs to: the view a class component's `render()` names or, with no `render()`, the one its name under `class_namespace` gives (both are renders in Laravel's view data, linked per file), or the class a Livewire 4 single-file component declares in the view (indexed under the view's own URI) or a multi-file component in the class file beside it. In a linked view `$this` is the component (the view's header declares `/** @var Component $this */`, which the resolver reads outside a class) and its public properties are the view's variables, listed before the rest. A component's `#[Computed]` methods and Livewire 2's `getNameProperty()` are added to it as virtual properties, after each time its file is indexed, as models' relations are.
+- **`framework/symfony`**: routes, translations and console commands; Twig template names (`templates/`, the folders `twig.paths` in `config/packages/twig.yaml` adds, and each enabled bundle's templates under `@Namespace`, overridden from `templates/bundles/`, and under `@!Namespace` past the override); and the resources Sylius' ResourceBundle registers services for, read from a bundle's `DependencyInjection/Configuration.php` (the defaults its tree builder declares, prototypes' included, with the application name its extension's `registerResources()` passes) and from the `resources` of a bundle's YAML configuration. The container reads them from the enabled bundles' `DependencyInjection` and `Resources/config` and from `config/packages`, each overriding the one before, and binds `<app>.repository|factory|manager|controller.<name>` once every other source is applied, never over a service a file defines: a repository or factory typed with the resource's model (its default the Doctrine ORM `EntityRepository` and ResourceBundle's `Factory`), and nothing for a class it can't know (another driver's default, a parameter other than a resource's model).
+- **`framework/shopware`**: whether a root is Shopware 6: a shop that requires `shopware/core` (checked before Symfony, since a shop is a Symfony Flex app), Shopware's own repository, or a plugin opened on its own (its Composer type `shopware-platform-plugin` or `extra.shopware-plugin-class`); the plugin classes the container reads as bundles, from the plugins under `custom/plugins` and `custom/static-plugins` or the plugin itself; and the DAL's entities, read from their classes (those below `EntityDefinition`, through the return values of `getEntityName()`, `getEntityClass()` and `getCollectionClass()`, and those with `#[Entity]`) once the index is built and then file by file, for the container to bind `<entity>.repository` to `EntityRepository<CollectionClass>`. A Shopware project gets every Symfony feature: features ask `config.FeatureFramework`, which answers `symfony` for it.
 - **`framework/magento`**: generated classes (`*Factory`, `*\Proxy`, `*\Interceptor`, `*SearchResults`, `*ExtensionInterface`, `*Extension`), built from their source class on demand; and the project's `di.xml` files (`app/etc`, and every module's global and area `etc/di.xml`), which the container reads after indexing and again when one changes: a `<preference>` answers a member an interface doesn't declare from the class preferred for it, and every place `di.xml` names a class (a preference, `<type>`, `<plugin>`, virtual type or object argument) is among that class's references; and the layout XML of every module and theme (`view/<area>/layout/*.xml`, `<Module_Name>/layout/*.xml`), read with `di.xml`, which binds each template to the blocks that render it (a `<block>`'s `template`, a `<referenceBlock>`'s, `setTemplate` and a `template` argument), so `$block` in a template is typed as those blocks through the resolver's `TemplateVar` hook (`Layouts`), a virtual type as the class it's made from.
-- **`framework/drupal`**: whether a root is Drupal: a site (core's `lib/Drupal.php` in its web root, which it also finds), a module, theme or profile opened on its own (its `.info.yml`), or a project that requires Drupal core or has a Drupal extension's Composer type.
+- **`framework/drupal`**: whether a root is Drupal: a site (core's `lib/Drupal.php` in its web root, which it also finds), a module, theme or profile opened on its own (its `.info.yml`), or a project that requires Drupal core or has a Drupal extension's Composer type. A Drupal project's PHP sources include `.module`, `.install`, `.theme`, `.inc`, `.profile` and `.engine` files (`indexing.Sources`), indexed, watched and analysed like `.php`; elsewhere those extensions aren't PHP.
 - **`framework/wordpress`**: whether a root is WordPress: a site, a plugin or theme opened on its own (its header, read as WordPress reads it), or a project requiring a WordPress package; and the types of the globals core sets up (`$wpdb`, `$wp_query`, `$post`, …), which `global $wpdb;` takes; the data each template gets from the calls that render it (`wc_get_template()`, `wc_get_template_html()`, `load_template()`, `get_template_part()`), indexed per file by the template's name and typed where it's passed (`TemplateData`, `TemplateTypes`, the resolver's `TemplateVar` hook); and WP-CLI's API, embedded from `php-stubs/wp-cli-stubs` and indexed as built-in declarations in a WordPress workspace, so a WP-CLI the project installs wins over it.
 - **`coverage`**: reads coverage reports from PHPUnit and Pest (it never runs tests) for hover, the editor's coverage view and MCP.
 

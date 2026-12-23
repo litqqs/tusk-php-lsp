@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	phpparser "github.com/Tusk-PHP/lsp/internal/php/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/strict"
+	phpparser "github.com/Tusk-PHP/parser/parser"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 func TestFileNodeProperties(t *testing.T) {
@@ -37,6 +37,43 @@ class C {
 	}
 	if p := r.Properties[0]; p.StartLine != 2 || p.StartCol != 44 {
 		t.Errorf("promoted property position: %d:%d", p.StartLine, p.StartCol)
+	}
+}
+
+// A promoted property without a docblock of its own takes its type from the
+// constructor's @param, as PHPStan does.
+func TestPromotedPropertyTakesConstructorParam(t *testing.T) {
+	file := ParseFile(`<?php
+class C {
+    /**
+     * @param Repository<Wrong> $itemsById
+     * @param Repository<Item, Key> $items the items
+     * @param Repository<Order> $orders kept apart from $tokens
+     * @param list<int> $plain
+     * @param Repository $byPhpstan
+     * @phpstan-param Repository<Item> $byPhpstan
+     */
+    public function __construct(
+        private Repository $items,
+        private Repository $itemsById,
+        private Repository $byPhpstan,
+        /** @var Repository<Other> */
+        private Repository $documented,
+        private int $untyped,
+        private Repository $tokens,
+        $plain,
+    ) {}
+}
+`, token.Latest)
+	props := file.Classes[0].Properties
+	want := []string{"/** @var Repository<Item, Key> */", "/** @var Repository<Wrong> */", "/** @var Repository<Item> */", "/** @var Repository<Other> */", "", ""}
+	if len(props) != len(want) {
+		t.Fatalf("properties: %+v", props)
+	}
+	for i, p := range props {
+		if p.DocComment != want[i] {
+			t.Errorf("%s: doc %q, want %q", p.Name, p.DocComment, want[i])
+		}
 	}
 }
 
@@ -357,6 +394,21 @@ class C {}
 	} {
 		if got, ok := c.args.Get(c.name, c.position); got != c.want || ok != c.ok {
 			t.Errorf("Get(%q, %d) = %q, %v", c.name, c.position, got, ok)
+		}
+	}
+}
+
+func TestPropertyDefaultKeepsClassName(t *testing.T) {
+	file := ParseFile(`<?php
+class R {
+    protected static ?string $model = Customer::class;
+    protected static $other = Customer::NAME;
+    protected static $call = foo();
+}`, token.Latest)
+	props := file.Classes[0].Properties
+	for i, want := range []string{"Customer::class", "", ""} {
+		if props[i].DefaultValue != want {
+			t.Errorf("%s default = %q, want %q", props[i].Name, props[i].DefaultValue, want)
 		}
 	}
 }

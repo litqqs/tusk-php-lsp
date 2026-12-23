@@ -3,14 +3,15 @@ package checks
 import (
 	"cmp"
 	"fmt"
+	"github.com/Tusk-PHP/parser/token"
 	"slices"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // DeprecatedUsageRule flags uses of what's marked with PHP 8.4's #[\Deprecated].
@@ -81,7 +82,7 @@ func (r *InvalidOverrideRule) Check(file *parser.FileNode, _ string, index *symb
 	var findings []Finding
 	check := func(fqn string, ns *parser.NamespaceNode, methods []parser.MethodNode) {
 		for _, m := range methods {
-			if !hasOverrideAttribute(m.Attributes, ns) || strings.EqualFold(m.Name, "__toString") {
+			if !hasOverrideAttribute(m.Attributes, ns) || token.EqualFold(m.Name, "__toString") {
 				continue
 			}
 			if overrides, known := index.OverridesInherited(fqn, m.Name); known && !overrides {

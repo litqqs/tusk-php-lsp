@@ -4,10 +4,10 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
-	"github.com/Tusk-PHP/lsp/internal/php/token"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
+	"github.com/Tusk-PHP/parser/token"
 )
 
 // ExprContext is where an expression is read: the file's lines, the position
@@ -121,7 +121,7 @@ func (r *Resolver) typeOf(t *syntaxTree, e ast.Expr, expected *ResolvedType, ctx
 	case *ast.MethodCall, *ast.PropertyFetch, *ast.StaticCall, *ast.StaticPropertyFetch:
 		return r.memberChainType(t, e, ctx)
 	case *ast.ClassConstFetch:
-		if strings.EqualFold(t.text(n.Name), "class") {
+		if token.EqualFold(t.text(n.Name), "class") {
 			return r.classStringOf(t, n.Class, ctx)
 		}
 		return r.memberChainType(t, e, ctx)
@@ -204,7 +204,7 @@ func signedNumber(n *ast.Unary) (*ast.Literal, bool) {
 }
 
 func constantLiteral(name string) ResolvedType {
-	switch lower := strings.ToLower(strings.TrimPrefix(name, "\\")); lower {
+	switch lower := token.FoldName(strings.TrimPrefix(name, "\\")); lower {
 	case "true", "false":
 		return ResolvedType{FQN: "bool", Literal: lower}
 	case "null":
@@ -317,7 +317,7 @@ func memberLinkOf(t *syntaxTree, e ast.Expr) (memberLink, bool) {
 	case *ast.StaticPropertyFetch:
 		return memberLink{node: n, receiver: n.Class, op: "::", name: n.Name}, true
 	case *ast.ClassConstFetch:
-		if strings.EqualFold(t.text(n.Name), "class") {
+		if token.EqualFold(t.text(n.Name), "class") {
 			return memberLink{}, false
 		}
 		return memberLink{node: n, receiver: n.Class, op: "::", name: n.Name}, true
@@ -409,6 +409,11 @@ func (r *Resolver) linkType(t *syntaxTree, link memberLink, cur ResolvedType, ct
 	}
 	if callable {
 		return PartialClosure(r.MemberCallableType(member, ctx.File, callerFQN, cur.Params), member, args)
+	}
+	if !call && op == "->" && r.InjectedProperty != nil && member.Kind == symbols.KindProperty {
+		if rt, ok := r.InjectedProperty(r, member); ok {
+			return rt
+		}
 	}
 	var site *CallSite
 	if call {
@@ -588,7 +593,7 @@ func (r *Resolver) newExpressionType(className string, args []CallArg, ctx ExprC
 		return ResolvedType{FQN: fqn}
 	}
 	// The constructor may be declared on a parent with its own templates.
-	if !strings.EqualFold(ctor.ParentFQN, fqn) {
+	if !token.EqualFold(ctor.ParentFQN, fqn) {
 		bound = r.fillUnbound(bound, r.templatesOf(ctor.ParentFQN), ctor.ParentFQN, ctx.File)
 	}
 	bound = r.fillUnbound(bound, tmpls, fqn, ctx.File)
@@ -602,7 +607,7 @@ func (r *Resolver) newExpressionType(className string, args []CallArg, ctx ExprC
 // cutKeyword removes a leading keyword that's followed by something other than
 // more of the same word.
 func cutKeyword(expr, keyword string) (string, bool) {
-	if len(expr) <= len(keyword) || !strings.EqualFold(expr[:len(keyword)], keyword) {
+	if len(expr) <= len(keyword) || !token.EqualFold(expr[:len(keyword)], keyword) {
 		return "", false
 	}
 	if next := expr[len(keyword)]; next != ' ' && next != '\t' && next != '(' {

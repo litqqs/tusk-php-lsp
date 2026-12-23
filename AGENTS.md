@@ -41,12 +41,12 @@ make bench            # benchmark against the other servers
 make field-run ROOT=../framework PATHS=src   # diagnostics over a real project, as the server reports them
 make field-baseline   # frameworks and reference apps against testdata/field/*.baseline (NAME=laravel for one)
 make field-baseline-update   # rewrite those baselines after an intended change
+make patch-coverage   # this branch's changed lines covered by their own package's tests, as Codecov counts them
 make vendor-hash      # sync nix/package.nix's vendorHash after go.mod or go.sum changes (needs Nix)
-make reference-apps   # fetch the reference apps: Filament demo, Sylius, WooCommerce, Mage-OS
+make reference-apps   # fetch the reference apps: Filament demo, Sylius, WooCommerce, Mage-OS, Drupal CMS, Shopware
 make bench-reference  # benchmark this server on them against bench/passmarks.json
 
 go test -v -race -run TestHoverMethodChain ./internal/hover/   # one test
-TUSK_PHP_TOKENIZERS='php;docker run --rm -i -v /tmp:/tmp:ro php:7.4-cli php' go test ./internal/php/lexer/   # lexer against each PHP's token_get_all
 php scripts/generate-builtins.php registry --output=internal/symbols/builtin_registry_generated.go
 php scripts/generate-builtins.php stubs --output=/tmp/php-builtins.generated.php
 php scripts/generate-builtins.php constants --php='docker run --rm php:7.4-cli php;docker run --rm php:8.0-cli php;…;docker run --rm php:8.6-cli php' --extensions-php='/path/to/php-with-extensions-8.4/bin/php;…'   # internal/symbols/builtin_constants_generated.go
@@ -74,20 +74,21 @@ above it in this list**, never from a later one:
    (diagnostic codes, severities and sources: every code a finding carries is a
    `rule.Code` constant listed in `rule.All`), `strict` (whether a recovered
    panic is raised again: `-strict` or `TUSK_STRICT`).
-2. **Language core:** `php/token`, `php/lexer`, `php/ast` and `php/parser` (a
-   lossless lexer and a full fault-tolerant parser that match the tokenizer and
-   parser of PHP 7.4 and 8.0 to 8.6, with `short_open_tag` off, so `<?` is
-   inline HTML; see issue #140; the lexer leaves out the empty
-   `T_ENCAPSED_AND_WHITESPACE` PHP emits for a space in an unquoted string offset
-   like `"$a[ b]"`), `parser` (`ParseFile` builds the declarations the index
-   reads from `php/parser`; PHPDoc, folding ranges and import references),
+2. **Language core:** PHP's own lexer, syntax tree and parser come from the
+   [`github.com/Tusk-PHP/parser`](https://github.com/Tusk-PHP/parser) module
+   (`token`, `lexer`, `ast`, `parser`: lossless and fault-tolerant, matching
+   PHP 7.4 and 8.0 to 8.6); changes to them go to that repository, and a
+   release there is bumped in `go.mod` here. In this module: `parser`
+   (`ParseFile` builds the declarations the index reads from the parser
+   module's tree; PHPDoc, folding ranges and import references),
    `types`, `phparray`, `stubs` (embedded builtin stubs by PHP version and
-   extension), `phpdetect`.
+   extension), `phpdetect`, `document` (open documents' text, versions and
+   column conversion).
 3. **Index and resolution:** `symbols` (the central index), `scope` (variables,
    closures, imports), `resolve` (types, PHPDoc, generics), `source` (what is under
    the cursor).
 4. **Project context:** `config`, `composer`, `coverage`, `framework/laravel`,
-   `framework/symfony`, `framework/magento`, `framework/drupal`, `framework/wordpress`, `container`, `models`,
+   `framework/symfony`, `framework/livewire`, `framework/shopware`, `framework/magento`, `framework/drupal`, `framework/wordpress`, `container`, `models`,
    `indexing` (which files are indexed and how they're read: PHP sources,
    `excludePaths`, the `maxIndexFiles` budget, the vendor file set, the files
    whose change re-indexes the Composer dependencies, and the worker pool that
@@ -104,6 +105,10 @@ above it in this list**, never from a later one:
    on the editor side of the engine boundary, since it builds editor features).
 6. **Transports:** `lsp`, `mcpserver`.
 7. **Tests across everything:** `conformance`.
+
+`TestLayerOrder` in `internal/conformance` holds this list as a table and fails
+on an import from a later layer, or on a package that has no layer yet: give a
+new package its layer there and here in the same change.
 
 Builtins are registered in a fixed order, later layers overriding earlier ones:
 generated registry → PHP 7.4 core baseline → core version deltas up to the
@@ -125,7 +130,6 @@ internal/
 ├── document/         open documents: versions, immutable snapshots, edits, column conversion
 ├── indexing/         when and what to (re)index: scheduling, invalidation, caches
 ├── workspace/        roots, Composer discovery, project profile
-├── php/              token, lexer, ast, parser: PHP's own grammar, version by version (issue #140)
 ├── parser/ types/ symbols/ scope/ resolve/ source/      language core (no transport types over time)
 ├── completion/ hover/ analyzer/ inlayhint/ checks/ diagnostics/   features
 ├── framework/
@@ -253,13 +257,33 @@ cross-file answer on a 9,700-file Laravel app. Every change must keep it.
   what the server would: run it before and after, or keep a `--write-baseline`
   from `main` and check against it with `--baseline`. CI holds Laravel,
   Symfony, WordPress and Magento 2, and a reference app for each (the Filament
-  demo, Sylius, WooCommerce, Mage-OS), at pinned versions to the baselines in
+  demo, Sylius, WooCommerce, Mage-OS, Drupal CMS, Shopware), at pinned versions to the baselines in
   `testdata/field/`: when a change adds or removes findings there, look at
   each one, then run `make field-baseline-update` and commit the result.
 - The parser must stay fault-tolerant: bail-out conditions, progress guards,
   partial results on panic. Message handlers and goroutines recover panics
   (`recoverPanic`, `goSafe`, and the parser's own guard); `-strict` / `TUSK_STRICT`
   re-panics in development, read through `strict.Enabled()`.
+
+## Tests come first, in the package that owns the code
+
+Write the test before the code (test-driven): a failing test for the behaviour the
+issue asks for, then the code that makes it pass, then tidy up.
+
+- **Test each package you change, in that package.** CI measures coverage with
+  `go test -coverprofile ./...` and no `-coverpkg`, so a line counts as covered
+  only when a test in its own package runs it, and Codecov's patch check fails a
+  pull request whose changed lines are covered less than the project. An
+  end-to-end test in `session` or `lsp` covers nothing in `framework/*`,
+  `container`, `resolve`, `completion`, `hover` or `analyzer`: add one as proof
+  the pieces are wired together, on top of the package tests, never instead of
+  them.
+- **Test the edges the code handles:** no match, the wrong receiver, malformed
+  input, a deleted file. A branch no input can reach is deleted, not tested, and
+  a test always asserts what the lines it runs do.
+- **Measure before you push:** `make patch-coverage` runs the changed packages'
+  tests as CI does and lists the changed lines none of them runs. It fails below
+  93%, a margin over the project's own coverage.
 
 ## Before opening a pull request
 

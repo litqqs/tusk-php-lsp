@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // renamed applies the rename at marker in uri to every file of sources and
@@ -14,7 +14,7 @@ import (
 func renamed(t *testing.T, sources map[string]string, uri, marker, newName string) map[string]string {
 	t.Helper()
 	a, read := setupRenameAnalyzer(sources)
-	edit := a.Rename(uri, sources[uri], positionOf(t, sources[uri], marker), newName, read)
+	edit := a.Rename(t.Context(), uri, sources[uri], positionOf(t, sources[uri], marker), newName, read)
 	if edit == nil {
 		t.Fatalf("no rename at %q", marker)
 	}

@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
@@ -30,7 +31,7 @@ func IsBuiltinTypeName(name string) bool {
 	if pseudoTypes[name] {
 		return true
 	}
-	lower := strings.ToLower(name)
+	lower := token.FoldName(name)
 	if pseudoTypes[lower] {
 		return true
 	}
@@ -203,6 +204,8 @@ func (r *Resolver) envNode(t ResolvedType, env typeEnv) ResolvedType {
 			return out
 		}
 		return t
+	case "template-type":
+		return r.templateTypeOf(t, env)
 	}
 	if i := strings.Index(t.FQN, "::"); i > 0 && len(t.Params) == 0 {
 		// A class constant used as a type: Foo::TYPES.
@@ -272,7 +275,7 @@ func (r *Resolver) evalTypeOperator(t ResolvedType) (ResolvedType, bool) {
 // classConstantType is the type of a class constant's value, for types such
 // as key-of<Foo::TYPES>.
 func (r *Resolver) classConstantType(class, name string, static ResolvedType) (ResolvedType, bool) {
-	switch strings.ToLower(class) {
+	switch token.FoldName(class) {
 	case "self", "static", "$this":
 		class = static.FQN
 	}
@@ -351,7 +354,7 @@ const maxAncestorDepth = 16
 // for `@implements Collection<Dog>` on DogCollection, the args of Collection
 // are [Dog]. ok is false when ancestor isn't above classFQN.
 func (r *Resolver) AncestorTypeArgs(classFQN string, args []ResolvedType, ancestor string) ([]ResolvedType, bool) {
-	if strings.EqualFold(classFQN, ancestor) {
+	if token.EqualFold(classFQN, ancestor) {
 		return args, true
 	}
 	return r.ancestorArgs(classFQN, args, ancestor, map[string]bool{classFQN: true}, 0)
@@ -380,15 +383,19 @@ func (r *Resolver) ancestorArgs(classFQN string, args []ResolvedType, ancestor s
 		visited[parent] = true
 		var parentArgs []ResolvedType
 		for _, st := range sym.Supertypes() {
-			if !strings.EqualFold(st.FQN, parent) {
+			if !token.EqualFold(st.FQN, parent) {
 				continue
 			}
 			if own == nil {
-				own = r.zipTemplates(sym.Templates(), args)
+				own = r.withDefaults(r.zipTemplates(sym.Templates(), args), sym.Templates(), classFQN)
 			}
 			parentArgs = make([]ResolvedType, len(st.Args))
 			env := typeEnv{subst: own, owner: classFQN}
+			aliases := len(sym.TypeAliases()) > 0
 			for i, raw := range st.Args {
+				if aliases {
+					raw = r.expandTypeAliases(raw, classFQN, nil)
+				}
 				parentArgs[i] = r.applyEnv(r.parseType(raw), env)
 			}
 			break
@@ -396,7 +403,7 @@ func (r *Resolver) ancestorArgs(classFQN string, args []ResolvedType, ancestor s
 		if parentArgs == nil && len(sym.Templates()) == 0 && parent == sym.Extends() {
 			parentArgs = args
 		}
-		if strings.EqualFold(parent, ancestor) {
+		if token.EqualFold(parent, ancestor) {
 			return parentArgs, true
 		}
 		if found, ok := r.ancestorArgs(parent, parentArgs, ancestor, visited, depth+1); ok {
@@ -430,7 +437,7 @@ func (r *Resolver) classSubst(declFQN, staticFQN string, args []ResolvedType) ma
 	if len(tmpls) == 0 {
 		return nil
 	}
-	if staticFQN == "" || strings.EqualFold(staticFQN, declFQN) {
+	if staticFQN == "" || token.EqualFold(staticFQN, declFQN) {
 		return r.zipTemplates(tmpls, args)
 	}
 	if up, ok := r.AncestorTypeArgs(staticFQN, args, declFQN); ok && up != nil {

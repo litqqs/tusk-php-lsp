@@ -67,8 +67,14 @@ type Server struct {
 	writeMu sync.Mutex
 	// publishes orders diagnostics publishes (see publishDiagnostics).
 	publishes diagnosticsPublishes
+	// requests are the requests answered off the message loop, which
+	// $/cancelRequest can cancel (see answerCancellable).
+	requests inflightRequests
 	// docIndex orders background indexing of open documents.
-	docIndex   docIndexQueue
+	docIndex docIndexQueue
+	// edits holds back indexing while a burst of edits is queued (see
+	// documentChanged). Used by the message loop only.
+	edits      editBurst
 	clientURIs clientURIs
 	// diagSlots bounds how many background diagnostics passes run at once
 	// (see publishDiagnosticsInBackground).
@@ -84,20 +90,37 @@ type Server struct {
 	shutdown     bool
 	strict       bool      // when true, recovered panics are re-raised after logging
 	exitFunc     func(int) // called by the "exit" notification handler; defaults to os.Exit
+	// dependents re-checks the other open documents after an edit changes
+	// what a file declares (see scheduleDependentsRecheck).
+	dependents dependentsRecheck
 	// vendorCacheDir is where the workspace keeps the index of its Composer
 	// dependencies between runs; see SetVendorCacheDir.
 	vendorCacheDir string
 
 	clientSupportsShowDocument bool
 	clientWatchesFiles         bool
-	initOptions                *config.ClientOptions
-	clientSettings             atomic.Pointer[config.ClientOptions]
-	fileConfig                 atomic.Pointer[config.Config]
-	configProblems             reportedProblems
-	indexed                    chan struct{}
-	modelsAnalyzed             chan struct{}
-	watch                      watchedFiles
-	coverageNotifications      bool
+	clientRefreshesTokens      bool // the client takes workspace/semanticTokens/refresh
+	// semanticResults keeps each open document's last semantic tokens, for delta requests.
+	semanticResults       semanticResults
+	initOptions           *config.ClientOptions
+	clientSettings        atomic.Pointer[config.ClientOptions]
+	fileConfig            atomic.Pointer[config.Config]
+	configProblems        reportedProblems
+	indexed               chan struct{}
+	settled               chan struct{} // closed once the documents open at the end of indexing are published again
+	modelsAnalyzed        chan struct{}
+	watch                 watchedFiles
+	coverageNotifications bool
+
+	// clientSupportsWorkDoneProgress is whether the client takes
+	// window/workDoneProgress/create, so indexing can report its progress.
+	clientSupportsWorkDoneProgress bool
+
+	// clientRegistersFormatting is whether the client takes formatting
+	// through client/registerCapability, so it can follow Pint being
+	// installed, removed, turned on or off; see syncFormatting.
+	clientRegistersFormatting bool
+	formatting                formattingRegistration
 
 	// requestIDCounter generates unique IDs for server-to-client requests.
 	// Accessed via atomic operations.
@@ -114,7 +137,7 @@ type Server struct {
 }
 
 func NewServer(reader io.Reader, writer io.Writer, logger *log.Logger) *Server {
-	s := &Server{index: symbols.NewIndex(), schemaCache: models.NewSchemaCache(), docs: document.NewStore(), indexed: make(chan struct{}), modelsAnalyzed: make(chan struct{}), diagSlots: make(chan struct{}, runtime.GOMAXPROCS(0)), reader: bufio.NewReader(reader), writer: writer, logger: logger, exitFunc: os.Exit}
+	s := &Server{index: symbols.NewIndex(), schemaCache: models.NewSchemaCache(), docs: document.NewStore(), indexed: make(chan struct{}), settled: make(chan struct{}), modelsAnalyzed: make(chan struct{}), diagSlots: make(chan struct{}, runtime.GOMAXPROCS(0)), reader: bufio.NewReaderSize(reader, readBufferSize), writer: writer, logger: logger, exitFunc: os.Exit}
 	s.cfg.Store(config.DefaultConfig())
 	return s
 }
@@ -170,7 +193,11 @@ func (s *Server) Run() error {
 		readErrors = 0
 		func() {
 			defer s.recoverPanic("handleMessage")
+			s.edits.queued = s.messageQueued()
 			s.handleMessage(msg)
+			if !s.edits.queued {
+				s.indexHeldBack()
+			}
 		}()
 	}
 }

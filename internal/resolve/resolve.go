@@ -5,14 +5,15 @@
 package resolve
 
 import (
+	"github.com/Tusk-PHP/parser/token"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
-	"github.com/Tusk-PHP/lsp/internal/php/ast"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/parser/ast"
 )
 
 // maxResolveDepth is the maximum re-entrancy depth for ResolveVariableType and
@@ -55,6 +56,21 @@ type Engine struct {
 	// through a Resolver started with ResolverFor, which knows the file's
 	// URI.
 	TemplateVar func(r *Resolver, uri, name string) ResolvedType
+
+	// ClosureParam, when set, types a closure parameter declared without a
+	// type that the call the closure is passed to doesn't type either: a
+	// framework that injects parameters by name, such as Filament's $record
+	// and $get, knows them. It returns the empty type when it doesn't.
+	ClosureParam func(r *Resolver, site ClosureParamSite) ResolvedType
+
+	// InjectedProperty, when set, types a property the project's container
+	// fills with a service it knows more about than the property's declared
+	// type says, such as a Shopware repository that #[Autowire] or the
+	// service configuration passes to the constructor: EntityRepository
+	// declared, EntityRepository<ProductCollection> injected. ok is false
+	// when it doesn't know; it must stay cheap, as every property read on
+	// an object asks it.
+	InjectedProperty func(r *Resolver, property *symbols.Symbol) (rt ResolvedType, ok bool)
 
 	// files holds the recently used files' lines, scopes and remembered
 	// answers, since one request asks about many variables of a file.
@@ -160,7 +176,7 @@ func (r *Resolver) resolveOneClassName(name string, file *parser.FileNode) strin
 	}
 	parts := strings.SplitN(name, "\\", 2)
 	for _, u := range file.Uses {
-		if symbols.EqualFold(u.Alias, parts[0]) {
+		if token.EqualFold(u.Alias, parts[0]) {
 			if len(parts) > 1 {
 				return r.declaredClassName(u.FullName + "\\" + parts[1])
 			}
@@ -603,7 +619,7 @@ func (r *Resolver) resolveVariableTypeTypedBase(varName string, lines []string, 
 		if bound := r.closureThisAt(lines, pos, file); !bound.IsEmpty() {
 			return bound
 		}
-		return ResolvedType{FQN: FindEnclosingClass(file, pos)}
+		return r.thisType(lines, pos, file)
 	}
 
 	if vs.severalValues() {
@@ -703,7 +719,7 @@ func (r *Resolver) resolveVariableTypePlain(varName string, lines []string, pos 
 
 	// Special case: $this
 	if varName == "$this" {
-		return FindEnclosingClass(file, pos)
+		return r.thisType(lines, pos, file).FQN
 	}
 
 	if vs.severalValues() {
@@ -774,11 +790,27 @@ func (r *Resolver) resolveVariableTypePlain(varName string, lines []string, pos 
 	return ""
 }
 
+// thisType is the class `$this` is at pos: the class around it or, in a
+// template's own code outside any class, the type a `/** @var Type $this */`
+// before the read declares, as PhpStorm reads a template's (a Blade view's
+// header declares it for a Livewire component's view).
+func (r *Resolver) thisType(lines []string, pos textpos.Position, file *parser.FileNode) ResolvedType {
+	if class := FindEnclosingClass(file, pos); class != "" {
+		return ResolvedType{FQN: class}
+	}
+	t := r.syntaxTree(lines, file)
+	declared := r.inlineVarDoc("$this", t, 0, t.offset(pos), false)
+	if declared == "" {
+		return ResolvedType{}
+	}
+	return r.declaredVarType(declared, pos, file)
+}
+
 // ClassKeywordFQN resolves self, static and parent (any letter case) to the
 // class they stand for at pos. ok is false when name isn't one of them; fqn is
 // empty when there is no enclosing class or, for parent, no parent class.
 func (r *Resolver) ClassKeywordFQN(name string, pos textpos.Position, file *parser.FileNode) (fqn string, ok bool) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	switch token.FoldName(strings.TrimSpace(name)) {
 	case "self", "static":
 		return FindEnclosingClass(file, pos), true
 	case "parent":

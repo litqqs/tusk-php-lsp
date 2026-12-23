@@ -1,6 +1,8 @@
 package lsp
 
 import (
+	"context"
+
 	"github.com/Tusk-PHP/lsp/internal/composer/cardhover"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 )
@@ -118,25 +120,30 @@ func (s *Server) handleReferences(msg *jsonRPCMessage) {
 		s.sendResponse(msg.ID, []protocol.Location{})
 		return
 	}
-	s.answerInBackground(msg, req, func() any {
-		refs := s.analyzer.References(req.uri, req.source, req.pos, s.openDocumentReader())
+	s.answerInBackground(msg, req, func(ctx context.Context) any {
+		refs := s.analyzer.References(ctx, req.uri, req.source, req.pos, s.openDocumentReader())
 		p.known = refs.Sources
 		return p.locationsOut(req.locations(refs.Locations))
 	})
 }
 
 // answerInBackground answers a request whose cost grows with the workspace
-// off the message loop. The answer is sent only if the document it was asked
+// off the message loop, reporting its progress on the workDoneToken the
+// client sent with it. The answer is sent only if the document it was asked
 // on is still the same text, open or, once closed, on disk; otherwise its
 // positions may be stale, and the client is told the content changed.
-func (s *Server) answerInBackground(msg *jsonRPCMessage, req bladeRequest, answer func() any) {
-	s.goSafe(msg.Method, func() {
-		result := answer()
+// $/cancelRequest cancels answer's context (see answerCancellable).
+func (s *Server) answerInBackground(msg *jsonRPCMessage, req bladeRequest, answer func(ctx context.Context) any) {
+	s.answerCancellable(msg, func(ctx context.Context) (any, *rpcError) {
+		result := func() any {
+			progress := s.beginRequestProgress(msg)
+			defer progress.end("")
+			return answer(ctx)
+		}()
 		if s.getDocumentReader()(req.uri) != req.text() {
-			s.sendError(msg.ID, codeContentModified, msg.Method+": "+req.uri+" changed while the request ran")
-			return
+			return nil, &rpcError{Code: codeContentModified, Message: msg.Method + ": " + req.uri + " changed while the request ran"}
 		}
-		s.sendResponse(msg.ID, result)
+		return result, nil
 	})
 }
 
@@ -183,5 +190,23 @@ func (s *Server) handleWorkspaceSymbol(msg *jsonRPCMessage) {
 	if !ok {
 		return
 	}
-	s.sendResponse(msg.ID, s.positions().symbolInformationOut(s.analyzer.GetWorkspaceSymbols(params.Query)))
+	progress := s.beginRequestProgress(msg)
+	symbols := s.positions().symbolInformationOut(s.analyzer.GetWorkspaceSymbols(params.Query))
+	progress.end("")
+	s.sendResponse(msg.ID, symbols)
+}
+
+func (s *Server) handleLinkedEditingRange(msg *jsonRPCMessage) {
+	params, ok := s.decodeParams[protocol.TextDocumentPositionParams](msg)
+	if !ok {
+		return
+	}
+	uri := params.TextDocument.URI
+	p := s.positions()
+	req, ok := s.phpRequest(uri, p.posIn(uri, params.Position))
+	if !ok {
+		s.sendResponse(msg.ID, nil)
+		return
+	}
+	s.sendResponse(msg.ID, p.linkedEditingOut(uri, req.linkedEditing(s.analyzer.LinkedEditingRanges(req.uri, req.source, req.pos))))
 }
