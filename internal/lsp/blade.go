@@ -1,13 +1,16 @@
 package lsp
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
+	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
+	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
 
 // Requests on a Blade view run on its virtual PHP: the position is moved into
@@ -15,6 +18,9 @@ import (
 // the view are moved back. Positions in generated PHP have no place in the view
 // and are dropped. This is the only place request positions are mapped; the
 // providers don't know about Blade.
+//
+// A request in the class a view starts with runs on that class as it is in the
+// view instead, which is what the index reads: nothing needs mapping there.
 
 // bladeViews keeps the compiled PHP of open Blade views, one entry per open
 // document, dropped when the document closes. The zero value is ready to use.
@@ -64,12 +70,13 @@ func (v *bladeViews) forget(uri string) {
 // bladeRequest is a request on a document as the providers see it: for a Blade
 // view its virtual PHP and the position in it, otherwise the document as is.
 type bladeRequest struct {
+	folder *folder
 	uri    string
 	source string
 	pos    protocol.Position
-	doc    *blade.Document // nil unless the document is a Blade view
-	// For a Blade view: its own text, the offset of the request in it, and
-	// the variables passed to it.
+	doc    *blade.Document // nil unless source is a Blade view's virtual PHP
+	// For a Blade view: its own text, and unless the request is in its class,
+	// the offset of the request in it and the variables passed to it.
 	template string
 	offset   int
 	vars     []frameworklaravel.TypedVar
@@ -79,38 +86,44 @@ type bladeRequest struct {
 // in a Blade view but outside the PHP in it, where PHP features have nothing
 // to say.
 func (s *Server) phpRequest(uri string, pos protocol.Position) (bladeRequest, bool) {
+	f := s.folderFor(uri)
 	source := s.getDocument(uri)
 	if !indexing.IsBlade(uri) {
-		return bladeRequest{uri: uri, source: source, pos: pos}, true
+		return bladeRequest{folder: f, uri: uri, source: source, pos: pos}, true
 	}
-	in := s.viewVars(uri)
+	offset := blade.NewLines(source).Offset(pos.Line, pos.Character)
+	if class, ok := livewire.ClassSource(source); ok && (offset < len(class) || len(class) == len(source)) {
+		return bladeRequest{folder: f, uri: uri, source: class, pos: pos, template: source}, true
+	}
+	in := f.viewVars(uri)
 	vars := in.Vars
-	doc := s.blade.get(uri, source, in.BladeVars(), s.bladeCustom())
+	doc := s.blade.get(uri, source, in.BladeVars(), f.session.BladeProviders().Custom())
 	line, col, ok := doc.PHPPosition(pos.Line, pos.Character)
 	if !ok {
 		return bladeRequest{}, false
 	}
 	return bladeRequest{
-		uri: uri, source: doc.PHP, pos: protocol.Position{Line: line, Character: col}, doc: doc,
-		template: source, offset: blade.NewLines(source).Offset(pos.Line, pos.Character), vars: vars,
+		folder: f, uri: uri, source: doc.PHP, pos: protocol.Position{Line: line, Character: col}, doc: doc,
+		template: source, offset: offset, vars: vars,
 	}, true
 }
 
 // phpDocument prepares a whole-document request, such as inlay hints.
 func (s *Server) phpDocument(uri string) bladeRequest {
+	f := s.folderFor(uri)
 	source := s.getDocument(uri)
 	if !indexing.IsBlade(uri) {
-		return bladeRequest{uri: uri, source: source}
+		return bladeRequest{folder: f, uri: uri, source: source}
 	}
-	in := s.viewVars(uri)
+	in := f.viewVars(uri)
 	vars := in.Vars
-	doc := s.blade.get(uri, source, in.BladeVars(), s.bladeCustom())
-	return bladeRequest{uri: uri, source: doc.PHP, doc: doc, template: source, vars: vars}
+	doc := s.blade.get(uri, source, in.BladeVars(), f.session.BladeProviders().Custom())
+	return bladeRequest{folder: f, uri: uri, source: doc.PHP, doc: doc, template: source, vars: vars}
 }
 
 // text is the document the request was made on, as the client sent it.
 func (r bladeRequest) text() string {
-	if r.doc != nil {
+	if indexing.IsBlade(r.uri) {
 		return r.template
 	}
 	return r.source
@@ -128,15 +141,25 @@ func (r bladeRequest) toView(rng protocol.Range) (protocol.Range, bool) {
 	return protocol.Range{Start: protocol.Position{Line: sl, Character: sc}, End: protocol.Position{Line: el, Character: ec}}, true
 }
 
-// locations moves the locations in this document to the view and drops those
-// in generated PHP. Locations in other files are left alone.
+// fromSource moves the locations in this document's virtual PHP to the view
+// and drops those in generated PHP. Locations in other files are left alone.
+func (r bladeRequest) fromSource(locs []protocol.Location) []protocol.Location {
+	return r.move(locs, func(protocol.Range) bool { return false })
+}
+
+// locations is fromSource for symbols' own locations, which are the index's:
+// that of the class a view declares is in the view already.
 func (r bladeRequest) locations(locs []protocol.Location) []protocol.Location {
+	return r.move(locs, r.declares)
+}
+
+func (r bladeRequest) move(locs []protocol.Location, inView func(protocol.Range) bool) []protocol.Location {
 	if r.doc == nil {
 		return locs
 	}
 	out := make([]protocol.Location, 0, len(locs))
 	for _, l := range locs {
-		if l.URI == r.uri {
+		if l.URI == r.uri && !inView(l.Range) {
 			rng, ok := r.toView(l.Range)
 			if !ok {
 				continue
@@ -146,6 +169,12 @@ func (r bladeRequest) locations(locs []protocol.Location) []protocol.Location {
 		out = append(out, l)
 	}
 	return out
+}
+
+// declares reports whether a range is one the index has for the class the view
+// declares, so it is in the view already.
+func (r bladeRequest) declares(rng protocol.Range) bool {
+	return slices.ContainsFunc(r.folder.index().GetFileSymbols(r.uri), func(s *symbols.Symbol) bool { return s.Range == rng })
 }
 
 func (r bladeRequest) location(loc *protocol.Location) *protocol.Location {

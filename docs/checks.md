@@ -15,6 +15,7 @@ They fall into seven groups:
 - **Laravel**: columns, relations, validation rules, Gate abilities and middleware that don't exist.
 - **Symfony**: Messenger messages no handler takes.
 - **Blade**: unclosed directives, and views and components that don't exist.
+- **Livewire**: `wire:` attributes that call a method or bind a property the component doesn't have or doesn't let the page use, and `<livewire:…>` components that don't exist.
 
 Each check has a code. Use it to change the check's severity, turn it off or ignore one
 finding; see [Diagnostics](diagnostics.md). A check that can't be sure stays quiet: a
@@ -370,7 +371,9 @@ can't read, such as a package's service provider or a name built at run time.
 
 ### `unknown-column`
 
-An Eloquent query naming a column the model doesn't have. *Warning.*
+An Eloquent query naming a column the model doesn't have. Aliases of the query's own
+select list, such as `count(*) as total`, are columns too; a query that joins another
+table or whose select list can't be read isn't checked. *Warning.*
 
 ```php
 // Reported
@@ -415,6 +418,12 @@ $request->validate(['email' => 'required|email']);
 
 A Gate ability that no `Gate::define()`, `Gate::resource()` or policy defines, in
 `Gate::allows()`, `$user->can()`, `@can` or `can:` middleware. *Warning.*
+
+Nothing is reported while the app may have abilities its code doesn't name: with
+`Gate::before()` or `Gate::after()`, an ability defined under a computed name, or a
+package that registers its own. That includes `spatie/laravel-permission`,
+`silber/bouncer` and `santigarcor/laratrust`: they answer any ability, checked against
+a model or not, from permissions stored in the database, where the server doesn't look.
 
 ```php
 // Reported
@@ -510,14 +519,81 @@ An `@include`, `@extends` or other view name that has no view file. *Warning.*
 
 ### `unknown-component`
 
-An `<x-…>` component that the project and its packages don't define. *Warning.*
+An `<x-…>` or `<livewire:…>` component, or one named by `@livewire('…')`, that the project and its
+packages don't define. *Warning.*
 
 ```blade
 {{-- Reported --}}
 <x-app-logoo />
+<livewire:conter />
 ```
 
 ```blade
 {{-- Fine --}}
 <x-app-logo />
+<livewire:counter />
+```
+
+Components with a prefix (`<x-courier::badge>`, `<livewire:pages::settings>`) aren't checked. Livewire
+components are checked with Livewire 3 and 4, and not at all when some could come from a place that
+can't be read: a `Livewire::component($name, $class)` in a service provider, a class namespace outside
+`App\`, or Volt.
+
+## Livewire
+
+The two checks below run only on a view that is surely one component's: its `render()`, its name or
+the class in the same file says so, and no other class or view uses it. They stay quiet when the
+component is abstract or extended, when one of its parents or traits can't be read, when it has a
+`__call`, or a `__get` or `__set`, of its own, and when it is written with Volt's functions. A
+`<livewire:…>` component that doesn't exist is reported by [`unknown-component`](#unknown-component).
+
+### `invalid-wire-action`
+
+A `wire:click`, `wire:submit` or other event attribute that calls a method the component doesn't
+have, or one that is protected, private or static. *Warning.*
+
+```php
+class EditPost extends Component
+{
+    public string $title = '';
+
+    #[Locked]
+    public int $postId;
+
+    public function save(): void { /* ... */ }
+}
+```
+
+```blade
+{{-- Reported --}}
+<button wire:click="svae">Save</button>
+```
+
+```blade
+{{-- Fine --}}
+<button wire:click="save">Save</button>
+<button wire:click="$refresh">Refresh</button>
+```
+
+Only plain calls are checked (`save`, `save(1), close()`), not other JavaScript. Names from an
+`x-data` are left alone, whether it is in the view or in the template of a Blade component around
+the element. When an `x-data` is built elsewhere (`x-data="menu()"`), or the component's template
+can't be read, as for a class component, the names aren't known and the actions there aren't
+checked.
+
+### `invalid-wire-model`
+
+A `wire:model` on a property the component doesn't have, or one that is protected, private,
+static or `#[Locked]`. In a path into a form object, `form.title`, the form's property is checked
+too. *Warning.*
+
+```blade
+{{-- Reported: no such property, and one the page can't change --}}
+<input wire:model="titel">
+<input wire:model="postId">
+```
+
+```blade
+{{-- Fine --}}
+<input wire:model.live="title">
 ```

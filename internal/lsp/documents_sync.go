@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,7 +67,9 @@ func (s *Server) indexDocumentMaybeAsync(uri, source string) {
 	q.mu.Lock()
 	if !q.running[uri] && strings.Count(source, "\n") <= largeDocThreshold {
 		q.mu.Unlock()
-		s.refreshModelsInBackground(s.indexEditorText(uri, source))
+		for _, f := range s.foldersIndexing(uri) {
+			s.refreshModelsInBackground(f, s.indexEditorText(f, uri, source))
+		}
 		return
 	}
 	start := q.queueLocked(uri, source)
@@ -76,15 +79,32 @@ func (s *Server) indexDocumentMaybeAsync(uri, source string) {
 	}
 }
 
+// foldersIndexing are the folders whose project has uri as a source file.
+func (s *Server) foldersIndexing(uri string) []*folder {
+	return slices.DeleteFunc(s.foldersWith(uri), func(f *folder) bool { return !f.workspace.Sources.Has(uri) })
+}
+
 func (s *Server) reindexOpenDocument(uri string) {
-	q := &s.docIndex
-	q.mu.Lock()
-	source, open := s.docs.Text(uri)
-	start := open && q.queueLocked(uri, source)
-	q.mu.Unlock()
-	if start {
+	if s.queueOpenDocument(uri) {
 		s.goSafe("indexFileByURI:"+uri, func() { s.drainDocIndex(uri) })
 	}
+}
+
+// reindexOpenDocumentNow is reindexOpenDocument for a caller off the message
+// loop that needs the document indexed. An indexing already running takes the
+// text instead.
+func (s *Server) reindexOpenDocumentNow(uri string) {
+	if s.queueOpenDocument(uri) {
+		s.drainDocIndex(uri)
+	}
+}
+
+func (s *Server) queueOpenDocument(uri string) (start bool) {
+	q := &s.docIndex
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	source, open := s.docs.Text(uri)
+	return open && q.queueLocked(uri, source)
 }
 
 func (q *docIndexQueue) queueLocked(uri, source string) bool {
@@ -120,16 +140,18 @@ func (s *Server) drainDocIndex(uri string) {
 
 func (s *Server) indexDocumentVersion(uri, source string) {
 	defer s.recoverPanic("indexFileByURI:" + uri)
-	s.workspace.RefreshModels(s.indexEditorText(uri, source))
+	for _, f := range s.foldersIndexing(uri) {
+		f.workspace.RefreshModels(s.indexEditorText(f, uri, source))
+	}
 }
 
 // refreshModelsInBackground re-analyses the model files uris, whose cast
 // types an edit to another file may have changed, off the message loop.
-func (s *Server) refreshModelsInBackground(uris []string) {
+func (s *Server) refreshModelsInBackground(f *folder, uris []string) {
 	if len(uris) == 0 {
 		return
 	}
-	s.goSafe("refreshModels", func() { s.workspace.RefreshModels(uris) })
+	s.goSafe("refreshModels", func() { f.workspace.RefreshModels(uris) })
 }
 
 func (q *docIndexQueue) doneLocked(uri string) func() {
@@ -209,18 +231,30 @@ func (p *diagnosticsPublishes) forget(uri string) {
 // can run in the background (after indexing settles, after PHPStan and Pint
 // on save), and the message loop publishes for every edit; publishes.mu makes
 // the checks and the send one step, so neither an older version's
-// diagnostics nor an older pass's arrive after a newer one's.
+// diagnostics nor an older pass's arrive after a newer one's. A client that
+// pulls is asked to pull again instead.
 func (s *Server) publishDiagnostics(doc document.Snapshot) {
-	pass := s.publishes.start()
-	diagnostics := []protocol.Diagnostic{}
-	if s.config().DiagnosticsEnabled {
-		diagnostics = session.LSPDiagnostics(s.analysis.Analyze(doc.URI, doc.Text))
+	if s.clientPullsDiagnostics {
+		s.refreshDiagnostics()
+		return
 	}
-	diagnostics = s.positionsOf(doc.URI, doc.Text).diagnosticsOut(doc.URI, diagnostics)
+	pass := s.publishes.start()
+	diagnostics := s.diagnosticsOf(s.folderFor(doc.URI), doc)
 	s.publishes.mu.Lock()
 	defer s.publishes.mu.Unlock()
 	if !s.docs.Current(doc) || !s.publishes.claimLocked(doc.URI, pass) {
 		return
 	}
 	s.sendNotification("textDocument/publishDiagnostics", map[string]interface{}{"uri": doc.URI, "diagnostics": diagnostics})
+}
+
+// diagnosticsOf analyzes doc, which f answers for, and returns its
+// diagnostics in the client's columns: none, never nil, for a document that
+// isn't PHP or with diagnostics turned off.
+func (s *Server) diagnosticsOf(f *folder, doc document.Snapshot) []protocol.Diagnostic {
+	if !f.config().DiagnosticsEnabled || !s.isPHPDocument(doc.URI) {
+		return []protocol.Diagnostic{}
+	}
+	found := session.LSPDiagnostics(f.analysis.Analyze(doc.URI, doc.Text))
+	return s.positionsOf(doc.URI, doc.Text).diagnosticsOut(doc.URI, found)
 }

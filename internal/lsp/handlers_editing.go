@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"slices"
 
 	"github.com/Tusk-PHP/lsp/internal/analyzer"
 	"github.com/Tusk-PHP/lsp/internal/composer/cardhover"
@@ -25,6 +26,10 @@ func (s *Server) handleCompletion(msg *jsonRPCMessage) {
 	p := s.positions()
 	pos := p.posIn(uri, params.Position)
 	if indexing.IsBlade(uri) {
+		if items, ok := s.livewireCompletion(uri, pos); ok {
+			s.sendResponse(msg.ID, p.completionsOut(uri, items))
+			return
+		}
 		if items, ok := s.bladeCompletion(uri, pos); ok {
 			s.sendResponse(msg.ID, p.completionsOut(uri, items))
 			return
@@ -39,9 +44,16 @@ func (s *Server) handleCompletion(msg *jsonRPCMessage) {
 		s.sendResponse(msg.ID, []protocol.CompletionItem{})
 		return
 	}
-	items := req.completions(s.completion.GetCompletions(req.uri, req.source, req.pos))
+	items := req.completions(req.folder.session.Completion().GetCompletions(req.uri, req.source, req.pos))
 	if req.doc != nil {
 		items = withViewVarCompletions(items, req.vars, req.template, req.offset)
+	}
+	if len(s.allFolders()) > 1 {
+		for _, item := range items {
+			if item.Data != nil {
+				item.Data.Folder = req.folder.id
+			}
+		}
 	}
 	s.sendResponse(msg.ID, p.completionsOut(uri, items))
 }
@@ -53,7 +65,18 @@ func (s *Server) handleCompletionResolve(msg *jsonRPCMessage) {
 	if !ok {
 		return
 	}
-	s.sendResponse(msg.ID, s.completion.ResolveCompletionItem(item))
+	f := s.mainFolder()
+	if item.Data != nil && item.Data.Folder != 0 {
+		all := s.allFolders()
+		i := slices.IndexFunc(all, func(f *folder) bool { return f.id == item.Data.Folder })
+		if i < 0 {
+			// The folder it came from was closed meanwhile.
+			s.sendResponse(msg.ID, item)
+			return
+		}
+		f = all[i]
+	}
+	s.sendResponse(msg.ID, f.session.Completion().ResolveCompletionItem(item))
 }
 
 func (s *Server) handleHover(msg *jsonRPCMessage) {
@@ -65,7 +88,11 @@ func (s *Server) handleHover(msg *jsonRPCMessage) {
 	p := s.positions()
 	pos := p.posIn(uri, params.Position)
 	if cardhover.IsComposerJSON(uri) {
-		s.sendResponse(msg.ID, p.hoverOut(uri, s.composerHover.Hover(uri, s.getDocument(uri), pos)))
+		s.sendResponse(msg.ID, p.hoverOut(uri, s.folderFor(uri).composerHover.Hover(uri, s.getDocument(uri), pos)))
+		return
+	}
+	if h, ok := s.livewireHover(uri, pos); ok {
+		s.sendResponse(msg.ID, p.hoverOut(uri, h))
 		return
 	}
 	if h, ok := s.bladeHover(uri, pos); ok {
@@ -77,9 +104,9 @@ func (s *Server) handleHover(msg *jsonRPCMessage) {
 		s.sendResponse(msg.ID, nil)
 		return
 	}
-	h := req.hover(s.hover.GetHover(req.uri, req.source, req.pos))
+	h := req.hover(req.folder.session.Hover().GetHover(req.uri, req.source, req.pos))
 	if req.doc != nil {
-		h = s.viewVarHover(h, req.vars, req.template, req.offset)
+		h = req.folder.viewVarHover(h, req.vars, req.template, req.offset)
 	}
 	s.sendResponse(msg.ID, p.hoverOut(uri, h))
 }
@@ -89,12 +116,18 @@ func (s *Server) handleSignatureHelp(msg *jsonRPCMessage) {
 	if !ok {
 		return
 	}
-	req, ok := s.phpRequest(params.TextDocument.URI, s.positions().posIn(params.TextDocument.URI, params.Position))
+	uri := params.TextDocument.URI
+	pos := s.positions().posIn(uri, params.Position)
+	if help, ok := s.livewireSignatureHelp(uri, pos); ok {
+		s.sendResponse(msg.ID, help)
+		return
+	}
+	req, ok := s.phpRequest(uri, pos)
 	if !ok {
 		s.sendResponse(msg.ID, nil)
 		return
 	}
-	s.sendResponse(msg.ID, s.analyzer.GetSignatureHelp(req.uri, req.source, req.pos))
+	s.sendResponse(msg.ID, req.folder.session.Analyzer().GetSignatureHelp(req.uri, req.source, req.pos))
 }
 
 func (s *Server) handlePrepareRename(msg *jsonRPCMessage) {
@@ -104,12 +137,17 @@ func (s *Server) handlePrepareRename(msg *jsonRPCMessage) {
 	}
 	uri := params.TextDocument.URI
 	p := s.positions()
-	req, ok := s.phpRequest(uri, p.posIn(uri, params.Position))
+	pos := p.posIn(uri, params.Position)
+	if member, req, ok := s.livewireMember(uri, pos); ok {
+		s.sendResponse(msg.ID, p.prepareRenameOut(uri, req.folder.session.Analyzer().PrepareMemberRename(member)))
+		return
+	}
+	req, ok := s.phpRequest(uri, pos)
 	if !ok {
 		s.sendResponse(msg.ID, nil)
 		return
 	}
-	result := s.analyzer.PrepareRename(req.uri, req.source, req.pos)
+	result := req.folder.session.Analyzer().PrepareRename(req.uri, req.source, req.pos)
 	if result != nil && req.doc != nil {
 		rng, ok := req.toView(result.Range)
 		if !ok {
@@ -127,13 +165,27 @@ func (s *Server) handleRename(msg *jsonRPCMessage) {
 		return
 	}
 	p := s.positions()
-	req, ok := s.phpRequest(params.TextDocument.URI, p.posIn(params.TextDocument.URI, params.Position))
-	if !ok {
-		s.sendResponse(msg.ID, nil)
-		return
+	uri := params.TextDocument.URI
+	pos := p.posIn(uri, params.Position)
+	member, req, inView := s.livewireMember(uri, pos)
+	if !inView {
+		if req, ok = s.phpRequest(uri, pos); !ok {
+			s.sendResponse(msg.ID, nil)
+			return
+		}
 	}
 	s.answerInBackground(msg, req, func(ctx context.Context) any {
-		return p.workspaceEditOut(req.workspaceEdit(s.analyzer.Rename(ctx, req.uri, req.source, req.pos, params.NewName, s.openDocumentReader())))
+		var edit *protocol.WorkspaceEdit
+		var err error
+		if inView {
+			edit, err = req.folder.session.Analyzer().RenameMember(ctx, member, params.NewName, s.openDocumentReader())
+		} else {
+			edit, err = req.folder.session.Analyzer().Rename(ctx, req.uri, req.source, req.pos, params.NewName, s.openDocumentReader())
+		}
+		if err != nil {
+			return &rpcError{Code: codeRequestFailed, Message: err.Error()}
+		}
+		return p.workspaceEditOut(req.workspaceEdit(edit))
 	})
 }
 
@@ -148,10 +200,10 @@ func (s *Server) handleCodeAction(msg *jsonRPCMessage) {
 	params.Range = p.rangeIn(uri, params.Range)
 	params.Context.Diagnostics = p.diagnosticsIn(uri, params.Context.Diagnostics)
 	if indexing.IsBlade(uri) {
-		s.sendResponse(msg.ID, p.codeActionsOut(uri, analyzer.BladeIgnoreDiagnosticActions(uri, source, params, s.bladeCustom())))
+		s.sendResponse(msg.ID, p.codeActionsOut(uri, analyzer.BladeIgnoreDiagnosticActions(uri, source, params, s.folderFor(uri).session.BladeProviders().Custom())))
 		return
 	}
-	s.sendResponse(msg.ID, p.codeActionsOut(uri, s.analyzer.GetCodeActions(uri, source, params)))
+	s.sendResponse(msg.ID, p.codeActionsOut(uri, s.folderFor(uri).session.Analyzer().GetCodeActions(uri, source, params)))
 }
 
 func (s *Server) handleInlayHint(msg *jsonRPCMessage) {
@@ -161,7 +213,7 @@ func (s *Server) handleInlayHint(msg *jsonRPCMessage) {
 	}
 	uri := params.TextDocument.URI
 	req := s.phpDocument(uri)
-	hints := s.positionsOf(uri, s.getDocument(uri)).inlayHintsOut(uri, req.inlayHints(s.inlayHint.GetInlayHints(req.uri, req.source, &s.config().InlayHints)))
+	hints := s.positionsOf(uri, s.getDocument(uri)).inlayHintsOut(uri, req.inlayHints(req.folder.session.InlayHints().GetInlayHints(req.uri, req.source, &req.folder.config().InlayHints)))
 	// Filter to the requested line range.
 	filtered := hints[:0]
 	for _, h := range hints {

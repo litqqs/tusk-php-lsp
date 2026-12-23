@@ -1,6 +1,7 @@
 package blade
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -61,6 +62,23 @@ func TestParse(t *testing.T) {
 	}
 }
 
+// A component's tag that is still being typed doesn't take in the next one,
+// nor is each read to the end of the view.
+func TestParseOfTagsNeverClosed(t *testing.T) {
+	src := `<x-card <livewire:counter :count="$a" <x-badge :$b >{{ $c }}`
+	var got []string
+	for _, n := range Parse(src) {
+		got = append(got, src[n.Span.Start:n.Span.End])
+	}
+	want := []string{"<x-card", "<livewire:counter", `:count="$a"`, "<x-badge", ":$b", "{{ $c }}"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if n := tagClose(src, len("<x-card"), len(src)); src[n:n+1] != "<" {
+		t.Errorf("the first tag ends at %d", n)
+	}
+}
+
 func TestCompileIsValidPHP(t *testing.T) {
 	src := `@extends('layouts.app')
 @use('App\Models\User')
@@ -103,6 +121,16 @@ func TestCompileIsValidPHP(t *testing.T) {
 	}
 	if !strings.Contains(doc.PHP, "use App\\Models\\User;") {
 		t.Errorf("@use not imported:\n%s", doc.PHP)
+	}
+}
+
+func TestUseMapsItsClassToTheTemplate(t *testing.T) {
+	for _, src := range []string{`@use('App\Models\User')`, `@use( "\App\Models\User", 'Member' )`} {
+		doc := Compile(src)
+		php := strings.Index(doc.PHP, `App\Models\User`)
+		if off, ok := doc.TemplateOffset(php); !ok || !strings.HasPrefix(src[off:], `App\Models\User`) {
+			t.Errorf("%s: class maps to %d (%v) in\n%s", src, off, ok, doc.PHP)
+		}
 	}
 }
 

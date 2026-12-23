@@ -6,6 +6,7 @@ package config
 // mean "not set", so a setting the client leaves out keeps the file's value.
 type ClientOptions struct {
 	PHPVersion                string                      `json:"phpVersion,omitempty"`
+	PHPBinary                 string                      `json:"phpBinary,omitempty"`
 	Extensions                []string                    `json:"extensions,omitempty"`
 	Framework                 string                      `json:"framework,omitempty"`
 	DiagnosticsEnabled        *bool                       `json:"diagnosticsEnabled,omitempty"`
@@ -23,6 +24,7 @@ type ClientOptions struct {
 	MaxIndexFiles             *int                        `json:"maxIndexFiles,omitempty"`
 	ExcludePaths              []string                    `json:"excludePaths,omitempty"`
 	InlayHints                *InlayHintsClientOptions    `json:"inlayHints,omitempty"`
+	CodeLens                  *CodeLensClientOptions      `json:"codeLens,omitempty"`
 	AutoImport                *AutoImportClientOptions    `json:"autoImport,omitempty"`
 	PHPManualLocale           string                      `json:"phpManualLocale,omitempty"`
 	PHPManualOpenOnDefinition *bool                       `json:"phpManualOpenOnDefinition,omitempty"`
@@ -57,6 +59,12 @@ type ComposerHoverClientOptions struct {
 // default.
 type IntrospectionClientOptions struct {
 	Verbosity *string `json:"verbosity,omitempty"`
+}
+
+// CodeLensClientOptions carries the client's code lens setting; a pointer, so
+// unset is distinguishable from false.
+type CodeLensClientOptions struct {
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // AutoImportClientOptions carries the client's auto-import settings.

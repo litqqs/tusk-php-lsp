@@ -26,6 +26,11 @@ need to know every class in the project (`unknown-class`, `unknown-function`,
 `unknown-member`, `invalid-override`), so you don't see warnings that would
 disappear a moment later.
 
+An edit that changes what a file declares, such as a method's parameters, also
+checks the other open files again. Editors that ask for diagnostics themselves
+(LSP 3.17 pull diagnostics) get the same findings at the same moments as the
+others, which the server sends them to.
+
 Every check, with its code, its default severity and an example of what it
 reports, is in [Checks](checks.md).
 
@@ -41,7 +46,7 @@ It runs from the project root, so PHPStan uses its own result cache and your
 configuration. It never runs while you type.
 
 - **Which PHPStan:** `vendor/bin/phpstan` in the project, otherwise `phpstan`
-  on your `PATH`. Set `phpstanPath` to use another one.
+  on your `PATH`. Set `phpstanPath` in your editor's settings to use another one.
 - **Which configuration:** the first of `phpstan.neon`, `phpstan.neon.dist` and
   `phpstan.dist.neon` in the project root. Set `phpstanConfig` to use another file.
 - **Level:** your configuration decides. `phpstanLevel` overrides it.
@@ -59,8 +64,18 @@ turn on format on save) to apply Pint's changes, as described in
 templates are skipped.
 
 It uses `vendor/bin/pint`, otherwise `pint` on your `PATH`, and Pint's own
-`pint.json`. `pintPath` and `pintConfig` point it elsewhere. A run is stopped
+`pint.json`. `pintPath`, in your editor's settings, and `pintConfig` point it elsewhere. A run is stopped
 after 30 seconds (`pintTimeoutMs`), or when you save the file again before it ends.
+
+## When PHPStan or Pint shows nothing
+
+The server log says why: the tool wasn't found, failed, ran out of time or
+answered with output Tusk can't read.
+
+Some tools answer in another format when an AI agent runs them: Pint does, and
+so does PHPStan in a project with `laravel/pao`. Tusk runs both without the
+environment variables that announce an agent, and with `PAO_DISABLE=1`, so their
+findings are the same when an agent such as Claude Code starts the server.
 
 ## Turning diagnostics off
 
@@ -186,6 +201,9 @@ step overrides the one before it:
    `lsp.tusk-php.initialization_options`.
 
 So a setting in your editor wins over the same setting in `.tusk-php.json`.
+`phpBinary`, `phpstanPath` and `pintPath` name programs the server runs, so they
+are read from your editor's settings only: in `.tusk-php.json` they are ignored,
+with a warning, and opening a project never runs a program that file chose.
 Use `.tusk-php.json` for what the whole team should share, and your editor for
 your own preferences.
 

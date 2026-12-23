@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
 	"github.com/Tusk-PHP/lsp/internal/scope"
 	sourcectx "github.com/Tusk-PHP/lsp/internal/source"
@@ -13,6 +14,13 @@ import (
 )
 
 func (a *Analyzer) GetDocumentHighlights(uri, source string, pos protocol.Position) []protocol.DocumentHighlight {
+	return a.DocumentHighlights(uri, source, pos, nil)
+}
+
+// DocumentHighlights is GetDocumentHighlights with a reader of open
+// documents: a member of the class a view declares is highlighted in the
+// class and in the markup, whichever the request was made on.
+func (a *Analyzer) DocumentHighlights(uri, source string, pos protocol.Position, readDocument func(string) string) []protocol.DocumentHighlight {
 	r := a.engine.ResolverFor(uri, source)
 	doc := sourcectx.IndexedDocument(a.index, uri, source)
 	ctx := doc.NameAt(pos)
@@ -28,9 +36,26 @@ func (a *Analyzer) GetDocumentHighlights(uri, source string, pos protocol.Positi
 	if target == nil {
 		return nil
 	}
+	if a.livewireViews.IsMember(target) && a.templateRequest(uri, source, readDocument).uri == "" {
+		text := source
+		if indexing.IsBlade(uri) {
+			text = a.textOf(uri, readDocument) // source is only its class
+		}
+		return a.memberHighlights(r, target, uri, text, pos)
+	}
 	ref := a.referenceTargetOf(target)
 	decls := ref.declarationsIn(uri)
-	ranges := a.occurrencesInDocument(r, ref, doc, source)
+	var ranges []protocol.Range
+	if a.declaresClass(uri) {
+		req := a.templateRequest(uri, source, readDocument)
+		ranges = a.occurrencesInClassView(r, ref, req, uri, a.textOf(uri, readDocument))
+		decls = nil
+		for _, loc := range req.inSource(locationsIn(uri, ref.declarationsIn(uri))) {
+			decls = append(decls, loc.Range)
+		}
+	} else {
+		ranges = a.occurrencesInDocument(r, ref, doc, source)
+	}
 	highlights := make([]protocol.DocumentHighlight, 0, len(ranges))
 	for _, rng := range ranges {
 		highlights = append(highlights, protocol.DocumentHighlight{Range: rng, Kind: highlightKind(rng, decls, pos)})

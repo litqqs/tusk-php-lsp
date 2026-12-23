@@ -12,7 +12,9 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/coverage"
 	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
+	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
@@ -36,7 +38,10 @@ type Provider struct {
 	validation    *frameworklaravel.ValidationRules
 	// shopwareConfig is nil unless the framework is Shopware.
 	shopwareConfig *frameworkshopware.ConfigKeys
+	livewireViews  *livewire.Views
 	drupalHooks    *frameworkdrupal.Hooks
+	drupalPlugins  *frameworkdrupal.Plugins
+	twigTypes      *frameworksymfony.TwigTypes
 }
 
 func NewProvider(index *symbols.Index, ca *container.ContainerAnalyzer, framework string) *Provider {
@@ -98,6 +103,9 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	if h := p.envKeyHover(ctx, pos); h != nil {
 		return h
 	}
+	if h := p.livewireNameHover(ctx); h != nil {
+		return h
+	}
 	r := p.engine.ResolverFor(uri, source)
 	lines := r.Lines(source)
 	line := ctx.Line
@@ -119,6 +127,9 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	}
 
 	if h := p.drupalHookNameHover(r, ctx); h != nil {
+		return h
+	}
+	if h := p.drupalPluginHover(r, ctx); h != nil {
 		return h
 	}
 

@@ -88,7 +88,7 @@ menu (`editor: toggle code actions`). `Restart Server` maps to Zed's built-in
 require('lspconfig.configs').php_lsp = {
   default_config = {
     cmd = { 'tusk-php', '--transport', 'stdio' },
-    filetypes = { 'php' },
+    filetypes = { 'php', 'twig' },
     root_dir = require('lspconfig.util').root_pattern('composer.json', '.git'),
   }
 }
@@ -102,6 +102,20 @@ Any LSP client works. The server uses **stdio** with JSON-RPC 2.0:
 ```bash
 tusk-php --transport stdio
 ```
+
+In a Symfony project, start it for Twig templates (`.twig`, language id `twig`) too: they get
+completion, hover and go to definition for the variables your PHP passes them.
+
+## Several folders in one window
+
+Open several folders in one window (a VS Code multi-root workspace, or any client that sends `workspaceFolders`) and each is a project of its own, with its own Composer autoloading, PHP version, framework and `.tusk-php.json`. Settings from the editor apply to all of them. Folders you add or remove while the editor runs are indexed or dropped without a restart.
+
+- A file is answered from the folder it is in. When one folder is inside another, such as a package of a monorepo, the innermost answers.
+- Workspace symbol search and the coverage view cover every folder.
+- **Go to definition, find references, code lens counts and renames, of a file too, stay inside that folder.** With a monorepo and one of its packages both open, renaming a class from a file of the package changes the package only and misses the uses elsewhere in the monorepo. To rename across the monorepo, rename from a file outside the package, or open only the monorepo's root.
+- Folders are indexed one after the other, starting with one that has a file open where possible. Each keeps its own index, so memory grows with every folder: count on about 80 MB for a second Laravel app.
+
+`tusk-php mcp` and `tusk-php check` still work on one project at a time.
 
 ## Installing the binary
 

@@ -118,6 +118,42 @@ type Diagnostic struct {
 	Tags     []DiagnosticTag    `json:"tags,omitempty"`
 }
 
+// DiagnosticOptions are the server's textDocument/diagnostic options.
+type DiagnosticOptions struct {
+	InterFileDependencies bool `json:"interFileDependencies"`
+	WorkspaceDiagnostics  bool `json:"workspaceDiagnostics"`
+}
+
+// DocumentDiagnosticParams are the params of textDocument/diagnostic.
+type DocumentDiagnosticParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	// PreviousResultID is the ResultID of the client's last report for the
+	// document, if it has one.
+	PreviousResultID string `json:"previousResultId"`
+}
+
+// FullDocumentDiagnosticReport answers textDocument/diagnostic with all of a
+// document's diagnostics. Items is never null.
+type FullDocumentDiagnosticReport struct {
+	Kind     DocumentDiagnosticReportKind `json:"kind"`
+	ResultID string                       `json:"resultId,omitempty"`
+	Items    []Diagnostic                 `json:"items"`
+}
+
+// UnchangedDocumentDiagnosticReport answers textDocument/diagnostic when the
+// report the client has, ResultID, still holds.
+type UnchangedDocumentDiagnosticReport struct {
+	Kind     DocumentDiagnosticReportKind `json:"kind"`
+	ResultID string                       `json:"resultId"`
+}
+
+type DocumentDiagnosticReportKind string
+
+const (
+	DocumentDiagnosticReportFull      DocumentDiagnosticReportKind = "full"
+	DocumentDiagnosticReportUnchanged DocumentDiagnosticReportKind = "unchanged"
+)
+
 // CompletionItem represents a completion suggestion.
 type CompletionItem struct {
 	Label               string             `json:"label"`
@@ -139,6 +175,8 @@ type CompletionItem struct {
 // details can be filled in when the client asks to resolve it.
 type CompletionItemData struct {
 	Symbol string `json:"symbol"`
+	// Folder tells which of several workspace folders the item came from.
+	Folder int `json:"folder,omitempty"`
 }
 
 // Hover represents the result of a hover request.
@@ -258,10 +296,13 @@ type DidSaveTextDocumentParams struct {
 
 // InitializeParams for the initialize request.
 type InitializeParams struct {
-	ProcessID    *int   `json:"processId"`
-	RootURI      string `json:"rootUri"`
-	RootPath     string `json:"rootPath"`
-	Capabilities struct {
+	ProcessID *int   `json:"processId"`
+	RootURI   string `json:"rootUri"`
+	RootPath  string `json:"rootPath"`
+	// WorkspaceFolders are the folders open in the client, which replace
+	// RootURI and RootPath when there are any.
+	WorkspaceFolders []WorkspaceFolder `json:"workspaceFolders"`
+	Capabilities     struct {
 		TextDocument struct {
 			Completion struct {
 				CompletionItem struct {
@@ -276,6 +317,8 @@ type InitializeParams struct {
 			Formatting struct {
 				DynamicRegistration bool `json:"dynamicRegistration"`
 			} `json:"formatting"`
+			// Diagnostic is there when the client pulls diagnostics.
+			Diagnostic *struct{} `json:"diagnostic"`
 		} `json:"textDocument"`
 		General struct {
 			PositionEncodings []string `json:"positionEncodings"`
@@ -287,14 +330,32 @@ type InitializeParams struct {
 			WorkDoneProgress bool `json:"workDoneProgress"`
 		} `json:"window"`
 		Workspace struct {
+			ApplyEdit             bool `json:"applyEdit"`
 			DidChangeWatchedFiles struct {
 				DynamicRegistration bool `json:"dynamicRegistration"`
 			} `json:"didChangeWatchedFiles"`
 			SemanticTokens struct {
 				RefreshSupport bool `json:"refreshSupport"`
 			} `json:"semanticTokens"`
+			CodeLens struct {
+				RefreshSupport bool `json:"refreshSupport"`
+			} `json:"codeLens"`
+			Diagnostics struct {
+				RefreshSupport bool `json:"refreshSupport"`
+			} `json:"diagnostics"`
 		} `json:"workspace"`
 	} `json:"capabilities"`
+}
+
+type WorkspaceFolder struct {
+	URI string `json:"uri"`
+}
+
+type DidChangeWorkspaceFoldersParams struct {
+	Event struct {
+		Added   []WorkspaceFolder `json:"added"`
+		Removed []WorkspaceFolder `json:"removed"`
+	} `json:"event"`
 }
 
 type RegistrationParams struct {
@@ -322,6 +383,28 @@ type Unregistration struct {
 // document selector.
 type TextDocumentRegistrationOptions struct {
 	DocumentSelector any `json:"documentSelector"`
+}
+
+// FileCreate is a file or folder the editor created.
+type FileCreate struct {
+	URI string `json:"uri"`
+}
+
+// CreateFilesParams are the params of workspace/didCreateFiles.
+type CreateFilesParams struct {
+	Files []FileCreate `json:"files"`
+}
+
+// FileRename is a file or folder the editor renames or moves.
+type FileRename struct {
+	OldURI string `json:"oldUri"`
+	NewURI string `json:"newUri"`
+}
+
+// RenameFilesParams are the params of workspace/willRenameFiles and
+// workspace/didRenameFiles.
+type RenameFilesParams struct {
+	Files []FileRename `json:"files"`
 }
 
 type DidChangeWatchedFilesRegistrationOptions struct {
@@ -541,11 +624,48 @@ type ServerCapabilities struct {
 	InlayHintProvider          *InlayHintOptions         `json:"inlayHintProvider,omitempty"`
 	SelectionRangeProvider     bool                      `json:"selectionRangeProvider,omitempty"`
 	SemanticTokensProvider     *SemanticTokensOptions    `json:"semanticTokensProvider,omitempty"`
+	Workspace                  *WorkspaceCapabilities    `json:"workspace,omitempty"`
 	Experimental               *ExperimentalCapabilities `json:"experimental,omitempty"`
 	CallHierarchyProvider      bool                      `json:"callHierarchyProvider"`
+	CodeLensProvider           *CodeLensOptions          `json:"codeLensProvider,omitempty"`
+	// DiagnosticProvider is advertised only to clients that pull diagnostics
+	// and take workspace/diagnostic/refresh; the others are pushed them.
+	DiagnosticProvider *DiagnosticOptions `json:"diagnosticProvider,omitempty"`
 	// DocumentFormattingProvider is advertised only when the project has
 	// Laravel Pint and pintEnabled is on.
 	DocumentFormattingProvider bool `json:"documentFormattingProvider,omitempty"`
+}
+
+type WorkspaceCapabilities struct {
+	WorkspaceFolders *WorkspaceFoldersOptions `json:"workspaceFolders,omitempty"`
+	FileOperations   *FileOperationOptions    `json:"fileOperations,omitempty"`
+}
+
+type WorkspaceFoldersOptions struct {
+	Supported           bool `json:"supported"`
+	ChangeNotifications bool `json:"changeNotifications"`
+}
+
+// FileOperationOptions are the file operations the client tells the server
+// about, each for the files its filters match.
+type FileOperationOptions struct {
+	DidCreate  *FileOperationRegistrationOptions `json:"didCreate,omitempty"`
+	WillRename *FileOperationRegistrationOptions `json:"willRename,omitempty"`
+	DidRename  *FileOperationRegistrationOptions `json:"didRename,omitempty"`
+}
+
+type FileOperationRegistrationOptions struct {
+	Filters []FileOperationFilter `json:"filters"`
+}
+
+type FileOperationFilter struct {
+	Pattern FileOperationPattern `json:"pattern"`
+}
+
+// FileOperationPattern is a glob and what it matches: "file" or "folder".
+type FileOperationPattern struct {
+	Glob    string `json:"glob"`
+	Matches string `json:"matches,omitempty"`
 }
 
 // ExperimentalCapabilities advertises the server's requests outside the LSP spec.
@@ -635,6 +755,20 @@ type SignatureInformation struct {
 type ParameterInformation struct {
 	Label         string `json:"label"`
 	Documentation string `json:"documentation,omitempty"`
+}
+
+// ReferenceParams for textDocument/references.
+type ReferenceParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Position     Position               `json:"position"`
+	// Context is nil when a client leaves it out, though the protocol
+	// requires it.
+	Context *ReferenceContext `json:"context"`
+}
+
+// ReferenceContext says which references a client wants.
+type ReferenceContext struct {
+	IncludeDeclaration bool `json:"includeDeclaration"`
 }
 
 // --- Rename types ---
@@ -811,6 +945,11 @@ var Commands = []CommandName{
 	CommandDebugDocument,
 }
 
+// ClientCommandShowReferences is the editor's own command for showing a list
+// of locations, with a URI, a position in it and the locations as arguments.
+// The client runs it, so it isn't one of Commands.
+const ClientCommandShowReferences = "editor.action.showReferences"
+
 // CodeActionOptions for code action support.
 type CodeActionOptions struct {
 	CodeActionKinds []CodeActionKind `json:"codeActionKinds,omitempty"`
@@ -921,6 +1060,30 @@ type CallHierarchyIncomingCall struct {
 type CallHierarchyOutgoingCall struct {
 	To         CallHierarchyItem `json:"to"`
 	FromRanges []Range           `json:"fromRanges"`
+}
+
+type CodeLensOptions struct {
+	ResolveProvider bool `json:"resolveProvider"`
+}
+
+type CodeLensParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+}
+
+// CodeLens is a line of text above Range. It has no Command until
+// codeLens/resolve works it out from Data.
+type CodeLens struct {
+	Range   Range        `json:"range"`
+	Command *Command     `json:"command,omitempty"`
+	Data    CodeLensData `json:"data"`
+}
+
+// CodeLensData names what a lens counts: the references to the declaration
+// FQN of the document URI, or its implementations.
+type CodeLensData struct {
+	URI             string `json:"uri"`
+	FQN             string `json:"fqn"`
+	Implementations bool   `json:"implementations,omitempty"`
 }
 
 type DocumentLinkOptions struct {

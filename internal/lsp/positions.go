@@ -32,7 +32,7 @@ func (s *Server) positionText(uri string) (string, bool) {
 	if source, open := s.docs.Text(uri); open {
 		return source, true
 	}
-	if source := s.index.GetFileSource(uri); source != "" {
+	if source := s.folderFor(uri).index().GetFileSource(uri); source != "" {
 		return source, true
 	}
 	content, err := symbols.ReadURIText(uri)
@@ -300,6 +300,11 @@ func (p *positions) selectionRangeOut(uri string, r protocol.SelectionRange) pro
 
 func (p *positions) documentLinksOut(uri string, links []protocol.DocumentLink) []protocol.DocumentLink {
 	out, _ := convertEach(links, func(l *protocol.DocumentLink) bool { return p.convertRange(uri, &l.Range) })
+	return out
+}
+
+func (p *positions) codeLensesOut(uri string, lenses []protocol.CodeLens) []protocol.CodeLens {
+	out, _ := convertEach(lenses, func(l *protocol.CodeLens) bool { return p.convertRange(uri, &l.Range) })
 	return out
 }
 

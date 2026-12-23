@@ -126,6 +126,9 @@ func (h *lspHarness) readResponse(id int) map[string]interface{} {
 	for {
 		select {
 		case msg := <-h.responses:
+			if _, request := msg["method"]; request {
+				continue // the server's own request, whose id may be the same
+			}
 			if respID, ok := msg["id"]; ok {
 				var respIDInt int
 				switch v := respID.(type) {
@@ -161,6 +164,24 @@ func (h *lspHarness) readNotification(method string, timeout time.Duration) map[
 	}
 }
 
+// readServerRequest waits for the server's next request named method, past
+// any other request or response.
+func (h *lspHarness) readServerRequest(method string) map[string]interface{} {
+	h.t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-h.responses:
+			if msg["method"] == method {
+				return msg
+			}
+		case <-deadline:
+			h.t.Fatalf("timeout waiting for the server's %s", method)
+			return nil
+		}
+	}
+}
+
 // serverTimeout bounds every wait on the server's own signals: generous, as a
 // loaded machine is slow, but a server that hangs still fails the test.
 const serverTimeout = 2 * time.Minute
@@ -171,7 +192,7 @@ func (h *lspHarness) initialize(root string) {
 	h.notify("initialized", map[string]interface{}{})
 }
 
-// await waits until the server closes ready, such as server.indexed.
+// await waits until the server closes ready, such as server.mainFolder().indexed.
 func (h *lspHarness) await(what string, ready <-chan struct{}) {
 	h.t.Helper()
 	select {
@@ -215,6 +236,7 @@ func anyDiagnostics([]map[string]interface{}) bool { return true }
 
 func (h *lspHarness) close() {
 	h.in.Close()
+	h.out.Close()
 }
 
 func TestServerInitialize(t *testing.T) {
@@ -316,8 +338,7 @@ func TestServerHoverIntegration(t *testing.T) {
 
 	h.notify("initialized", map[string]interface{}{})
 
-	// Wait for async indexing to complete
-	time.Sleep(2 * time.Second)
+	h.await("indexing", h.server.mainFolder().indexed)
 
 	// Open the Service.php file
 	source, err := os.ReadFile(filepath.Join(root, "src", "Service.php"))

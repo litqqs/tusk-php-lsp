@@ -18,6 +18,9 @@ func TestCheckStructure(t *testing.T) {
 		{"block section closed by show", "@section('sidebar') x @show", nil},
 		{"inline push and slot", "@push('scripts', '<script></script>') @slot('title', 'Hi')", nil},
 		{"slot block with attributes", "@slot('title', null, ['class' => 'a']) x @endslot", nil},
+		{"Livewire's islands", "@island(name: 'a', lazy: true) @placeholder x @endplaceholder @island y @endisland @endisland", nil},
+		{"unclosed island", "@island('a') x", []string{"`@island` is never closed with `@endisland`"}},
+		{"stray endplaceholder", "x @endplaceholder", []string{"`@endplaceholder` has no opening directive to close"}},
 		{"unclosed if", "@if($a) x", []string{"`@if` is never closed with `@endif`"}},
 		{"stray end", "x @endforeach", []string{"`@endforeach` has no opening directive to close"}},
 		{"mismatched", "@foreach($xs as $x) @if($x) @endforeach", []string{"`@if` is not closed: `@endforeach` closes an outer block first"}},
@@ -71,6 +74,23 @@ func TestRefs(t *testing.T) {
 	want := "extends:layouts.app section:title include:partials.nav includeWhen:partials.flash includeIf:maybe? push:scripts stack:styles! each:items.row each:raw|<p>none</p>"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("got  %s\nwant %s", strings.Join(got, " "), want)
+	}
+}
+
+// `@livewire` names a component, which Blade itself says nothing about.
+func TestLivewireRefs(t *testing.T) {
+	const src = `@livewire('counter', ['count' => 1]) @livewire($name) @livewire("a.$b")`
+	refs := Refs(src, Parse(src))
+	if len(refs) != 1 || refs[0].Kind != RefLivewire || refs[0].Name != "counter" || src[refs[0].Span.Start:refs[0].Span.End] != "counter" {
+		t.Errorf("refs: %+v", refs)
+	}
+	const typing = `@livewire('cou`
+	if ref, ok := PartialRefAt(typing, len(typing)); !ok || ref.Kind != RefLivewire || ref.Name != "cou" {
+		t.Errorf("being typed: %+v %v", ref, ok)
+	}
+	f := &Features{Views: fakeViews{}}
+	if got := f.Diagnose(src); len(got) != 0 {
+		t.Errorf("reported as a view: %+v", got)
 	}
 }
 
@@ -262,6 +282,22 @@ func TestEveryDirectiveIsDocumented(t *testing.T) {
 				continue
 			}
 			t.Errorf("@%s has no documentation", name)
+		}
+	}
+}
+
+// Each directive Livewire has is documented, and closed by completion.
+func TestLivewireDirectivesAreDocumented(t *testing.T) {
+	for name, closer := range map[string]string{
+		"script": "endscript", "assets": "endassets", "teleport": "endteleport", "persist": "endpersist",
+		"island": "endisland", "placeholder": "endplaceholder", "entangle": "", "this": "",
+	} {
+		info, ok := LookupDirectiveInfo(name)
+		if !ok || info.Doc == "" || info.Closer != closer || !isDirective(name) {
+			t.Errorf("@%s: %+v", name, info)
+		}
+		if end, ok := LookupDirectiveInfo(closer); closer != "" && (!ok || end.Doc == "" || !isDirective(closer)) {
+			t.Errorf("@%s: %+v", closer, end)
 		}
 	}
 }

@@ -209,14 +209,26 @@ func ScanSchema(rootPath, framework string, cfg *config.Config, logger *log.Logg
 }
 
 func resolveDatabaseConfig(rootPath, framework string) *config.DatabaseConfig {
+	var cfg *config.DatabaseConfig
 	switch config.FeatureFramework(framework) {
 	case "laravel":
-		return config.ParseLaravelDatabaseConfig(rootPath)
+		cfg = config.ParseLaravelDatabaseConfig(rootPath)
 	case "symfony":
-		return config.ParseSymfonyDatabaseConfig(rootPath)
-	default:
+		cfg = config.ParseSymfonyDatabaseConfig(rootPath)
+	}
+	if cfg != nil && cfg.Driver == "sqlite" && !isLocalSQLiteFile(cfg.Database, rootPath) {
 		return nil
 	}
+	return cfg
+}
+
+// isLocalSQLiteFile reports whether database names a file of this machine and
+// nothing else. The driver takes more than a path: it runs what follows a `?`
+// as settings, and SQLite reads one that starts with `file:` as a URI, whose
+// escapes and host can hide another machine's.
+func isLocalSQLiteFile(database, rootPath string) bool {
+	isURI := len(database) >= 5 && strings.EqualFold(database[:5], "file:") // not a PHP name
+	return !isURI && !strings.ContainsAny(database, "?\x00") && !symbols.OnOtherMachine(database, rootPath)
 }
 
 func (s *Schema) Table(name string) *SchemaTable {
@@ -263,11 +275,7 @@ func injectLaravelSchemaProperties(index *symbols.Index, schema *Schema) {
 func injectSymfonySchemaProperties(index *symbols.Index, schema *Schema, rootPath string) {
 	uris := index.GetAllFileURIs()
 	for _, uri := range uris {
-		content, err := symbols.ReadURIText(uri)
-		if err != nil {
-			continue
-		}
-		injectDoctrineSchemaSource(index, schema, uri, content)
+		injectDoctrineSchemaSource(index, schema, uri, index.GetFileSource(uri))
 	}
 }
 
@@ -299,12 +307,19 @@ func injectColumnsAsProperties(index *symbols.Index, classSym *symbols.Symbol, c
 // columnMember returns the virtual property for the column name, to add to
 // class with AddVirtualMembers, or nil when class already has that property.
 // A property an attribute cast gave it keeps the cast's type, made nullable
-// when the column is: Eloquent casts null to null.
+// when the column is: Eloquent casts null to null. An accessor's property is
+// replaced by one that says it is over a column.
 func columnMember(index *symbols.Index, class *symbols.Symbol, name, phpType string, nullable bool, doc string) *symbols.Symbol {
 	fqn := class.FQN + "::$" + name
 	if existing := index.Lookup(fqn); existing != nil {
 		if nullable && isCastProperty(existing) {
 			index.SetPropertyType(fqn, nullableType(existing.Type))
+		}
+		if frameworklaravel.IsAccessorProperty(existing) && !frameworklaravel.IsColumnProperty(existing) {
+			index.RemoveVirtualMember(fqn)
+			overColumn := *existing
+			overColumn.DocComment += frameworklaravel.AccessorColumnDocSuffix
+			return &overColumn
 		}
 		return nil
 	}

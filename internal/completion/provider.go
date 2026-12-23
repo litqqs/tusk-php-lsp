@@ -9,6 +9,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/container"
 	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/models"
@@ -34,10 +35,14 @@ type Provider struct {
 	symfonyTranslations *frameworksymfony.TranslationResolver
 	symfonyCommands     *frameworksymfony.CommandIndex
 	symfonyTemplates    *frameworksymfony.Templates
+	twigTypes           *frameworksymfony.TwigTypes
+	livewireViews       *livewire.Views
 	symfonyForms        *frameworksymfony.FormTypes
 	symfonyBundles      *frameworksymfony.BundleCatalog
 	shopwareConfig      *frameworkshopware.ConfigKeys
 	drupalHooks         *frameworkdrupal.Hooks
+	drupalPlugins       *frameworkdrupal.Plugins
+	drupalRoutes        *frameworkdrupal.Routes
 	validation          *frameworklaravel.ValidationRules
 	// lazyDocumentation and lazyDetail leave those properties of member
 	// items to completionItem/resolve, for clients that ask for them later.
@@ -174,6 +179,22 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 			return sanitizeCompletions(p.completeLaravelViews(viewCtx))
 		}
 	}
+	if inArg && p.framework == "laravel" && frameworklaravel.IsLivewireNameArg(arg) {
+		return p.completeLivewireNames(arg.Partial, pos)
+	}
+	if inArg && p.framework == "laravel" && livewire.IsEventArg(p.index, arg, func(e ast.Expr) []string { return r.NodeType(file, e).ClassNames() }) {
+		return p.completeLivewireEvents(arg.Partial, pos)
+	}
+	if !inArg && p.framework == "laravel" {
+		if attribute, ok := ctx.AttributeArg(); ok {
+			if livewire.IsListenerArg(attribute, func(name string) string { return r.ResolveClassName(name, file) }) {
+				return p.completeLivewireEvents(attribute.Partial, pos)
+			}
+			if viewCtx, ok := frameworklaravel.LayoutViewArg(attribute, func(name string) string { return r.ResolveClassName(name, file) }); ok && p.views != nil {
+				return sanitizeCompletions(p.completeLaravelViews(viewCtx))
+			}
+		}
+	}
 	if inArg && p.framework == "laravel" && p.envKeys != nil {
 		if envCtx, ok := frameworklaravel.EnvKeyArg(arg, p.index, file); ok {
 			return sanitizeCompletions(p.completeEnvKeys(envCtx, pos))
@@ -186,6 +207,12 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 	}
 	if hook, ok := p.drupalHookArg(r, ctx); ok {
 		return sanitizeCompletions(p.completeDrupalHooks(hook))
+	}
+	if name, ok := p.drupalPlugins.NameAt(r, p.index, ctx.File, ctx.Offset, p.container.ServiceArgument); ok {
+		return sanitizeCompletions(p.completeDrupalPlugins(name, uri, pos))
+	}
+	if name, ok := p.drupalRoutes.NameAt(r, p.index, ctx.File, ctx.Offset); ok {
+		return sanitizeCompletions(p.completeDrupalRoutes(name.Partial, uri, pos))
 	}
 	rk := newNameRanker(file.Namespace, file.Uses)
 
@@ -245,6 +272,11 @@ func (p *Provider) GetCompletions(uri, source string, pos protocol.Position) []p
 		receiverType := func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) }
 		if keyCtx, ok := frameworkshopware.ConfigKeyArg(p.index, arg, receiverType); ok {
 			return sanitizeCompletions(p.completeShopwareConfigKeys(keyCtx, pos))
+		}
+	}
+	if entities := p.container.ShopwareEntities(); inArg && entities != nil {
+		if path, ok := frameworkshopware.FieldPathArg(r, entities, file, arg); ok {
+			return sanitizeCompletions(completeShopwareFields(entities, path, pos))
 		}
 	}
 	if config.FeatureFramework(p.framework) == "symfony" && inArg {

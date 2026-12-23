@@ -16,16 +16,13 @@ import (
 // answered through the view's virtual PHP (see blade.go).
 
 func (s *Server) bladeCompletion(uri string, pos protocol.Position) ([]protocol.CompletionItem, bool) {
-	if s.session == nil {
-		return nil, false
-	}
 	src := s.getDocument(uri)
 	lines := blade.NewLines(src)
 	offset := lines.Offset(pos.Line, pos.Character)
 	if offset < 0 || offset > len(src) {
 		return nil, false
 	}
-	found, ok := s.session.Blade().Complete(uri, src, offset)
+	found, ok := s.folderFor(uri).session.Blade().Complete(uri, src, offset)
 	if !ok {
 		return nil, false
 	}
@@ -60,7 +57,7 @@ func (s *Server) bladeCompletion(uri string, pos protocol.Position) ([]protocol.
 }
 
 func (s *Server) bladeHover(uri string, pos protocol.Position) (*protocol.Hover, bool) {
-	if s.session == nil || !indexing.IsBlade(uri) {
+	if !indexing.IsBlade(uri) {
 		return nil, false
 	}
 	src := s.getDocument(uri)
@@ -69,7 +66,7 @@ func (s *Server) bladeHover(uri string, pos protocol.Position) (*protocol.Hover,
 	if offset < 0 || offset > len(src) {
 		return nil, false
 	}
-	h, ok := s.session.Blade().Hover(src, offset)
+	h, ok := s.folderFor(uri).session.Blade().Hover(src, offset)
 	if !ok {
 		return nil, false
 	}
@@ -78,7 +75,7 @@ func (s *Server) bladeHover(uri string, pos protocol.Position) (*protocol.Hover,
 }
 
 func (s *Server) bladeDefinition(uri string, pos protocol.Position) ([]protocol.Location, bool) {
-	if s.session == nil || !indexing.IsBlade(uri) {
+	if !indexing.IsBlade(uri) {
 		return nil, false
 	}
 	src := s.getDocument(uri)
@@ -87,7 +84,7 @@ func (s *Server) bladeDefinition(uri string, pos protocol.Position) ([]protocol.
 	if offset < 0 || offset > len(src) {
 		return nil, false
 	}
-	found, ok := s.session.Blade().Definition(uri, src, offset)
+	found, ok := s.folderFor(uri).session.Blade().Definition(uri, src, offset)
 	if !ok {
 		return nil, false
 	}
@@ -114,7 +111,8 @@ func sortKey(i int) string {
 }
 
 // affectsComponents reports whether a saved file can change which Blade
-// components exist: a provider, a component class or an anonymous component.
+// components exist, or where Livewire's come from: a provider, Livewire's
+// config, a component class or an anonymous component.
 func affectsComponents(root, uri string) bool {
 	path, err := symbols.URIToPath(uri)
 	if err != nil {
@@ -127,5 +125,5 @@ func affectsComponents(root, uri string) bool {
 	}
 	rel := path[len(root):]
 	return strings.HasPrefix(rel, "app/Providers/") || strings.HasPrefix(rel, "app/View/Components/") ||
-		strings.HasPrefix(rel, "resources/views/components/")
+		strings.HasPrefix(rel, "resources/views/components/") || strings.HasSuffix(rel, "ServiceProvider.php") || rel == "config/livewire.php"
 }

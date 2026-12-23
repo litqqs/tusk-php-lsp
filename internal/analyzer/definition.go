@@ -5,6 +5,7 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/container"
+	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
@@ -120,6 +121,9 @@ func (a *Analyzer) resolveDefinitionSymbol(r *resolve.Resolver, uri, source stri
 	if ctx == nil {
 		return definitionTarget{}
 	}
+	if l, named := a.drupalRouteDefinition(r, ctx); named {
+		return definitionTarget{loc: l}
+	}
 	if l := a.frameworkDefinition(r, ctx); l != nil {
 		return definitionTarget{loc: l}
 	}
@@ -136,6 +140,9 @@ func (a *Analyzer) frameworkDefinition(r *resolve.Resolver, ctx *sourcectx.Curso
 	if l := a.drupalHookDefinition(r, ctx); l != nil {
 		return l
 	}
+	if l := a.drupalPluginDefinition(r, ctx); l != nil {
+		return l
+	}
 	if arg, ok := ctx.CallArg(); ok {
 		if l := a.definitionForCallArg(r, arg, ctx.File); l != nil {
 			return l
@@ -149,6 +156,12 @@ func (a *Analyzer) frameworkDefinition(r *resolve.Resolver, ctx *sourcectx.Curso
 		}
 		if l := a.autowireServiceDefinition(arg); l != nil {
 			return l
+		}
+	} else if ok && a.framework == "laravel" && a.views != nil {
+		if layout, ok := frameworklaravel.LayoutViewArg(arg, func(name string) string { return r.ResolveClassName(name, ctx.File) }); ok {
+			if uri, ok := a.views.ViewURI(layout.Name); ok {
+				return &protocol.Location{URI: uri}
+			}
 		}
 	}
 	if a.container != nil {
@@ -255,14 +268,23 @@ func (a *Analyzer) definitionForCallArg(r *resolve.Resolver, arg ast.CallArg, fi
 		}
 	}
 	if ctx, ok := frameworklaravel.ViewNameArg(arg); ok && a.framework == "laravel" && a.views != nil {
-		if view := a.views.Find(ctx.Name); view != nil {
-			return &protocol.Location{URI: view.URI}
+		if uri, ok := a.views.ViewURI(ctx.Name); ok {
+			return &protocol.Location{URI: uri}
 		}
+	}
+	if a.framework == "laravel" && frameworklaravel.IsLivewireNameArg(arg) {
+		return a.livewireNameDefinition(arg.Text)
 	}
 	if ctx, ok := frameworklaravel.TranslationKeyArg(arg); ok && a.translations != nil {
 		if l := translationLocation(a.translations.Definition(ctx.Key)); l != nil {
 			return l
 		}
+	}
+	if a.framework == "laravel" && a.arrayResolver != nil && frameworklaravel.IsConfigKeyArg(arg) {
+		if def, ok := a.arrayResolver.ConfigDefinition(arg.Text); ok {
+			return &protocol.Location{URI: def.URI, Range: def.Range}
+		}
+		return nil
 	}
 	if a.framework == "laravel" && a.envKeys != nil {
 		if env, ok := frameworklaravel.EnvKeyArg(arg, a.index, file); ok {
@@ -278,6 +300,14 @@ func (a *Analyzer) definitionForCallArg(r *resolve.Resolver, arg ast.CallArg, fi
 		if ctx, ok := frameworkshopware.ConfigKeyArg(a.index, arg, func(e ast.Expr) string { return resolve.PlainTypeName(r.NodeType(file, e)) }); ok {
 			if field := a.shopwareConfig.Find(ctx.Key); field != nil {
 				return &protocol.Location{URI: field.URI, Range: field.Range}
+			}
+			return nil
+		}
+	}
+	if entities := a.container.ShopwareEntities(); entities != nil {
+		if path, ok := frameworkshopware.FieldPathArg(r, entities, file, arg); ok {
+			if uri, at, ok := path.Declaration(); ok {
+				return &protocol.Location{URI: uri, Range: at}
 			}
 			return nil
 		}
@@ -354,8 +384,14 @@ func (a *Analyzer) symfonyTemplateDefinition(r *resolve.Resolver, arg ast.CallAr
 
 // FindYAMLDefinition answers go-to-definition in a YAML document: in a
 // Symfony config file or a Drupal services file, the service it references
-// with `@…`, or the container parameter or env key it references in `%…%`.
+// with `@…`, or the container parameter or env key it references in `%…%`;
+// in a Drupal routing or links file, the route, class or method a value names.
 func (a *Analyzer) FindYAMLDefinition(uri, source string, pos protocol.Position) *protocol.Location {
+	if a.drupalRoutes != nil {
+		if ref, ok := frameworkdrupal.YAMLReferenceAt(uri, source, pos); ok {
+			return a.drupalReferenceDefinition(ref)
+		}
+	}
 	if !container.IsConfigYAML(a.framework, uri) {
 		return nil
 	}

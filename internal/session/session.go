@@ -18,6 +18,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/diagnostics"
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
+	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	"github.com/Tusk-PHP/lsp/internal/hover"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
@@ -87,6 +88,7 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.components = frameworklaravel.NewComponents(ws.RootPath, ws.Index, s.providers, read)
 	s.blade = &blade.Features{Views: ws.Views, Components: s.components, Read: read, Custom: s.providers.Custom}
 	s.diag.Blade = s.blade
+	var livewireViews *livewire.Views
 	if ws.ViewData != nil {
 		s.viewTypes = &frameworklaravel.ViewTypes{
 			Data:     ws.ViewData,
@@ -95,10 +97,45 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 			Resolver: engine.Resolver,
 		}
 		s.diag.ViewTypes = s.viewTypes
+		livewireViews = &livewire.Views{
+			Index:    ws.Index,
+			Resolver: engine.Resolver,
+			Read:     read,
+			Component: func(uri string) (string, bool) {
+				in := s.viewTypes.For(uri)
+				return in.This, in.ThisOnly
+			},
+			Renderers:  s.viewTypes.Components,
+			Given:      s.viewTypes.Given,
+			Custom:     s.providers.Custom,
+			Components: s.components,
+			Sources:    s.providers.Livewire,
+			View: func(class *symbols.Symbol) string {
+				uri, _ := ws.Views.ViewURI(ws.ViewData.ViewOf(class.URI, class.FQN))
+				return uri
+			},
+			Events: ws.LivewireEvents,
+		}
+		s.diag.Livewire = livewireViews
 	}
 
 	s.symfonyTranslations = frameworksymfony.NewTranslationResolver(ws.RootPath)
 	s.symfonyTranslations.SetBundles(ws.SymfonyBundles)
+
+	var twigTypes *frameworksymfony.TwigTypes
+	if ws.TwigData != nil {
+		twigTypes = &frameworksymfony.TwigTypes{
+			Data:      ws.TwigData,
+			Templates: ws.SymfonyTemplates,
+			Index:     ws.Index,
+			ServiceClass: func(id string) string {
+				if binding := ws.Container.ResolveDependency(id); binding != nil {
+					return binding.Concrete
+				}
+				return ""
+			},
+		}
+	}
 
 	s.completion = completion.NewProvider(ws.Index, ws.Container, ws.Framework)
 	s.completion.SetArrayResolver(ws.ArrayKeys)
@@ -112,10 +149,14 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.completion.SetSymfonyTranslationResolver(s.symfonyTranslations)
 	s.completion.SetSymfonyCommands(ws.SymfonyCommands)
 	s.completion.SetSymfonyTemplates(ws.SymfonyTemplates)
+	s.completion.SetTwigTypes(twigTypes)
 	s.completion.SetSymfonyForms(ws.SymfonyForms)
 	s.completion.SetSymfonyBundles(ws.SymfonyBundles)
 	s.completion.SetShopwareConfig(ws.ShopwareConfig)
 	s.completion.SetDrupalHooks(ws.DrupalHooks)
+	s.completion.SetDrupalPlugins(ws.DrupalPlugins)
+	s.completion.SetDrupalRoutes(ws.DrupalRoutes)
+	s.completion.SetLivewireViews(livewireViews)
 	if ws.Authorization != nil {
 		s.diag.Authorization, s.diag.AuthNames = ws.Authorization, s.completion
 	}
@@ -129,6 +170,9 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.hover.SetEnvKeys(ws.EnvKeys)
 	s.hover.SetShopwareConfig(ws.ShopwareConfig)
 	s.hover.SetDrupalHooks(ws.DrupalHooks)
+	s.hover.SetDrupalPlugins(ws.DrupalPlugins)
+	s.hover.SetTwigTypes(twigTypes)
+	s.hover.SetLivewireViews(livewireViews)
 
 	validationRules := frameworklaravel.NewValidationRules(ws.Index, ws.ValidationExtensions, ws.ValidationHelpers, read)
 	s.completion.SetValidationRules(validationRules)
@@ -144,15 +188,23 @@ func New(ws *workspace.Bootstrapped, opts Options) *Session {
 	s.analyzer.SetLaravelAuthorization(ws.Authorization)
 	s.analyzer.SetViewResolver(ws.Views)
 	s.analyzer.SetTranslationResolver(ws.Translations)
+	s.analyzer.SetArrayResolver(ws.ArrayKeys)
 	s.analyzer.SetEnvKeys(ws.EnvKeys)
 	s.analyzer.SetSymfonyTranslationResolver(s.symfonyTranslations)
 	s.analyzer.SetSymfonyCommands(ws.SymfonyCommands)
 	s.analyzer.SetSymfonyTemplates(ws.SymfonyTemplates)
+	s.analyzer.SetTwigTypes(twigTypes)
 	s.analyzer.SetSymfonyForms(ws.SymfonyForms)
 	s.analyzer.SetSymfonyMessageHandlers(ws.SymfonyMessageHandlers)
 	s.analyzer.SetSymfonyBundles(ws.SymfonyBundles)
 	s.analyzer.SetShopwareConfig(ws.ShopwareConfig)
 	s.analyzer.SetDrupalHooks(ws.DrupalHooks)
+	s.analyzer.SetDrupalPlugins(ws.DrupalPlugins)
+	s.analyzer.SetDrupalRoutes(ws.DrupalRoutes)
+	s.analyzer.SetLivewireViews(livewireViews)
+	s.analyzer.SetViewPHP(func(uri, text string) *blade.Document {
+		return blade.CompileWith(text, blade.CompileOptions{Vars: s.viewTypes.For(uri).BladeVars(), Custom: s.providers.Custom()})
+	})
 	s.SetConfig(cfg)
 	return s
 }

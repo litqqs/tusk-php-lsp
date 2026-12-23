@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Tusk-PHP/lsp/internal/symbols"
@@ -301,51 +302,55 @@ func notifyChanges(h *lspHarness, root string, changes map[string]int) {
 
 func TestDeletedDirectoryLeavesTheIndex(t *testing.T) {
 	t.Parallel()
-	h, root := startWatchedProject(t, map[string]string{
-		"composer.json":               `{"require": {"php": "^8.1"}}`,
-		"app/Billing/Invoice.php":     "<?php\nnamespace App\\Billing;\nclass Invoice {}\n",
-		"app/Billing/Tax/Rate.php":    "<?php\nnamespace App\\Billing\\Tax;\nclass Rate {}\n",
-		"app/BillingKept/Receipt.php": "<?php\nnamespace App\\BillingKept;\nclass Receipt {}\n",
-	}, watchingClient(), nil)
-	waitForSymbols(t, h, "Rate", func(names []string) bool { return slices.Contains(names, "Rate") })
+	synctest.Test(t, func(t *testing.T) {
+		h, root := startWatchedProject(t, map[string]string{
+			"composer.json":               `{"require": {"php": "^8.1"}}`,
+			"app/Billing/Invoice.php":     "<?php\nnamespace App\\Billing;\nclass Invoice {}\n",
+			"app/Billing/Tax/Rate.php":    "<?php\nnamespace App\\Billing\\Tax;\nclass Rate {}\n",
+			"app/BillingKept/Receipt.php": "<?php\nnamespace App\\BillingKept;\nclass Receipt {}\n",
+		}, watchingClient(), nil)
+		waitForSymbols(t, h, "Rate", func(names []string) bool { return slices.Contains(names, "Rate") })
 
-	if err := os.RemoveAll(filepath.Join(root, "app/Billing")); err != nil {
-		t.Fatal(err)
-	}
-	notifyChanges(h, root, map[string]int{"app/Billing": 3})
-	waitForSymbols(t, h, "Invoice", func(names []string) bool { return len(names) == 0 })
-	if names := symbolNames(t, h, "Rate"); len(names) != 0 {
-		t.Errorf("classes in a deleted directory's subdirectories leave too: %v", names)
-	}
-	if names := symbolNames(t, h, "Receipt"); !slices.Contains(names, "Receipt") {
-		t.Errorf("a sibling directory sharing the name's prefix stays: %v", names)
-	}
+		if err := os.RemoveAll(filepath.Join(root, "app/Billing")); err != nil {
+			t.Fatal(err)
+		}
+		notifyChanges(h, root, map[string]int{"app/Billing": 3})
+		// The directory's files leave the index one at a time, in no set order.
+		for _, class := range []string{"Invoice", "Rate"} {
+			waitForSymbols(t, h, class, func(names []string) bool { return len(names) == 0 })
+		}
+		if names := symbolNames(t, h, "Receipt"); !slices.Contains(names, "Receipt") {
+			t.Errorf("a sibling directory sharing the name's prefix stays: %v", names)
+		}
+	})
 }
 
 func TestRenamedDirectoryResolvesAtTheNewPlace(t *testing.T) {
 	t.Parallel()
-	h, root := startWatchedProject(t, map[string]string{
-		"composer.json":         `{"require": {"php": "^8.1"}}`,
-		"app/Old/Shipment.php":  "<?php\nnamespace App\\Ship;\nclass Shipment {}\n",
-		"app/Old/Track/Leg.php": "<?php\nnamespace App\\Ship;\nclass Leg {}\n",
-	}, watchingClient(), nil)
-	waitForSymbols(t, h, "Leg", func(names []string) bool { return slices.Contains(names, "Leg") })
+	synctest.Test(t, func(t *testing.T) {
+		h, root := startWatchedProject(t, map[string]string{
+			"composer.json":         `{"require": {"php": "^8.1"}}`,
+			"app/Old/Shipment.php":  "<?php\nnamespace App\\Ship;\nclass Shipment {}\n",
+			"app/Old/Track/Leg.php": "<?php\nnamespace App\\Ship;\nclass Leg {}\n",
+		}, watchingClient(), nil)
+		waitForSymbols(t, h, "Leg", func(names []string) bool { return slices.Contains(names, "Leg") })
 
-	if err := os.Rename(filepath.Join(root, "app/Old"), filepath.Join(root, "app/New")); err != nil {
-		t.Fatal(err)
-	}
-	notifyChanges(h, root, map[string]int{"app/Old": 3, "app/New": 1})
-	want := symbols.PathToURI(filepath.Join(root, "app/New/Track/Leg.php"))
-	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Equal(symbolURIs(t, h, "Leg"), []string{want}) {
-		if time.Now().After(deadline) {
-			t.Fatalf("Leg is declared at the new place only: %v", symbolURIs(t, h, "Leg"))
+		if err := os.Rename(filepath.Join(root, "app/Old"), filepath.Join(root, "app/New")); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := symbolURIs(t, h, "Shipment"); !slices.Equal(got, []string{symbols.PathToURI(filepath.Join(root, "app/New/Shipment.php"))}) {
-		t.Errorf("Shipment is declared at the new place only: %v", got)
-	}
+		notifyChanges(h, root, map[string]int{"app/Old": 3, "app/New": 1})
+		// The directory's files are indexed again one at a time, in no set order.
+		for class, file := range map[string]string{"Leg": "app/New/Track/Leg.php", "Shipment": "app/New/Shipment.php"} {
+			want := []string{symbols.PathToURI(filepath.Join(root, file))}
+			deadline := time.Now().Add(10 * time.Second)
+			for got := symbolURIs(t, h, class); !slices.Equal(got, want); got = symbolURIs(t, h, class) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s is declared at the new place only: %v", class, got)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	})
 }
 
 func waitForShowMessage(t *testing.T, h *lspHarness, prefix string) {
@@ -368,13 +373,13 @@ func waitForShowMessage(t *testing.T, h *lspHarness, prefix string) {
 
 func settleRefreshes(t *testing.T, h *lspHarness, root, class string) {
 	t.Helper()
-	<-h.server.indexed
+	<-h.server.mainFolder().indexed
 	name := "app/" + class + ".php"
 	writeProjectFiles(t, root, map[string]string{name: "<?php\nnamespace App;\nclass " + class + " {}\n"})
 	notifyWatched(h, root, name)
 	waitForSymbols(t, h, class, func(names []string) bool { return slices.Contains(names, class) })
-	h.server.watch.refresh.Lock()
-	h.server.watch.refresh.Unlock()
+	h.server.mainFolder().watch.refresh.Lock()
+	h.server.mainFolder().watch.refresh.Unlock()
 }
 
 func TestClientSettingsMergeOverTheInitializationOptions(t *testing.T) {
@@ -385,13 +390,13 @@ func TestClientSettingsMergeOverTheInitializationOptions(t *testing.T) {
 
 	h.notify("workspace/didChangeConfiguration", map[string]interface{}{"settings": map[string]interface{}{}})
 	symbolNames(t, h, "Anything")
-	if cfg := h.server.loadConfig(); cfg.PHPVersion != "7.4" || !cfg.IsPHPVersionExplicitlySet() {
+	if cfg := h.server.loadConfig(h.server.mainFolder()); cfg.PHPVersion != "7.4" || !cfg.IsPHPVersionExplicitlySet() {
 		t.Errorf("settings with no Tusk PHP keys leave the initialization options in place: PHP %s", cfg.PHPVersion)
 	}
 
 	h.notify("workspace/didChangeConfiguration", map[string]interface{}{"settings": map[string]interface{}{"diagnosticsEnabled": false}})
 	symbolNames(t, h, "Anything")
-	cfg := h.server.loadConfig()
+	cfg := h.server.loadConfig(h.server.mainFolder())
 	if cfg.PHPVersion != "7.4" || !slices.Equal(cfg.ExcludePaths, []string{"vendor", "legacy"}) {
 		t.Errorf("settings apply over the initialization options instead of replacing them: PHP %s, excludePaths %v", cfg.PHPVersion, cfg.ExcludePaths)
 	}
@@ -401,7 +406,7 @@ func TestClientSettingsMergeOverTheInitializationOptions(t *testing.T) {
 
 	h.notify("workspace/didChangeConfiguration", map[string]interface{}{"settings": map[string]interface{}{"phpVersion": "8.4"}})
 	symbolNames(t, h, "Anything")
-	if cfg := h.server.loadConfig(); cfg.PHPVersion != "8.4" || !cfg.DiagnosticsEnabled {
+	if cfg := h.server.loadConfig(h.server.mainFolder()); cfg.PHPVersion != "8.4" || !cfg.DiagnosticsEnabled {
 		t.Errorf("newer settings replace older settings: PHP %s, diagnostics %v", cfg.PHPVersion, cfg.DiagnosticsEnabled)
 	}
 }
@@ -443,7 +448,7 @@ func TestAConfigFileWithASyntaxErrorKeepsTheLastGoodOne(t *testing.T) {
 	notifyWatched(h, root, ".tusk-php.json")
 	waitForShowMessage(t, h, "Tusk PHP kept its previous configuration")
 	settleRefreshes(t, h, root, "AfterBrokenSave")
-	if version := h.server.workspace.Profile().PHPVersion; version != "7.4" {
+	if version := h.server.mainFolder().workspace.Profile().PHPVersion; version != "7.4" {
 		t.Errorf("a half-edited config file keeps the last good PHP version, got %s", version)
 	}
 
@@ -463,7 +468,7 @@ func TestADocumentOpenedWhileItsDiskTextIsIndexedGetsTheEditorsTextBack(t *testi
 	uri := symbols.PathToURI(filepath.Join(root, "app/Invoice.php"))
 	openDocument(h, uri, "<?php\nnamespace App;\nclass Invoice {}\nclass EditedInEditor {}\n")
 	waitForSymbols(t, h, "EditedInEditor", func(names []string) bool { return len(names) == 1 })
-	h.server.workspace.IndexFile(uri, "<?php\nnamespace App;\nclass Invoice {}\nclass WrittenOnDisk {}\n")
+	h.server.mainFolder().workspace.IndexFile(uri, "<?php\nnamespace App;\nclass Invoice {}\nclass WrittenOnDisk {}\n")
 	h.server.handBackToEditor([]string{uri, symbols.PathToURI(filepath.Join(root, "app/Closed.php"))})
 	waitForSymbols(t, h, "EditedInEditor", func(names []string) bool { return len(names) == 1 })
 	if names := symbolNames(t, h, "WrittenOnDisk"); len(names) != 0 {
@@ -476,7 +481,7 @@ func TestMalformedOrEmptyChangeNotificationsChangeNothing(t *testing.T) {
 	h, root := startWatchedProject(t, map[string]string{
 		"composer.json": `{"name": "app/app"}`,
 	}, map[string]interface{}{}, map[string]interface{}{"phpVersion": "8.2"})
-	<-h.server.indexed
+	<-h.server.mainFolder().indexed
 	writeProjectFiles(t, root, map[string]string{"app/Unseen.php": "<?php\nnamespace App;\nclass Unseen {}\n"})
 
 	h.notify("workspace/didChangeWatchedFiles", map[string]interface{}{"changes": "app/Unseen.php"})
@@ -487,7 +492,7 @@ func TestMalformedOrEmptyChangeNotificationsChangeNothing(t *testing.T) {
 	if names := symbolNames(t, h, "Unseen"); len(names) != 0 {
 		t.Errorf("no valid notification named the new file, so it isn't indexed yet: %v", names)
 	}
-	if version := h.server.loadConfig().PHPVersion; version != "8.2" {
+	if version := h.server.loadConfig(h.server.mainFolder()).PHPVersion; version != "8.2" {
 		t.Errorf("malformed settings leave the configuration alone, got PHP %s", version)
 	}
 	notifyWatched(h, root, "app/Unseen.php")
@@ -502,7 +507,7 @@ func TestSettingsOfTheWrongTypeAreReportedAndIgnored(t *testing.T) {
 
 	h.notify("workspace/didChangeConfiguration", map[string]interface{}{"settings": map[string]interface{}{"phpVersion": 7.4}})
 	waitForShowMessage(t, h, "Tusk PHP ignored the new settings")
-	if version := h.server.loadConfig().PHPVersion; version != "8.2" {
+	if version := h.server.loadConfig(h.server.mainFolder()).PHPVersion; version != "8.2" {
 		t.Errorf("settings that can't be read leave the previous ones in place, got PHP %s", version)
 	}
 }
@@ -591,7 +596,7 @@ func TestAnOpenDocumentUnderAPathWithASpaceKeepsTheEditorsText(t *testing.T) {
 				"composer.json":   `{"require": {"php": "^8.1"}}`,
 				"app/Invoice.php": "<?php\nnamespace App;\nclass Invoice {}\n",
 			}, map[string]interface{}{}, nil)
-			<-h.server.indexed
+			<-h.server.mainFolder().indexed
 			path := filepath.Join(root, "app", "Invoice.php")
 			uri := tc.editorURI(path)
 			openDocument(h, uri, "<?php\nnamespace App;\nclass Invoice {}\nclass EditedInEditor {}\n")
@@ -632,51 +637,53 @@ func diagnosticsPublishedFor(h *lspHarness, uri string, quiet time.Duration) int
 
 func TestClosingADocumentReadsTheDiskBackOnlyWhenItHadUnsavedChanges(t *testing.T) {
 	t.Parallel()
-	const invoice = "<?php\nnamespace App;\nclass Invoice {}\n"
-	h, root := startWatchedProject(t, map[string]string{
-		"composer.json":    `{"require": {"php": "^8.1"}}`,
-		"app/Invoice.php":  invoice,
-		"app/Checkout.php": "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n",
-	}, map[string]interface{}{}, nil)
-	<-h.server.indexed
-	other := symbols.PathToURI(filepath.Join(root, "app", "Checkout.php"))
-	openDocument(h, other, "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n")
-	diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
+	synctest.Test(t, func(t *testing.T) {
+		const invoice = "<?php\nnamespace App;\nclass Invoice {}\n"
+		h, root := startWatchedProject(t, map[string]string{
+			"composer.json":    `{"require": {"php": "^8.1"}}`,
+			"app/Invoice.php":  invoice,
+			"app/Checkout.php": "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n",
+		}, map[string]interface{}{}, nil)
+		<-h.server.mainFolder().indexed
+		other := symbols.PathToURI(filepath.Join(root, "app", "Checkout.php"))
+		openDocument(h, other, "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n")
+		diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
 
-	uri := symbols.PathToURI(filepath.Join(root, "app", "Invoice.php"))
-	close := func() {
-		h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
-	}
-	openDocument(h, uri, invoice)
-	close()
-	if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
-		t.Errorf("closing a document with no unsaved changes re-diagnoses the open documents %d times", n)
-	}
+		uri := symbols.PathToURI(filepath.Join(root, "app", "Invoice.php"))
+		close := func() {
+			h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
+		}
+		openDocument(h, uri, invoice)
+		close()
+		if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
+			t.Errorf("closing a document with no unsaved changes re-diagnoses the open documents %d times", n)
+		}
 
-	openDocument(h, uri, invoice)
-	h.notify("textDocument/didChange", map[string]interface{}{
-		"textDocument":   map[string]interface{}{"uri": uri, "version": 2},
-		"contentChanges": []map[string]interface{}{{"text": invoice + "class Draft {}\n"}},
+		openDocument(h, uri, invoice)
+		h.notify("textDocument/didChange", map[string]interface{}{
+			"textDocument":   map[string]interface{}{"uri": uri, "version": 2},
+			"contentChanges": []map[string]interface{}{{"text": invoice + "class Draft {}\n"}},
+		})
+		h.notify("textDocument/didSave", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
+		// The edit declared a class, which re-checks the open documents: let
+		// that pass before counting what closing does.
+		diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
+		close()
+		if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
+			t.Errorf("closing a document right after saving it re-diagnoses the open documents %d times", n)
+		}
+
+		openDocument(h, uri, invoice)
+		h.notify("textDocument/didChange", map[string]interface{}{
+			"textDocument":   map[string]interface{}{"uri": uri, "version": 2},
+			"contentChanges": []map[string]interface{}{{"text": invoice + "class Draft {}\n"}},
+		})
+		close()
+		waitForSymbols(t, h, "Draft", func(names []string) bool { return len(names) == 0 })
+		if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n == 0 {
+			t.Error("closing a document with unsaved changes re-diagnoses the open documents against the disk text")
+		}
 	})
-	h.notify("textDocument/didSave", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
-	// The edit declared a class, which re-checks the open documents: let
-	// that pass before counting what closing does.
-	diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
-	close()
-	if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
-		t.Errorf("closing a document right after saving it re-diagnoses the open documents %d times", n)
-	}
-
-	openDocument(h, uri, invoice)
-	h.notify("textDocument/didChange", map[string]interface{}{
-		"textDocument":   map[string]interface{}{"uri": uri, "version": 2},
-		"contentChanges": []map[string]interface{}{{"text": invoice + "class Draft {}\n"}},
-	})
-	close()
-	waitForSymbols(t, h, "Draft", func(names []string) bool { return len(names) == 0 })
-	if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n == 0 {
-		t.Error("closing a document with unsaved changes re-diagnoses the open documents against the disk text")
-	}
 }
 
 func TestClosingADocumentWhileItIsIndexedInTheBackgroundLetsTheDiskTextLandLast(t *testing.T) {
@@ -685,7 +692,7 @@ func TestClosingADocumentWhileItIsIndexedInTheBackgroundLetsTheDiskTextLandLast(
 		"composer.json": `{"require": {"php": "^8.1"}}`,
 		"app/Big.php":   "<?php\nnamespace App;\nclass OnDisk {}\n",
 	}, map[string]interface{}{}, nil)
-	<-h.server.indexed
+	<-h.server.mainFolder().indexed
 	uri := symbols.PathToURI(filepath.Join(root, "app", "Big.php"))
 	inFlight := func(uri, source string) {
 		q := &h.server.docIndex
@@ -779,34 +786,36 @@ func TestAConfigurationProblemIsShownOnceUntilItChanges(t *testing.T) {
 
 func TestClosingADocumentTheEditorSavedWithItsTextKeepsThatText(t *testing.T) {
 	t.Parallel()
-	h, root := startWatchedProject(t, map[string]string{
-		"composer.json":    `{"require": {"php": "^8.1"}}`,
-		"app/Invoice.php":  "<?php\nnamespace App;\nclass Invoice {}\n",
-		"app/Checkout.php": "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n",
-	}, map[string]interface{}{}, nil)
-	<-h.server.indexed
-	other := symbols.PathToURI(filepath.Join(root, "app", "Checkout.php"))
-	openDocument(h, other, "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n")
-	diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
+	synctest.Test(t, func(t *testing.T) {
+		h, root := startWatchedProject(t, map[string]string{
+			"composer.json":    `{"require": {"php": "^8.1"}}`,
+			"app/Invoice.php":  "<?php\nnamespace App;\nclass Invoice {}\n",
+			"app/Checkout.php": "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n",
+		}, map[string]interface{}{}, nil)
+		<-h.server.mainFolder().indexed
+		other := symbols.PathToURI(filepath.Join(root, "app", "Checkout.php"))
+		openDocument(h, other, "<?php\nnamespace App;\nfunction checkout() { return new Invoice(); }\n")
+		diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
 
-	uri := symbols.PathToURI(filepath.Join(root, "app", "Invoice.php"))
-	saved := "<?php\nnamespace App;\nclass Invoice {}\nclass Saved {}\n"
-	openDocument(h, uri, "<?php\nnamespace App;\nclass Invoice {}\n")
-	h.notify("textDocument/didSave", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}, "text": saved})
-	waitForSymbols(t, h, "Saved", func(names []string) bool { return len(names) == 1 })
-	// The save declared a class, which re-checks the open documents: let
-	// that pass before counting what closing does.
-	diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
-	h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
+		uri := symbols.PathToURI(filepath.Join(root, "app", "Invoice.php"))
+		saved := "<?php\nnamespace App;\nclass Invoice {}\nclass Saved {}\n"
+		openDocument(h, uri, "<?php\nnamespace App;\nclass Invoice {}\n")
+		h.notify("textDocument/didSave", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}, "text": saved})
+		waitForSymbols(t, h, "Saved", func(names []string) bool { return len(names) == 1 })
+		// The save declared a class, which re-checks the open documents: let
+		// that pass before counting what closing does.
+		diagnosticsPublishedFor(h, other, 3*watchedFilesDelay)
+		h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": uri}})
 
-	manifest := symbols.PathToURI(filepath.Join(root, "composer.json"))
-	h.notify("textDocument/didOpen", map[string]interface{}{"textDocument": map[string]interface{}{"uri": manifest, "languageId": "json", "version": 1, "text": `{"require": {"php": "^8.2"}}`}})
-	h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": manifest}})
+		manifest := symbols.PathToURI(filepath.Join(root, "composer.json"))
+		h.notify("textDocument/didOpen", map[string]interface{}{"textDocument": map[string]interface{}{"uri": manifest, "languageId": "json", "version": 1, "text": `{"require": {"php": "^8.2"}}`}})
+		h.notify("textDocument/didClose", map[string]interface{}{"textDocument": map[string]interface{}{"uri": manifest}})
 
-	if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
-		t.Errorf("closing a document saved with its text, or one that isn't PHP, re-diagnoses the open documents %d times", n)
-	}
-	if names := symbolNames(t, h, "Saved"); len(names) != 1 {
-		t.Errorf("the text the editor saved stays indexed: %v", names)
-	}
+		if n := diagnosticsPublishedFor(h, other, 3*watchedFilesDelay); n != 0 {
+			t.Errorf("closing a document saved with its text, or one that isn't PHP, re-diagnoses the open documents %d times", n)
+		}
+		if names := symbolNames(t, h, "Saved"); len(names) != 1 {
+			t.Errorf("the text the editor saved stays indexed: %v", names)
+		}
+	})
 }

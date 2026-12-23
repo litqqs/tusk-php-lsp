@@ -18,7 +18,7 @@ func (ca *ContainerAnalyzer) ScanShopwareEntities() {
 	if ca == nil || ca.entities == nil {
 		return
 	}
-	ca.entities.ReplaceWith(shopware.DiscoverEntities(ca.index))
+	ca.entities.Scan(ca.index)
 }
 
 // UpdateShopwareEntities reads the entities uri defines again after it was
@@ -28,6 +28,15 @@ func (ca *ContainerAnalyzer) UpdateShopwareEntities(uri string) {
 		return
 	}
 	ca.entities.UpdateFile(ca.index, uri)
+}
+
+// ShopwareEntities are the DAL entities of a Shopware project, with their
+// fields; nil in any other.
+func (ca *ContainerAnalyzer) ShopwareEntities() *shopware.Entities {
+	if ca == nil {
+		return nil
+	}
+	return ca.entities
 }
 
 // entityBinding is the binding of the repository service id when it is an

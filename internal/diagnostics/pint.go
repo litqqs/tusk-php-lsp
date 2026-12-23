@@ -46,7 +46,8 @@ func newPintRunner(rootPath string, cfg *config.Config, logger *log.Logger) *pin
 }
 
 func (r *pintRunner) analyze(ctx context.Context, filePath string) []Diagnostic {
-	args := []string{"--test", "--format=json"}
+	// Without -v, Pint's JSON names the file but neither the fixers nor the diff.
+	args := []string{"--test", "--format=json", "-v"}
 	if r.cfgFile != "" {
 		args = append(args, "--config="+r.cfgFile)
 	}
@@ -58,19 +59,18 @@ func (r *pintRunner) analyze(ctx context.Context, filePath string) []Diagnostic 
 }
 
 func (r *pintRunner) parseOutput(data []byte) []Diagnostic {
-	jsonData := extractJSON(data)
-	if jsonData == nil {
-		return nil
-	}
-
 	var result pintOutput
-	if err := json.Unmarshal(jsonData, &result); err != nil {
-		r.logger.Printf("Pint JSON parse error: %v", err)
+	if err := json.Unmarshal(extractJSON(data), &result); err != nil || result.Files == nil {
+		r.logUnreadable(data)
 		return nil
 	}
 
 	var diags []Diagnostic
 	for _, file := range result.Files {
+		if file.Diff == "" && len(file.AppliedFixers) == 0 {
+			r.logUnreadable(data)
+			return nil
+		}
 		if file.Diff != "" {
 			diags = append(diags, parseDiffDiagnostics(file.Diff, file.AppliedFixers)...)
 		} else {

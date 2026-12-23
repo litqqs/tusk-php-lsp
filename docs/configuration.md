@@ -22,7 +22,7 @@ Back to the [README](../README.md).
 
 ## Project Configuration
 
-Create `.tusk-php.json` in your project root for settings everyone who opens the project shares. Your editor's settings override the same keys in this file; see [Where settings come from](diagnostics.md#where-settings-come-from).
+Create `.tusk-php.json` in your project root (in each folder's, when [several are open](editors.md#several-folders-in-one-window)) for settings everyone who opens the project shares. Your editor's settings override the same keys in this file; see [Where settings come from](diagnostics.md#where-settings-come-from).
 
 ```json
 {
@@ -58,6 +58,9 @@ Create `.tusk-php.json` in your project root for settings everyone who opens the
     "returnTypes": true,
     "parameterNames": true
   },
+  "codeLens": {
+    "enabled": true
+  },
   "autoImport": {
     "aliasStyle": "suffix"
   }
@@ -87,6 +90,12 @@ When Pint fails or takes longer than `pintTimeoutMs`, the document is left as it
 
 Format Document follows Pint as it comes and goes: after Composer installs or removes Pint (the server sees `composer.lock` or `vendor/composer/installed.json` change), or `pintEnabled` or `pintPath` changes, the editor offers it or stops offering it, with no restart. This needs a client that lets servers register formatting while running, as VS Code, Zed and Neovim do. With other clients, whether it's offered is decided when the server starts: restart it after installing Pint. A Pint installed outside the project, on your `PATH`, is found on the next settings change or restart.
 
+### Projects you don't trust
+
+`.tusk-php.json` comes with the project, so it can't name a program for the server to run: `phpBinary`, `phpstanPath` and `pintPath` are read from your editor's settings only (`initializationOptions`), and ignored with a warning in the file. Without them the server uses the `php` on your `PATH`, and PHPStan and Pint from the project's `vendor/bin` or your `PATH`. A path on another machine (`\\host\share`) that the project's code or configuration names isn't looked for, unless the project itself is on that machine.
+
+The project's own tools still run: saving a PHP file runs `vendor/bin/phpstan` and `vendor/bin/pint` when they exist, as your terminal would. The server also reads the database schema from the connection in the project's `.env`. In a project you don't trust, set `phpstanEnabled`, `pintEnabled` and `databaseEnabled` to `false` in your editor's settings before you open it, or use your editor's restricted mode.
+
 ### What applies without a restart
 
 Save `.tusk-php.json`, or have the client send `workspace/didChangeConfiguration` with settings shaped like `initializationOptions` (Zed and Neovim send their `settings` this way), and the server reads its configuration again. Those settings apply over `initializationOptions` instead of replacing them, and settings with no Tusk PHP option in them, such as the empty object Zed sends when its `settings` are unset, change nothing; a client that sends no settings still makes the server read the file again. A `.tusk-php.json` that can't be read, such as a half-edited save with a syntax error, is reported and the last version that could be read stays in use. Open files are checked again with the new settings. These apply straight away:
@@ -99,11 +108,34 @@ Save `.tusk-php.json`, or have the client send `workspace/didChangeConfiguration
 | `phpstanEnabled`, `phpstanPath`, `phpstanLevel`, `phpstanConfig`, `phpstanTimeoutMs`, `pintEnabled`, `pintPath`, `pintConfig`, `pintTimeoutMs` | The next save runs the tools with the new settings, and the next Format Document runs Pint with them. Runs still going are stopped, and findings from the old settings are dropped. Format Document is offered or withdrawn to match ([Formatting with Pint](#formatting-with-pint)). |
 | `excludePaths`, `maxIndexFiles` | The index, in the background: files in a newly excluded directory or past the new limit leave it, and files now included are indexed. A file open in the editor stays, and so do files that Composer's autoloader loads, such as `vendor` packages. |
 | `ai.denyPaths`, `ai.allowedRoots` | Which files the MCP tools read and return, from the next tool call. |
-| `inlayHints`, `autoImport.aliasStyle`, `php_manual_locale`, `php_manual_open_on_definition`, `composer.hover.enable`, `composer.openOnDefinition`, `introspection.verbosity` | The next request. |
+| `inlayHints`, `codeLens`, `autoImport.aliasStyle`, `php_manual_locale`, `php_manual_open_on_definition`, `composer.hover.enable`, `composer.openOnDefinition`, `introspection.verbosity` | The next request. |
 
 Every other option needs a restart: `framework`, `coverageReportPath`, and the database settings (`databaseEnabled`, `databaseSource`, `db`).
 
 PHP files created, changed or deleted outside the editor (a branch switch, a code generator, `rm`) reach the index too, except in directories under `excludePaths`. The server asks the client to watch them when the client lets servers register file watchers, as VS Code, Zed and Neovim do. Deleting or renaming a directory counts too: its files leave the index, or are indexed at the new place. A file open in the editor keeps the editor's text until it is closed; closing it without saving brings back the text on disk.
+
+## Code lens
+
+Above each class, interface, trait, enum, method and function, the server offers a code lens with how many references it has, and above interfaces, abstract classes and abstract methods another with how many implementations. The counts are those of Find References and Go to Implementation, except that the declarations Find References lists aren't counted: a method nobody calls has "0 references". So a constructor's lens doesn't count `new` expressions, which are references to the class. A lens is counted only when the editor shows it, and again after files change on disk.
+
+Set `codeLens.enabled` to `false`, in `.tusk-php.json` or the client's `initializationOptions`, to offer none. It is on by default, as the editor has the last word on showing them:
+
+| Editor | Shows lenses | Clicking one |
+|---|---|---|
+| VS Code | Unless `editor.codeLens` is `false` | Needs a Tusk PHP extension that supports it |
+| Zed | When its `code_lens` setting is `"on"` or `"menu"` (it is `"off"` by default) | Opens the locations |
+| Neovim | After `vim.lsp.codelens.enable()` | Needs the handler below |
+
+Clicking runs `editor.action.showReferences`, a command of the editor's, with the document's URI, the position and the list of locations as arguments. Neovim has no such command, so give it one:
+
+```lua
+vim.lsp.commands['editor.action.showReferences'] = function(command, ctx)
+  local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
+  local items = vim.lsp.util.locations_to_items(command.arguments[3], client.offset_encoding)
+  vim.fn.setqflist({}, ' ', { title = command.title, items = items })
+  vim.cmd.copen()
+end
+```
 
 ## Auto-import
 

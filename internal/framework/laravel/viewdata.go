@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,7 @@ type viewComposer struct {
 // of the one rendering it, plus vars.
 type viewEdge struct {
 	from, to string
+	uri      string // the file of from
 	vars     []ViewVar
 	// isolated is set for `@each`, whose view only gets the item.
 	isolated bool
@@ -82,6 +84,9 @@ type phpViewFile struct {
 type templateViewFile struct {
 	edges   []viewEdge
 	dynamic int
+	// uploads are the properties its file inputs are bound to, by name; true
+	// for an input that takes several files.
+	uploads map[string]bool
 }
 
 // ViewData indexes the data passed to each view: by PHP that renders it
@@ -273,11 +278,12 @@ func (d *ViewData) indexTemplate(uri, source string) {
 	var f templateViewFile
 	if from != "" {
 		f.edges, f.dynamic = parseViewEdges(uri, from, source)
+		f.uploads = livewire.Uploads(source)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	old, had := d.templates[uri]
-	empty := len(f.edges) == 0 && f.dynamic == 0
+	empty := len(f.edges) == 0 && f.dynamic == 0 && len(f.uploads) == 0
 	if !had && empty || had && reflect.DeepEqual(old, f) {
 		return
 	}
@@ -300,6 +306,14 @@ func (d *ViewData) indexTemplate(uri, source string) {
 	for _, e := range f.edges {
 		d.edgesTo[e.to] = append(d.edgesTo[e.to], e)
 	}
+}
+
+// uploadsOf returns the properties a view uploads files to (see
+// templateViewFile). The caller doesn't change them.
+func (d *ViewData) uploadsOf(uri string) map[string]bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.templates[uri].uploads
 }
 
 // ViewName returns the name of the view at uri, such as `users.show` for
@@ -393,6 +407,91 @@ func (d *ViewData) Inputs(view string) ViewInputs {
 	}
 	d.addComposed(&in, sharedView)
 	return in
+}
+
+// ViewOf returns the name of a view a class declared in the file at uri
+// renders: the first its code names, or the one Livewire gives a component
+// with no render(). It is "" when there is none.
+func (d *ViewData) ViewOf(uri, class string) string {
+	if d == nil {
+		return ""
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, r := range d.php[uri].renders {
+		if r.class == class {
+			return r.view
+		}
+	}
+	return ""
+}
+
+// RenderedOnlyBy reports whether class renders view, and nothing else can:
+// no other class or view does, and no code names it that isn't read as a
+// render.
+func (d *ViewData) RenderedOnlyBy(view, class string) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	renders := d.byView[view]
+	return len(renders) > 0 && len(d.edgesTo[view]) == 0 && d.mentions[viewHash(view)] <= d.consumed[viewHash(view)] &&
+		!slices.ContainsFunc(renders, func(r viewRender) bool { return r.class != class })
+}
+
+// viewOrigins are where a view is rendered from: the classes that render it, and
+// the files of the views it is part of, itself first.
+type viewOrigins struct {
+	classes, views []string
+	// passed is set when some code gives the variable asked about.
+	passed bool
+}
+
+// origins follows a view, whose file is uri, up through the views that include
+// it. With the name of a variable, a way on which the variable is passed ends
+// there: past it, another of the same name isn't seen.
+func (d *ViewData) origins(uri, name string) viewOrigins {
+	o := viewOrigins{views: []string{uri}}
+	view := d.ViewName(uri)
+	if view == "" {
+		return o
+	}
+	passes := func(vars []ViewVar) bool {
+		return name != "" && slices.ContainsFunc(vars, func(v ViewVar) bool { return v.Name == name })
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	seen := map[string]bool{}
+	var walk func(view string, depth int)
+	walk = func(view string, depth int) {
+		if seen[view] || depth > maxViewDepth {
+			return
+		}
+		seen[view] = true
+		var composed ViewInputs
+		d.addComposed(&composed, view)
+		o.passed = o.passed || passes(composed.Vars)
+		for _, r := range d.byView[view] {
+			if passes(r.vars) {
+				o.passed = true
+			} else if r.class != "" && !slices.Contains(o.classes, r.class) {
+				o.classes = append(o.classes, r.class)
+			}
+		}
+		for _, e := range d.edgesTo[view] {
+			if passes(e.vars) {
+				o.passed = true
+			} else if !e.isolated {
+				if !slices.Contains(o.views, e.uri) {
+					o.views = append(o.views, e.uri)
+				}
+				walk(e.from, depth+1)
+			}
+		}
+	}
+	walk(view, 0)
+	return o
 }
 
 // addComposed adds the data the composers of a view add.

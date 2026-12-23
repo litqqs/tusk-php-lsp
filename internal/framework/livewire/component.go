@@ -34,31 +34,44 @@ func IsComponent(idx *symbols.Index, class string) bool {
 // (`⚡counter/counter.php` for `⚡counter/counter.blade.php`). It looks the
 // files up in the index, and returns "" for any other view.
 func ViewComponent(idx *symbols.Index, uri string) string {
-	if idx == nil {
-		return ""
+	if class := ViewComponentClass(idx, uri); class != nil {
+		return class.FQN
 	}
-	if class := componentIn(idx, uri); class != "" {
+	return ""
+}
+
+// ViewComponentClass is ViewComponent with the class itself, as declared in
+// that file, or nil. Its name alone may be another file's too (see
+// componentClassIn).
+func ViewComponentClass(idx *symbols.Index, uri string) *symbols.Symbol {
+	if idx == nil {
+		return nil
+	}
+	if class := componentClassIn(idx, uri); class != nil {
 		return class
 	}
 	path, err := symbols.URIToPath(uri)
 	if err != nil {
-		return ""
+		return nil
 	}
 	dir, file := filepath.Split(path)
 	name := strings.TrimSuffix(file, ".blade.php")
 	if strings.TrimPrefix(filepath.Base(dir), "⚡") != strings.TrimPrefix(name, "⚡") {
-		return ""
+		return nil
 	}
-	return componentIn(idx, symbols.PathToURI(filepath.Join(dir, name+".php")))
+	return componentClassIn(idx, symbols.PathToURI(filepath.Join(dir, name+".php")))
 }
 
-func componentIn(idx *symbols.Index, uri string) string {
+// componentClassIn returns the component a file declares, or nil. The name
+// of one with no name comes from its source, so two files that say the same,
+// as new components do, share it: only the file tells them apart.
+func componentClassIn(idx *symbols.Index, uri string) *symbols.Symbol {
 	for _, sym := range idx.GetFileSymbols(uri) {
 		if sym.Kind == symbols.KindClass && IsComponent(idx, sym.FQN) {
-			return sym.FQN
+			return sym
 		}
 	}
-	return ""
+	return nil
 }
 
 // ClassSource returns the PHP of a single-file component's class: the
@@ -69,16 +82,8 @@ func ClassSource(view string) (string, bool) {
 	if !declaresClass(view) {
 		return "", false
 	}
-	start := strings.TrimLeft(view, " \t\r\n")
-	if !strings.HasPrefix(start, "<?php") {
-		return "", false
-	}
-	end := len(view)
-	if k := strings.Index(view, "?>"); k >= 0 {
-		end = k + len("?>")
-	}
-	block := view[:end]
-	if !declaresClass(block) {
+	block, ok := phpBlock(view)
+	if !ok || !declaresClass(block) {
 		return "", false
 	}
 	return block, true
@@ -119,6 +124,7 @@ func ComputedProperties(class *symbols.Symbol) []*symbols.Symbol {
 			FQN:        class.FQN + "::$" + name,
 			Kind:       symbols.KindProperty,
 			URI:        m.URI,
+			Source:     m.Source,
 			Visibility: symbols.VisibilityPublic,
 			Type:       m.ReturnType,
 			DocComment: m.DocComment,
@@ -145,32 +151,34 @@ func computedName(m *symbols.Symbol) (string, bool) {
 	return string(studly[0]+'a'-'A') + studly[1:], true
 }
 
-// AddComputedProperties adds the computed properties of the components a
-// file declares to the index. A file indexed again loses them, so this runs
-// after each time it is.
-func AddComputedProperties(idx *symbols.Index, uri string) {
+// AddMembers completes the components a file declares in the index: their
+// computed properties are added, and their uploads typed. A file indexed
+// again loses that, so this runs after each time it is.
+func AddMembers(idx *symbols.Index, uri string) {
 	if idx == nil {
 		return
 	}
 	for _, sym := range idx.GetFileSymbols(uri) {
 		if sym.Kind == symbols.KindClass && IsComponent(idx, sym.FQN) {
-			addComputed(idx, sym)
+			addMembers(idx, sym)
 		}
 	}
 }
 
-// AddAllComputedProperties adds the computed properties of every component
-// in the index.
-func AddAllComputedProperties(idx *symbols.Index) {
+// AddAllMembers completes every component in the index, and what Livewire's
+// traits give them.
+func AddAllMembers(idx *symbols.Index) {
 	if idx == nil {
 		return
 	}
+	typeOwnMembers(idx)
 	for _, sym := range idx.GetDescendants(Component) {
-		addComputed(idx, sym)
+		addMembers(idx, sym)
 	}
 }
 
-func addComputed(idx *symbols.Index, class *symbols.Symbol) {
+func addMembers(idx *symbols.Index, class *symbols.Symbol) {
+	typeUploads(idx, class)
 	if props := ComputedProperties(class); len(props) > 0 {
 		idx.AddVirtualMembers(class.FQN, props)
 	}

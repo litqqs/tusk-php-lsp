@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/models"
+	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 )
@@ -57,6 +59,9 @@ type Bootstrapped struct {
 	Authorization *frameworklaravel.Authorization
 	// ViewData indexes the data a Laravel app passes to its views.
 	ViewData *frameworklaravel.ViewData
+	// LivewireEvents indexes the events a Laravel app's Livewire components
+	// and views dispatch and listen for.
+	LivewireEvents *livewire.Events
 	// WordPressTemplates indexes the data a WordPress site, theme or plugin
 	// passes to its templates.
 	WordPressTemplates *frameworkwordpress.TemplateData
@@ -77,6 +82,9 @@ type Bootstrapped struct {
 	// SymfonyTemplates are the project's Twig templates; nil unless the
 	// framework is Symfony.
 	SymfonyTemplates *frameworksymfony.Templates
+	// TwigData indexes the data a Symfony project's PHP passes to its Twig
+	// templates; nil unless the framework is Symfony.
+	TwigData *frameworksymfony.TwigData
 	// SymfonyMessageHandlers are the Messenger handlers the indexed code
 	// declares; nil unless the framework is Symfony. Filled by
 	// ScanSymfonyMessageHandlers, then kept current file by file: an edit
@@ -96,8 +104,16 @@ type Bootstrapped struct {
 	// implementations; nil unless the framework is Drupal. Filled by
 	// ScanDrupalHooks, then kept current file by file.
 	DrupalHooks *frameworkdrupal.Hooks
-	SchemaCache *models.SchemaCache
-	Schema      *models.Schema
+	// DrupalPlugins knows the plugins a Drupal project's classes declare;
+	// nil unless the framework is Drupal. Filled by ScanDrupalPlugins, then
+	// kept current file by file.
+	DrupalPlugins *frameworkdrupal.Plugins
+	// DrupalRoutes knows the routes a Drupal project declares; nil unless the
+	// framework is Drupal. Filled by ScanDrupalRoutes, then kept current file
+	// by file.
+	DrupalRoutes *frameworkdrupal.Routes
+	SchemaCache  *models.SchemaCache
+	Schema       *models.Schema
 	// Views, Translations, ArrayKeys and EnvKeys read what a Laravel app
 	// names outside its classes: views, translation keys, config files and
 	// dotenv keys. Refresh forgets what they read when it changes.
@@ -118,12 +134,21 @@ type Bootstrapped struct {
 	// put in the index since the workspace was made; see FilesIndexed.
 	filesIndexed atomic.Int64
 
-	// modelMu guards what model analysis read, for re-analysing one file
-	// later: Schema once AnalyzeModels has set it, and the following.
-	modelMu          sync.RWMutex
-	modelsAnalyzed   bool
-	migrationColumns map[string]map[string]*models.MigrationColumn
-	castDependents   castDependents
+	// modelMu guards what re-analysing one file needs from the analysis of
+	// all of them: whether it began, and the columns it read, none until
+	// they are known. It guards Schema too, which is set once every model has them.
+	modelMu        sync.RWMutex
+	modelsBegun    bool
+	modelColumns   *modelColumns
+	castDependents castDependents
+	repositories   models.DoctrineRepositories
+}
+
+// modelColumns are the database columns models get, from the schema and,
+// where it isn't read from them, from migrations.
+type modelColumns struct {
+	schema     *models.Schema
+	migrations map[string]map[string]*models.MigrationColumn
 }
 
 func New(opts Options) *Bootstrapped {
@@ -147,8 +172,12 @@ func New(opts Options) *Bootstrapped {
 		index.SetClassGenerator(frameworkmagento.GeneratedClasses{})
 	}
 	var drupalHooks *frameworkdrupal.Hooks
+	var drupalPlugins *frameworkdrupal.Plugins
+	var drupalRoutes *frameworkdrupal.Routes
 	if opts.Framework == "drupal" {
 		drupalHooks = frameworkdrupal.NewHooks()
+		drupalPlugins = frameworkdrupal.NewPlugins()
+		drupalRoutes = frameworkdrupal.NewRoutes(drupalPlugins)
 	}
 	var wpTemplates *frameworkwordpress.TemplateData
 	if opts.Framework == "wordpress" {
@@ -160,10 +189,12 @@ func New(opts Options) *Bootstrapped {
 	var authorization *frameworklaravel.Authorization
 	var aliases *frameworklaravel.Aliases
 	var viewData *frameworklaravel.ViewData
+	var livewireEvents *livewire.Events
 	var validationExtensions *frameworklaravel.ValidationExtensions
 	var validationHelpers *frameworklaravel.ValidationHelpers
 	var commands *frameworksymfony.CommandIndex
 	var templates *frameworksymfony.Templates
+	var twigData *frameworksymfony.TwigData
 	var handlers *frameworksymfony.MessageHandlers
 	var forms *frameworksymfony.FormTypes
 	var bundles *frameworksymfony.BundleCatalog
@@ -174,6 +205,7 @@ func New(opts Options) *Bootstrapped {
 	if config.FeatureFramework(opts.Framework) == "symfony" {
 		commands = frameworksymfony.NewCommandIndex(index.GrammarOf)
 		templates = frameworksymfony.NewTemplates(opts.RootPath, index)
+		twigData = frameworksymfony.NewTwigData()
 		handlers = frameworksymfony.NewMessageHandlers()
 		bundles = frameworksymfony.NewBundleCatalog()
 		// The index holds an open file's unsaved text.
@@ -191,6 +223,7 @@ func New(opts Options) *Bootstrapped {
 		routeIndex = frameworklaravel.NewRouteIndex(opts.RootPath, index.GrammarOf)
 		authorization = frameworklaravel.NewAuthorization(opts.RootPath, index, index.GrammarOf)
 		viewData = frameworklaravel.NewViewData(opts.RootPath)
+		livewireEvents = livewire.NewEvents()
 		validationExtensions = frameworklaravel.NewValidationExtensions(index.GrammarOf)
 		validationHelpers = frameworklaravel.NewValidationHelpers(index.GrammarOf)
 		aliases = frameworklaravel.NewAliases(opts.RootPath, index.GrammarOf)
@@ -204,27 +237,38 @@ func New(opts Options) *Bootstrapped {
 		vendorCacheDir:         opts.VendorCacheDir,
 		Logger:                 opts.Logger,
 		Index:                  index,
+		modelColumns:           &modelColumns{},
 		Container:              container.NewContainerAnalyzer(index, opts.RootPath, opts.Framework),
 		RouteIndex:             routeIndex,
 		Authorization:          authorization,
 		ValidationExtensions:   validationExtensions,
 		ViewData:               viewData,
+		LivewireEvents:         livewireEvents,
 		WordPressTemplates:     wpTemplates,
 		ValidationHelpers:      validationHelpers,
 		Aliases:                aliases,
 		SymfonyCommands:        commands,
 		SymfonyTemplates:       templates,
+		TwigData:               twigData,
 		SymfonyMessageHandlers: handlers,
 		SymfonyForms:           forms,
 		SymfonyBundles:         bundles,
 		ShopwareConfig:         shopwareConfig,
 		DrupalHooks:            drupalHooks,
+		DrupalPlugins:          drupalPlugins,
+		DrupalRoutes:           drupalRoutes,
 		SchemaCache:            models.NewSchemaCache(),
 		Views:                  frameworklaravel.NewViews(opts.RootPath),
 		Translations:           frameworklaravel.NewTranslationResolver(opts.RootPath),
 		ArrayKeys:              models.NewFrameworkArrayResolver(index, opts.RootPath, opts.Framework),
 		EnvKeys:                frameworklaravel.NewEnvKeys(opts.RootPath),
 		projectFiles:           indexing.NewBudget(cfg.MaxIndexFiles),
+	}
+	if drupalPlugins != nil {
+		mappings := frameworklaravel.TemplateMappings()
+		maps.Copy(mappings, frameworkdrupal.StorageMappings())
+		index.SetTemplateMappings(mappings)
+		ws.Container.SetDrupalPlugins(drupalPlugins)
 	}
 	if wpTemplates != nil {
 		types := &frameworkwordpress.TemplateTypes{Data: wpTemplates, Index: index}
@@ -291,6 +335,8 @@ func (ws *Bootstrapped) Load(ctx context.Context) error {
 	ws.ScanSymfonyCommands()
 	ws.ScanSymfonyMessageHandlers()
 	ws.ScanDrupalHooks()
+	ws.ScanDrupalPlugins()
+	ws.ScanDrupalRoutes()
 	ws.ScanShopwareEntities()
 	ws.Index.WarmSearchIndexes()
 	ws.Index.MarkReady()
@@ -320,22 +366,30 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
 		complete = indexing.WalkScope(ws.RootPath, ws.Sources, current.exclude, ws.projectFiles.Admit, func(path string) {
 			uri := symbols.PathToURI(path)
-			// Blade views declare no symbols, but a Livewire 4 single-file
-			// component's class; only their place is kept, for references
-			// and rename, and their PHP is read when it's needed.
+			// Blade views declare no symbols, but the class of a Livewire
+			// component written in its view; only their place is kept, for
+			// references and rename, and their PHP is read when it's needed.
 			if indexing.IsBlade(path) {
 				submit(func() func() {
 					var prepared *symbols.PreparedFile
+					var volt *parser.ClassNode
 					if content, err := textpos.ReadText(path); err == nil {
 						ws.ViewData.IndexFile(uri, content)
-						// A Livewire 4 single-file component's class.
-						if class, ok := livewire.ClassSource(content); ok {
+						ws.LivewireEvents.IndexFile(uri, content)
+						class, ok := livewire.ClassSource(content)
+						if !ok {
+							volt, class = livewire.FunctionalClass(uri, content)
+						}
+						if class != "" {
 							prepared = ws.Index.PrepareFile(uri, class, symbols.SourceProject)
 						}
 					}
 					return func() {
 						if prepared != nil {
 							ws.Index.CommitFile(prepared)
+						}
+						if volt != nil {
+							ws.Index.DeclareClass(uri, volt)
 						}
 						ws.Index.AddTemplateFile(uri)
 						ws.filesIndexed.Add(1)
@@ -354,7 +408,9 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 				}
 				prepared := ws.Index.PrepareFile(uri, content, symbols.SourceProject)
 				ws.ViewData.IndexFile(uri, content)
+				ws.LivewireEvents.IndexFile(uri, content)
 				ws.WordPressTemplates.IndexFile(uri, content)
+				ws.TwigData.IndexFile(uri, content)
 				ws.ValidationExtensions.IndexFile(uri, content)
 				ws.ValidationHelpers.IndexFile(uri, content)
 				return func() {
@@ -405,6 +461,7 @@ func (ws *Bootstrapped) indexUserStubs(stubsPath string) {
 		return nil
 	})
 }
+
 // FilesIndexed is how many files IndexWorkspace and the Composer pass have
 // put in the index since the workspace was made, both counted as each file
 // is committed. It only grows, so a caller reporting progress reads it at the
@@ -626,6 +683,12 @@ func (ws *Bootstrapped) ScanRoutes() error {
 	return nil
 }
 
+// AnalyzeModels gives the models of the whole project the members their
+// relations, accessors, casts and database columns make. It can take as long
+// as the database takes to answer, and an edit never waits for it, so either
+// can add a file's members last. None is lost: the analysis is marked as begun
+// before it reads a file, and its columns are kept before it adds them to a
+// model, so an edit it doesn't see finds both, in AnalyzeModelFile.
 func (ws *Bootstrapped) AnalyzeModels() {
 	ws.AnalyzeModelClasses()
 	ws.AnalyzeModelSchema()
@@ -635,13 +698,17 @@ func (ws *Bootstrapped) AnalyzeModelClasses() {
 	if ws == nil {
 		return
 	}
+	ws.modelMu.Lock()
+	ws.modelsBegun = true
+	ws.modelMu.Unlock()
 	switch config.FeatureFramework(ws.Framework) {
 	case "laravel":
-		ws.castDependents.replaceAll(models.AnalyzeEloquentModels(ws.Index, ws.RootPath))
+		models.AnalyzeEloquentModels(ws.Index, ws.RootPath, ws.castDependents.set)
 		// Livewire computed properties are members made from methods too.
-		livewire.AddAllComputedProperties(ws.Index)
+		livewire.AddAllMembers(ws.Index)
+		ws.LivewireEvents.AddVendorListeners(ws.Index)
 	case "symfony":
-		models.AnalyzeDoctrineEntities(ws.Index, ws.RootPath)
+		models.AnalyzeDoctrineEntities(ws.Index, ws.RootPath, &ws.repositories)
 	}
 }
 
@@ -650,17 +717,22 @@ func (ws *Bootstrapped) AnalyzeModelSchema() {
 		return
 	}
 	schema, _ := models.ScanSchema(ws.RootPath, ws.Framework, ws.Config(), ws.Logger, ws.SchemaCache)
-	models.InjectDatabaseSchema(ws.Index, ws.RootPath, ws.Framework, schema)
-	var migrationColumns map[string]map[string]*models.MigrationColumn
+	columns := &modelColumns{schema: schema}
 	if ws.Framework == "laravel" && (schema == nil || schema.Source != models.SchemaSourceMigrations) {
-		migrationColumns = models.ScanMigrationColumns(ws.RootPath)
-		models.InjectMigrationColumns(ws.Index, migrationColumns)
+		columns.migrations = models.ScanMigrationColumns(ws.RootPath)
 	}
+	ws.setModelColumns(columns)
+	models.InjectDatabaseSchema(ws.Index, ws.RootPath, ws.Framework, schema)
+	models.InjectMigrationColumns(ws.Index, columns.migrations)
 	ws.modelMu.Lock()
 	ws.Schema = schema
-	ws.migrationColumns = migrationColumns
-	ws.modelsAnalyzed = true
 	ws.modelMu.Unlock()
+}
+
+func (ws *Bootstrapped) setModelColumns(columns *modelColumns) {
+	ws.modelMu.Lock()
+	defer ws.modelMu.Unlock()
+	ws.modelColumns = columns
 }
 
 // ScanSymfonyBundles reads what the bundles the app enables bring: their
@@ -680,7 +752,7 @@ func (ws *Bootstrapped) ScanSymfonyCommands() {
 	if ws == nil || ws.SymfonyCommands == nil {
 		return
 	}
-	ws.SymfonyCommands.ReplaceWith(frameworksymfony.DiscoverCommands(ws.Index))
+	ws.SymfonyCommands.Scan(ws.Index)
 }
 
 // ScanSymfonyMessageHandlers finds the Messenger handlers in everything
@@ -690,7 +762,7 @@ func (ws *Bootstrapped) ScanSymfonyMessageHandlers() {
 	if ws == nil || ws.SymfonyMessageHandlers == nil {
 		return
 	}
-	ws.SymfonyMessageHandlers.ReplaceWith(frameworksymfony.DiscoverMessageHandlers(ws.Index))
+	ws.SymfonyMessageHandlers.Scan(ws.Index)
 }
 
 // ScanDrupalHooks finds the hooks a Drupal site documents in its *.api.php
@@ -700,7 +772,25 @@ func (ws *Bootstrapped) ScanDrupalHooks() {
 	if ws == nil || ws.DrupalHooks == nil {
 		return
 	}
-	ws.DrupalHooks.ReplaceWith(frameworkdrupal.DiscoverHooks(ws.Index))
+	ws.DrupalHooks.Scan(ws.Index)
+}
+
+// ScanDrupalPlugins finds the plugins a Drupal project's classes declare. It
+// reads the index only, so it runs once indexing is done.
+func (ws *Bootstrapped) ScanDrupalPlugins() {
+	if ws == nil || ws.DrupalPlugins == nil {
+		return
+	}
+	ws.DrupalPlugins.Scan(ws.Index)
+}
+
+// ScanDrupalRoutes finds the routes a Drupal project declares, in its routing
+// files and its indexed classes, so it runs once indexing is done.
+func (ws *Bootstrapped) ScanDrupalRoutes() {
+	if ws == nil {
+		return
+	}
+	ws.DrupalRoutes.Scan(ws.RootPath, ws.Index)
 }
 
 // ScanShopwareEntities finds the DAL entities a Shopware project's indexed
@@ -722,31 +812,46 @@ func (ws *Bootstrapped) UpdateFile(uri, source string) {
 	}
 	ws.AnalyzeModelFile(uri, source)
 	if config.FeatureFramework(ws.Framework) == "laravel" {
-		livewire.AddComputedProperties(ws.Index, uri)
+		livewire.AddMembers(ws.Index, uri)
 	}
 	ws.SymfonyCommands.UpdateFile(uri, source)
 	ws.SymfonyMessageHandlers.UpdateFile(ws.Index, uri)
 	ws.SymfonyForms.UpdateFile(uri)
 	ws.DrupalHooks.UpdateFile(ws.Index, uri)
+	ws.DrupalPlugins.UpdateFile(ws.Index, uri)
+	ws.DrupalRoutes.UpdateFile(ws.Index, uri)
 	ws.Container.UpdateShopwareEntities(uri)
 }
 
 // AnalyzeModelFile re-runs model analysis for the models declared in one file
 // after it was re-indexed, which drops the members model analysis added to
 // them (relations, accessors, database columns). source is the file's
-// current text. It does nothing until AnalyzeModels has run, and its work
-// grows with the file only.
+// current text. It does nothing until AnalyzeModels has begun, which then
+// reads the file itself, and its work grows with the file only.
 func (ws *Bootstrapped) AnalyzeModelFile(uri, source string) {
 	if ws == nil {
 		return
 	}
-	ws.modelMu.RLock()
-	analyzed, schema, migrationColumns := ws.modelsAnalyzed, ws.Schema, ws.migrationColumns
-	ws.modelMu.RUnlock()
-	if !analyzed {
+	begun, columns := ws.modelAnalysis()
+	if !begun {
 		return
 	}
-	ws.castDependents.set(uri, models.AnalyzeModelFile(ws.Index, ws.RootPath, ws.Framework, uri, source, schema, migrationColumns))
+	for {
+		ws.castDependents.set(uri, models.AnalyzeModelFile(ws.Index, ws.RootPath, ws.Framework, uri, source, columns.schema, columns.migrations, &ws.repositories))
+		// Columns found meanwhile may have been added to the file's models
+		// before their casts, which make a nullable column's type nullable.
+		_, latest := ws.modelAnalysis()
+		if latest == columns {
+			return
+		}
+		columns = latest
+	}
+}
+
+func (ws *Bootstrapped) modelAnalysis() (begun bool, columns *modelColumns) {
+	ws.modelMu.RLock()
+	defer ws.modelMu.RUnlock()
+	return ws.modelsBegun, ws.modelColumns
 }
 
 // SchemaIsLive reports whether the database columns given to models were

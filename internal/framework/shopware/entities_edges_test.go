@@ -47,6 +47,8 @@ class Names {
     public const PLAIN = 'swag_from_constant';
     public const ENTITY = 'Swag\Edges\ConstEntity';
     public const COMPUTED = self::PLAIN . '_x';
+    public const LOOP = self::LOOP_BACK . 'a', LOOP_BACK = self::LOOP . 'b';
+    public const CALLED = PHP_OS . '_x';
 }
 // The entity class in a constant, and no leading backslash.
 class ConstDefinition extends EntityDefinition {
@@ -58,9 +60,16 @@ class ConstDefinition extends EntityDefinition {
 class OrphanDefinition extends UnknownDefinition {
     public function getEntityName(): string { return 'swag_orphan'; }
 }
-// Names this reads nothing from.
+// A constant put together from others.
 class ComputedDefinition extends EntityDefinition {
     public function getEntityName(): string { return Names::COMPUTED; }
+}
+// Names this reads nothing from.
+class LoopDefinition extends EntityDefinition {
+    public function getEntityName(): string { return Names::LOOP; }
+}
+class CalledDefinition extends EntityDefinition {
+    public function getEntityName(): string { return Names::CALLED; }
 }
 class MissingConstantDefinition extends EntityDefinition {
     public function getEntityName(): string { return Names::NOPE; }
@@ -84,6 +93,7 @@ class StringCollectionEntity extends Entity {}
 	entities := DiscoverEntities(idx)
 	want := map[string]Entity{
 		"swag_from_constant":     {EntityClass: `Swag\Edges\ConstEntity`, CollectionClass: `Swag\Edges\ConstCollection`},
+		"swag_from_constant_x":   {EntityClass: ArrayEntityClass, CollectionClass: EntityCollectionClass},
 		"swag_string_collection": {EntityClass: `Swag\Edges\StringCollectionEntity`, CollectionClass: `Swag\Edges\StringCollection`},
 	}
 	all := entities.All()
@@ -102,9 +112,9 @@ class StringCollectionEntity extends Entity {}
 	}
 }
 
-// ReplaceWith swaps in a fresh scan; re-reading a file that defines no
-// entity, before or after, changes nothing.
-func TestEntitiesReplaceWith(t *testing.T) {
+// Scan reads every indexed file, but one updated meanwhile stays current;
+// re-reading a file that defines no entity, before or after, changes nothing.
+func TestEntitiesScan(t *testing.T) {
 	idx := entityIndex(t, map[string]string{
 		"file:///plugin/a.php": `<?php
 class ADefinition extends \Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition {
@@ -118,12 +128,24 @@ class ADefinition extends \Shopware\Core\Framework\DataAbstractionLayer\EntityDe
 	if len(entities.All()) != 0 {
 		t.Fatalf("entities from a file that defines none: %+v", entities.All())
 	}
-	entities.ReplaceWith(DiscoverEntities(idx))
+	entities.Scan(idx)
 	if _, ok := entities.Lookup("swag_a"); !ok {
-		t.Fatal("swag_a not found after ReplaceWith")
+		t.Fatal("swag_a not found after a scan")
 	}
 	entities.UpdateFile(idx, "file:///plugin/other.php")
 	if _, ok := entities.Lookup("swag_a"); !ok || len(entities.All()) != 1 {
 		t.Errorf("after re-reading an unrelated file: %+v", entities.All())
+	}
+	scan := entities.scans.Begin(&entities.mu)
+	found := DiscoverEntities(idx)
+	idx.IndexFile("file:///plugin/a.php", `<?php
+class ADefinition extends \Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition {
+    public function getEntityName(): string { return 'swag_renamed'; }
+}
+`)
+	entities.UpdateFile(idx, "file:///plugin/a.php")
+	entities.finishScan(scan, found, idx)
+	if _, ok := entities.Lookup("swag_renamed"); !ok || len(entities.All()) != 1 {
+		t.Errorf("after an edit during a scan: %+v", entities.All())
 	}
 }

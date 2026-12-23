@@ -1,6 +1,7 @@
 package laravel
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,8 @@ type TypedInputs struct {
 	// This is the Livewire component the view belongs to, which `$this`
 	// is in it, or "".
 	This string
+	// ThisOnly is set when the view is never anything but This's.
+	ThisOnly bool
 	// Complete is set when every place that renders the view is known and
 	// all the data it gets can be read (see ViewInputs).
 	Complete bool
@@ -106,6 +109,7 @@ func (t *ViewTypes) of(uri string, st *typingState) TypedInputs {
 	}
 	complete := in.Complete
 	this := livewire.ViewComponent(t.Index, uri)
+	only := this != "" // its class is the view's own
 	for _, class := range in.Classes {
 		if this == "" && livewire.IsComponent(t.Index, class) {
 			this = class
@@ -115,12 +119,24 @@ func (t *ViewTypes) of(uri string, st *typingState) TypedInputs {
 			complete = false
 		}
 	}
+	if this == "" {
+		// Part of the view of a component whose class is in the view itself,
+		// or beside it.
+		for _, from := range t.Data.origins(uri, "").views {
+			if this = livewire.ViewComponent(t.Index, from); this != "" {
+				break
+			}
+		}
+	}
 	if this != "" {
 		// A Livewire view gets the component's public properties, and
 		// data Livewire adds that the server doesn't follow.
-		t.addLivewireVars(collector, this, st)
+		t.addLivewireVars(collector, uri, this, st)
+		t.addWithData(collector, uri, this, st)
+		only = only || t.Data.RenderedOnlyBy(view, this)
 		complete = false
 	}
+	t.addPaginator(collector, view)
 	if strings.HasPrefix(view, "components.") && t.Read != nil {
 		// An anonymous component's @props, typed from their defaults.
 		if uri, ok := t.viewURI(view); ok {
@@ -131,7 +147,7 @@ func (t *ViewTypes) of(uri string, st *typingState) TypedInputs {
 		}
 	}
 	delete(st.visiting, view)
-	result := TypedInputs{Vars: collector.vars(), This: this, Complete: complete}
+	result := TypedInputs{Vars: collector.vars(), This: this, ThisOnly: only, Complete: complete}
 
 	t.mu.Lock()
 	if t.cache == nil || len(t.cache) >= maxViewTypes {
@@ -264,8 +280,9 @@ func (t *ViewTypes) addClassVars(c *varCollector, class string, st *typingState)
 }
 
 // addLivewireVars adds the public properties of a Livewire component, the
-// variables of its view, first.
-func (t *ViewTypes) addLivewireVars(c *varCollector, class string, st *typingState) {
+// variables of its view, first. One the view uploads files to holds them.
+func (t *ViewTypes) addLivewireVars(c *varCollector, uri, class string, st *typingState) {
+	uploads := t.Data.uploadsOf(uri)
 	var props []*symbols.Symbol
 	for _, m := range t.Index.GetClassMembers(class) {
 		if livewire.IsViewProperty(m) {
@@ -275,9 +292,64 @@ func (t *ViewTypes) addLivewireVars(c *varCollector, class string, st *typingSta
 	c.first(func() {
 		for _, m := range props {
 			site := ViewVar{Name: strings.TrimPrefix(m.Name, "$"), URI: m.URI, Line: m.Range.Start.Line, Col: m.Range.Start.Character, EndCol: m.Range.End.Character}
-			c.add(site, t.qualify(m.Type, m.URI, st))
+			typ := t.qualify(m.Type, m.URI, st)
+			if several, ok := uploads[site.Name]; ok {
+				typ = livewire.UploadType(m, typ, several)
+			}
+			c.add(site, typ)
 		}
 	})
+}
+
+// addWithData adds what a Livewire component's with() gives its view: the
+// method of a Livewire 4 or Volt class, or the function of Volt's.
+func (t *ViewTypes) addWithData(c *varCollector, uri, class string, st *typingState) {
+	// The class of a single-file component is in the view. Another file may
+	// hold one of the same name, as it has none of its own.
+	if !slices.ContainsFunc(t.Index.GetFileSymbols(uri), func(s *symbols.Symbol) bool { return s.FQN == class }) {
+		if sym := t.Index.Lookup(class); sym != nil {
+			uri = sym.URI
+		}
+	}
+	src := t.source(uri)
+	lines := blade.NewLines(src)
+	for _, d := range livewire.WithData(src, class) {
+		site := ViewVar{Name: d.Name, URI: uri, Expr: src[d.Value.Start:d.Value.End]}
+		site.Line, site.Col = lines.Position(d.Key.Start)
+		site.EndCol = site.Col + d.Key.End - d.Key.Start
+		site.ExprLine, site.ExprCol = lines.Position(d.Value.Start)
+		c.add(site, t.siteType(site, st))
+	}
+}
+
+// addPaginator adds what a paginator's links() passes the view it renders:
+// the ones published from Laravel and Livewire.
+func (t *ViewTypes) addPaginator(c *varCollector, view string) {
+	name, ok := strings.CutPrefix(view, "vendor.livewire.")
+	if !ok {
+		name, ok = strings.CutPrefix(view, "vendor.pagination.")
+	}
+	if !ok || t.Index == nil {
+		return
+	}
+	simple := strings.HasPrefix(name, "simple-")
+	classes := []string{"LengthAwarePaginator"}
+	if simple {
+		classes = []string{"Paginator", "CursorPaginator"}
+	}
+	for _, class := range classes {
+		class = `Illuminate\Pagination\` + class
+		render := t.Index.Lookup(class + "::render")
+		if render == nil {
+			continue
+		}
+		site := ViewVar{Name: "paginator", URI: render.URI, Line: render.Range.Start.Line, Col: render.Range.Start.Character, EndCol: render.Range.End.Character}
+		c.add(site, class)
+		if !simple {
+			site.Name = "elements"
+			c.add(site, "array")
+		}
+	}
 }
 
 // scalarTypes are the type names that aren't classes.

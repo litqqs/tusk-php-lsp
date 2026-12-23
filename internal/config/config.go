@@ -96,6 +96,12 @@ type InlayHintsConfig struct {
 	SuppressNameMatch   bool `json:"suppressNameMatch"`
 }
 
+// CodeLensConfig controls the reference and implementation counts shown above
+// declarations.
+type CodeLensConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
 // AutoImportConfig controls the `use` statements completion adds.
 type AutoImportConfig struct {
 	// AliasStyle is how a class is imported when its short name is already
@@ -152,6 +158,7 @@ type Config struct {
 	// "8.6" so the resolution chain can skip the default correctly.
 	phpVersionExplicitlySet bool
 	unknownKeys             []error
+	refusedPaths            []error
 	Framework               string          `json:"framework"`
 	ExcludePaths            []string        `json:"excludePaths"`
 	DiagnosticsEnabled      bool            `json:"diagnosticsEnabled"`
@@ -175,6 +182,7 @@ type Config struct {
 	// limit (the native default). Composer dependencies aren't counted.
 	MaxIndexFiles             int                 `json:"maxIndexFiles"`
 	InlayHints                InlayHintsConfig    `json:"inlayHints"`
+	CodeLens                  CodeLensConfig      `json:"codeLens"`
 	AutoImport                AutoImportConfig    `json:"autoImport"`
 	PHPManualLocale           string              `json:"php_manual_locale,omitempty"`
 	PHPManualOpenOnDefinition bool                `json:"php_manual_open_on_definition,omitempty"`
@@ -199,6 +207,7 @@ func (c *Config) SetDiagnosticRulesJSON(raw string) error {
 
 func (c *Config) Problems() []error {
 	problems := append(slices.Clone(c.DiagnosticIgnore.Invalid), c.unknownKeys...)
+	problems = append(problems, c.refusedPaths...)
 	if c.PHPStanTimeoutMs < 0 {
 		problems = append(problems, negativeTimeout("phpstanTimeoutMs", c.PHPStanTimeoutMs))
 	}
@@ -287,6 +296,7 @@ func DefaultConfig() *Config {
 			SuppressSingleParam: true,
 			SuppressNameMatch:   true,
 		},
+		CodeLens:   CodeLensConfig{Enabled: true},
 		AutoImport: AutoImportConfig{AliasStyle: "suffix"},
 		Composer: ComposerConfig{
 			Hover: ComposerHoverConfig{Enable: true, CacheTTLHours: 6, RequestTimeoutMs: 3000},
@@ -318,6 +328,7 @@ func LoadFromFile(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	cfg.unknownKeys = unknownKeys(data, reflect.TypeFor[Config](), "")
+	cfg.refuseProjectPaths(filepath.Dir(path))
 	// Detect which keys were explicitly present in the file so the profile
 	// resolution chain can distinguish "file-set" from "default" values.
 	var keys map[string]json.RawMessage
@@ -344,6 +355,9 @@ func (c *Config) mergeClientOptions(opts *ClientOptions) {
 	if opts.PHPVersion != "" {
 		c.PHPVersion = opts.PHPVersion
 		c.phpVersionExplicitlySet = true
+	}
+	if opts.PHPBinary != "" {
+		c.PHPBinary = opts.PHPBinary
 	}
 	if len(opts.Extensions) > 0 {
 		c.Extensions = opts.Extensions
@@ -419,6 +433,9 @@ func (c *Config) mergeClientOptions(opts *ClientOptions) {
 		if ih.SuppressNameMatch != nil {
 			c.InlayHints.SuppressNameMatch = *ih.SuppressNameMatch
 		}
+	}
+	if opts.CodeLens != nil && opts.CodeLens.Enabled != nil {
+		c.CodeLens.Enabled = *opts.CodeLens.Enabled
 	}
 	if opts.AutoImport != nil && opts.AutoImport.AliasStyle != "" {
 		c.AutoImport.AliasStyle = opts.AutoImport.AliasStyle

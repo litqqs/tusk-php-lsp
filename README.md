@@ -30,7 +30,7 @@
 |   |   |
 |---|---|
 | ⚡ **First answer in 116 ms** | On the 23,800-file Filament demo app, Tusk PHP answers its first cross-file request in 116 ms and peaks at 279 MB. Intelephense needs 5.7 s and 1118 MB. [See the benchmarks](#benchmarks). |
-| 🧠 **Understands your framework** | `app('request')->`, `$container->get(...)`, `#[Autowire]` and interface bindings resolve to the concrete class, for completion, hover and go-to-definition. |
+| 🧠 **Understands your framework** | `app('request')->`, `$container->get(...)`, `#[Autowire]` and interface bindings resolve to the concrete class, also through your own `resolve($class)` helpers that call the container, for completion, hover and go-to-definition. |
 | 🌍 **Works where you work** | Local projects, **Remote SSH** in VS Code and Zed, **vscode.dev** (in the browser, through WebAssembly), and any editor that speaks LSP. |
 | 🤖 **Talks to your AI agent** | `tusk-php mcp` gives Claude Code, Codex and Cursor the same index your editor uses: symbols, diagnostics, routes, models, test coverage and your database schema. Claude Code gets it all from one [plugin](https://github.com/Tusk-PHP/claude-plugin). |
 
@@ -74,10 +74,10 @@ Zed (as a dev extension for now), installing without a package manager, building
 **Navigate and understand**
 - Completion that follows method chains through return types and docblocks, and adds the `use` line for you.
 - Hover with signatures, docblocks, inheritance and container bindings; the PHP manual's description of built-ins, with a php.net link.
-- Go to definition, declaration, type definition and implementation; find references, type and call hierarchy, symbols, signature help, inlay hints and clickable `require` paths.
+- Go to definition, declaration, type definition and implementation; find references, type and call hierarchy, symbols, signature help, inlay hints, reference and implementation counts above declarations, and clickable `require` paths.
 
 **Refactor**
-- Rename variables, classes, methods and properties across the workspace, Blade views included.
+- Rename variables, classes, methods and properties across the workspace, Blade views included, with the `wire:` attributes and tags of a Livewire component.
 - Linked editing: edit a local variable or parameter and its other occurrences in the function, closure or arrow function change as you type.
 - Move a class to another namespace, file and references with it; organize imports.
 - Generate constructors, getters and setters, implement missing methods, extract or inline a variable.
@@ -94,11 +94,11 @@ Zed (as a dev extension for now), installing without a package manager, building
 **Frameworks**
 - **Laravel**: container bindings, `config()`, `env()`, routes, views, translations, Gate abilities and middleware; Eloquent chains, relations, casts and scopes; Blade views, components and Livewire.
 - **Filament**: closure parameters Filament injects (`$record`, `$get`, `$set`, …) typed, and form field names in `$get()` and `$set()` completed and linked.
-- **Symfony**: services from YAML, XML, PHP config and autowiring (`#[Autowire]`, `APP_ENV`), including those your bundles register (`form.factory`, `router`, …) and the ids Sylius' ResourceBundle generates (`sylius.repository.promotion`, …); container parameters and `.env` keys, in PHP and in `%…%` references in YAML config; routes and translations, your bundles' included; Twig template names, form type options and Messenger handlers, with dispatched messages no handler takes reported; console commands.
+- **Symfony**: services from YAML, XML, PHP config and autowiring (`#[Autowire]`, `APP_ENV`), including those your bundles register (`form.factory`, `router`, …) and the ids Sylius' ResourceBundle generates (`sylius.repository.promotion`, …); container parameters and `.env` keys, in PHP and in `%…%` references in YAML config; routes and translations, your bundles' included; Twig template names, and inside `.twig` templates the variables your controllers and emails pass them, with their getters and properties (in editors that open `.twig` files with Tusk PHP); form type options and Messenger handlers, with dispatched messages no handler takes reported; console commands.
 - **Magento 2**: generated factories and proxies, `ObjectManager::get()`, and `di.xml`: preferences answer an interface's missing methods, and references find the plugins and types it wires; `$block` in a template is the block class layout XML renders it with.
 - **WordPress**: sites, plugins and themes detected on their own; `global $wpdb` and core's other globals typed; a template's variables typed from the `wc_get_template()`, `load_template()` and `get_template_part()` calls that render it; WP-CLI's API known without installing it.
-- **Drupal**: sites, and modules, themes and profiles opened on their own, detected; `.module`, `.install`, `.theme` and `.inc` files read as PHP; services from every module's `*.services.yml`, with `\Drupal::service()` and `$container->get()` typed; hooks linked to their `hook_<name>()` documentation and implementations, from `#[Hook]` methods, `mymodule_<hook>()` functions and `invokeAll()` or `alter()` calls.
-- **Shopware 6**: shops and plugins detected, with every Symfony feature and plugins' service configuration read; DAL repositories (`product.repository`, …) typed by their entity, however they're injected; plugin and core config keys in `SystemConfigService` completed and linked to their `config.xml` field.
+- **Drupal**: sites, and modules, themes and profiles opened on their own, detected; `.module`, `.install`, `.theme` and `.inc` files read as PHP; services from every module's `*.services.yml`, with `\Drupal::service()` and `$container->get()` typed; hooks linked to their `hook_<name>()` documentation and implementations, from `#[Hook]` methods, `mymodule_<hook>()` functions and `invokeAll()` or `alter()` calls; plugin ids completed and linked to their class, in `createInstance()`, `getDefinition()` and `hasDefinition()` calls and in a render array's `'#type'`; entities typed from their entity type id, so `getStorage('node')->load()` gives a `Node`, with the ids completed and linked to their class; route names completed and linked to where they're declared (`*.routing.yml`, `#[Route]`, an entity type's links), in `Url::fromRoute()`, `setRedirect()` and the like, `getRouteName()` comparisons and `*.links.*.yml`; a routing file's controllers, forms and access checks linked to their class and method.
+- **Shopware 6**: shops and plugins detected, with every Symfony feature and plugins' service configuration read; DAL repositories (`product.repository`, …) typed by their entity, however they're injected; DAL fields and associations completed in a `Criteria`, dotted paths included, and linked to their definition; plugin and core config keys in `SystemConfigService` completed and linked to their `config.xml` field.
 
 **In your editor and beyond**
 - **VS Code**: bundled server, runs on vscode.dev and over Remote SSH, test coverage from Pest and PHPUnit Clover reports on hover and in a Show Test Coverage command, plus Restart and Re-index.

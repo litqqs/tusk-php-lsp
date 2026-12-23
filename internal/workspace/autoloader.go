@@ -65,7 +65,14 @@ func (l autoloader) Loaded(class symbols.LoadedClass) {
 	if class.From != symbols.SourceProject {
 		return
 	}
-	l.ws.castDependents.set(class.URI, models.AnalyzeModelFile(l.ws.Index, l.ws.RootPath, l.ws.Framework, class.URI, class.Source, nil, nil))
+	l.ws.castDependents.set(class.URI, models.AnalyzeModelFile(l.ws.Index, l.ws.RootPath, l.ws.Framework, class.URI, class.Source, nil, nil, &l.ws.repositories))
+}
+
+// Covers reports whether the file at uri is the project's: one its walk
+// reaches, or one of its Composer dependencies.
+func (ws *Bootstrapped) Covers(uri string) bool {
+	path, err := symbols.URIToPath(uri)
+	return err == nil && ws.walkerReaches(path) || ws.IsVendorFile(uri)
 }
 
 func (ws *Bootstrapped) walkerReaches(path string) bool {

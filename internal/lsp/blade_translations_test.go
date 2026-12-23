@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Tusk-PHP/lsp/internal/symbols"
 )
@@ -41,12 +40,11 @@ func bladeTranslationWorkspace(t *testing.T, view string) (h *lspHarness, viewUR
 		"rootUri": symbols.PathToURI(root), "capabilities": map[string]interface{}{}, "processId": nil,
 	}))
 	h.notify("initialized", map[string]interface{}{})
-	time.Sleep(500 * time.Millisecond)
+	h.await("indexing", h.server.mainFolder().indexed)
 	viewURI = symbols.PathToURI(viewPath)
 	h.notify("textDocument/didOpen", map[string]interface{}{
 		"textDocument": map[string]interface{}{"uri": viewURI, "languageId": "blade", "version": 1, "text": view},
 	})
-	time.Sleep(200 * time.Millisecond)
 	return h, viewURI, langPath
 }
 
@@ -91,5 +89,27 @@ func TestBladeTranslationDirectivesGoToDefinition(t *testing.T) {
 	request(t, h, "textDocument/definition", viewURI, posOf(t, view, "messages.welcome']", 10), nil, &none)
 	if none != nil {
 		t.Errorf("the replacements of a block @lang are not a key: got %v", none)
+	}
+}
+
+func TestBladeConfigKeyDefinition(t *testing.T) {
+	t.Parallel()
+	view := "<p>{{ config('messages.apples') }}</p>\n"
+	h, viewURI, langPath := bladeTranslationWorkspace(t, view)
+	defer h.close()
+	configPath := filepath.Join(filepath.Dir(langPath), "..", "..", "config", "messages.php")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte(bladeTranslations), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var loc struct {
+		URI   string
+		Range struct{ Start struct{ Line, Character int } }
+	}
+	request(t, h, "textDocument/definition", viewURI, posOf(t, view, "messages.apples", 3), nil, &loc)
+	if loc.URI != symbols.PathToURI(filepath.Clean(configPath)) || loc.Range.Start.Line != 4 || loc.Range.Start.Character != 5 {
+		t.Errorf("definition of a config key in a view = %+v, want its line in config/messages.php", loc)
 	}
 }
