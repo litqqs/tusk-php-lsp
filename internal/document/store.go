@@ -29,6 +29,12 @@ func (d *Snapshot) setText(exact string) {
 	d.exact, d.Text = exact, textpos.CoreText(exact)
 }
 
+// LineEnding is the line ending of the text as the editor has it, which Text
+// no longer tells when it is a lone \r.
+func (d Snapshot) LineEnding() string {
+	return textpos.LineEnding(d.exact)
+}
+
 func (d Snapshot) Diverged() bool {
 	return d.diverged
 }
@@ -41,17 +47,19 @@ type Store struct {
 	mu       sync.RWMutex
 	docs     map[string]Snapshot
 	unsaved  map[string]bool
+	saved    map[string]string // URI → its text at the last save since it was opened
 	revision uint64
 }
 
 func NewStore() *Store {
-	return &Store{docs: make(map[string]Snapshot), unsaved: make(map[string]bool)}
+	return &Store{docs: make(map[string]Snapshot), unsaved: make(map[string]bool), saved: make(map[string]string)}
 }
 
 func (s *Store) Open(uri string, version int, text string, unsaved bool) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.unsaved[uri] = unsaved
+	delete(s.saved, uri)
 	return s.putLocked(newSnapshot(uri, version, text))
 }
 
@@ -92,18 +100,24 @@ func (s *Store) MarkSaved(uri string) bool {
 	return s.markSavedLocked(uri)
 }
 
+// Saved is the text the open document at uri had when it was last saved,
+// whatever was typed since; none when it wasn't saved since it was opened.
+func (s *Store) Saved(uri string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	text, ok := s.saved[uri]
+	return text, ok
+}
+
 func (s *Store) Save(uri, text string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.markSavedLocked(uri) {
-		return false
-	}
-	doc := s.docs[uri]
-	if doc.exact != text {
+	doc, open := s.docs[uri]
+	if open && doc.exact != text {
 		doc.setText(text)
 		s.putLocked(doc)
 	}
-	return true
+	return s.markSavedLocked(uri)
 }
 
 func (s *Store) Current(doc Snapshot) bool {
@@ -114,10 +128,12 @@ func (s *Store) Current(doc Snapshot) bool {
 }
 
 func (s *Store) markSavedLocked(uri string) bool {
-	if _, open := s.unsaved[uri]; !open {
+	doc, open := s.docs[uri]
+	if !open {
 		return false
 	}
 	s.unsaved[uri] = false
+	s.saved[uri] = doc.Text
 	return true
 }
 
@@ -126,6 +142,7 @@ func (s *Store) Close(uri string) (unsaved bool) {
 	defer s.mu.Unlock()
 	unsaved = s.unsaved[uri]
 	delete(s.unsaved, uri)
+	delete(s.saved, uri)
 	delete(s.docs, uri)
 	return unsaved
 }

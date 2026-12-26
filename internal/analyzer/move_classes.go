@@ -4,11 +4,8 @@ import (
 	"cmp"
 	"context"
 	"maps"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	"github.com/Tusk-PHP/lsp/internal/parser"
@@ -89,8 +86,8 @@ func (m *classMoves) mentionedIn(source string) bool {
 
 // moveClasses returns the edits that give the moved classes their new names
 // in the files that declare them and wherever the project's files and
-// templates refer to them. Vendor files are never edited. Files are read on
-// one worker per CPU, which stop taking files once ctx is done.
+// templates refer to them. Vendor files are never edited. It stops taking
+// files once ctx is done.
 func (a *Analyzer) moveClasses(ctx context.Context, moves *classMoves, readDocument func(string) string) map[string][]protocol.TextEdit {
 	changes := make(map[string][]protocol.TextEdit)
 	if len(moves.files) == 0 {
@@ -102,20 +99,15 @@ func (a *Analyzer) moveClasses(ctx context.Context, moves *classMoves, readDocum
 	code := len(uris)
 	uris = append(uris, a.index.TemplateFileURIs()...)
 	found := make([][]protocol.TextEdit, len(uris))
-	next := atomic.Int64{}
-	var wg sync.WaitGroup
-	for range min(runtime.GOMAXPROCS(0), len(uris)) {
-		wg.Go(func() {
-			for i := int(next.Add(1) - 1); i < len(uris) && ctx.Err() == nil; i = int(next.Add(1) - 1) {
-				if i < code {
-					found[i] = a.moveClassesInFile(moves, uris[i], a.projectSource(uris[i], readDocument))
-				} else {
-					found[i] = a.moveClassesInTemplate(moves, uris[i], readDocument)
-				}
+	a.scanFiles(ctx, len(uris), func(next func() (int, bool)) {
+		for i, ok := next(); ok; i, ok = next() {
+			if i < code {
+				found[i] = a.moveClassesInFile(moves, uris[i], a.projectSource(uris[i], readDocument), nil)
+			} else {
+				found[i] = a.moveClassesInTemplate(moves, uris[i], readDocument)
 			}
-		})
-	}
-	wg.Wait()
+		}
+	})
 	for i, edits := range found {
 		if len(edits) > 0 {
 			changes[uris[i]] = edits
@@ -124,7 +116,9 @@ func (a *Analyzer) moveClasses(ctx context.Context, moves *classMoves, readDocum
 	return changes
 }
 
-func (a *Analyzer) moveClassesInFile(moves *classMoves, uri, source string) []protocol.TextEdit {
+// moveClassesInFile returns the edits for one file. quoteAt is set for the PHP
+// of a Blade view (see movedNames).
+func (a *Analyzer) moveClassesInFile(moves *classMoves, uri, source string, quoteAt func(uint32) string) []protocol.TextEdit {
 	move, moved := moves.files[uri]
 	if source == "" || !moved && !moves.mentionedIn(source) {
 		return nil
@@ -136,7 +130,7 @@ func (a *Analyzer) moveClassesInFile(moves *classMoves, uri, source string) []pr
 	}
 	f := &movedNames{
 		index: a.index, moves: moves, own: move, source: source, lines: ast.NewLines(source), tree: tree, file: file,
-		blocks: make(map[*parser.NamespaceNode]*movedBlock),
+		blocks: make(map[*parser.NamespaceNode]*movedBlock), quoteAt: quoteAt,
 	}
 	return f.edit()
 }
@@ -155,12 +149,25 @@ func (a *Analyzer) moveClassesInTemplate(moves *classMoves, uri string, readDocu
 		return nil
 	}
 	doc := blade.Compile(source)
+	quoteAt := func(php uint32) string {
+		at, _ := doc.TemplateOffset(int(php))
+		before := strings.TrimSuffix(source[:at], `\`)
+		if quote := before[max(len(before)-1, 0):]; quote == "'" || quote == `"` {
+			return quote
+		}
+		return ""
+	}
 	var edits []protocol.TextEdit
-	for _, e := range a.moveClassesInFile(moves, uri, doc.PHP) {
+	for _, e := range a.moveClassesInFile(moves, uri, doc.PHP, quoteAt) {
 		from, to := e.Range.Start, e.Range.End
 		startLine, startCol, endLine, endCol, ok := doc.TemplateRange(from.Line, from.Character, to.Line, to.Character)
-		if !ok || startLine != endLine || endCol-startCol != to.Character-from.Character {
-			continue
+		if from.Line == to.Line {
+			ok = ok && endCol-startCol == to.Character-from.Character
+		} else {
+			ok = ok && endCol == to.Character
+		}
+		if !ok || endLine-startLine != to.Line-from.Line {
+			continue // part of it is generated
 		}
 		e.Range = protocol.Range{Start: protocol.Position{Line: startLine, Character: startCol}, End: protocol.Position{Line: endLine, Character: endCol}}
 		edits = append(edits, e)
@@ -178,8 +185,12 @@ type movedNames struct {
 	tree   *ast.File
 	file   *parser.FileNode
 	blocks map[*parser.NamespaceNode]*movedBlock
-	refs   []classRef
-	edits  []protocol.TextEdit
+	// quoteAt is the quote around the import whose name starts at an offset,
+	// when a Blade view wrote it as an `@use('…')` directive, and "" for a
+	// PHP statement. It is nil for a PHP file.
+	quoteAt func(uint32) string
+	refs    []classRef
+	edits   []protocol.TextEdit
 }
 
 // classRef is a class name written in code or in a doc comment.
@@ -242,6 +253,7 @@ func cutNamespace(fqn, namespace string) (string, bool) {
 
 func (f *movedNames) edit() []protocol.TextEdit {
 	f.collectRefs()
+	f.aliasedNames()
 	f.claimKeptNames()
 	f.declarations(f.tree.Stmts)
 	for _, ref := range f.refs {
@@ -316,7 +328,9 @@ func (f *movedNames) addRef(span ast.Span, written string) {
 			if class == nil {
 				return
 			}
-			ref.target = class.FQN
+			if token.EqualFold(class.FQN, ref.fqn) { // not an alias of the class
+				ref.target = class.FQN
+			}
 		}
 	}
 	f.refs = append(f.refs, ref)
@@ -459,18 +473,25 @@ func (f *movedNames) use(use *ast.Use) {
 		alias := ""
 		switch {
 		case realiased:
-			alias = " as " + realias
+			alias = realias
 		case item.Alias != nil:
-			alias = " as " + local
+			alias = local
 		default:
 			alias = f.importedName(block, fqn, target)
 		}
 		if name, ok := cutNamespace(target, prefix); ok {
-			kept = append(kept, name+alias)
-			inPlace = append(inPlace, rewrite{ast.Span{Start: item.Name.Start, End: item.End}, name + alias})
+			kept = append(kept, aliased(name, alias))
+			switch {
+			case item.Alias != nil && !realiased:
+				inPlace = append(inPlace, rewrite{item.Name.Span, name})
+			case prefix == "":
+				inPlace = append(inPlace, rewrite{ast.Span{Start: item.Name.Start, End: item.End}, f.imported(name, alias, item.Name.Start)})
+			default:
+				inPlace = append(inPlace, rewrite{ast.Span{Start: item.Name.Start, End: item.End}, aliased(name, alias)})
+			}
 			continue
 		}
-		pulled = append(pulled, "use "+target+alias+";")
+		pulled = append(pulled, f.imported(target, alias, use.Prefix.Start))
 	}
 	if len(pulled) == 0 {
 		for _, r := range inPlace {
@@ -479,19 +500,52 @@ func (f *movedNames) use(use *ast.Use) {
 		return
 	}
 	if len(kept) > 0 {
-		open, separator, end := "{", ", ", "};"
+		open, separator, end := "{", ", ", "}"
 		if strings.Contains(use.Text(f.source), "\n") {
-			open, separator, end = "{\n    ", ",\n    ", ",\n};"
+			open, separator, end = "{\n    ", ",\n    ", ",\n}"
 		}
-		group := "use " + prefix + `\` + open + strings.Join(kept, separator) + end
+		group := prefix + `\` + open + strings.Join(kept, separator) + end
 		pulled = append([]string{group}, pulled...)
 	}
-	f.replace(use.Span, strings.Join(pulled, "\n"))
+	if quote := f.directiveQuote(use.Prefix.Start); quote != "" {
+		// Only what the quotes hold is the view's own text, so the edit
+		// closes the first directive and leaves the last one open.
+		group := ast.Span{Start: use.Prefix.Start, End: use.Start + uint32(strings.LastIndexByte(use.Text(f.source), '}')) + 1}
+		f.replace(group, strings.Join(pulled, quote+")\n@use("+quote))
+		return
+	}
+	f.replace(use.Span, "use "+strings.Join(pulled, ";\nuse ")+";")
+}
+
+// directiveQuote is quoteAt, and "" in a PHP file.
+func (f *movedNames) directiveQuote(start uint32) string {
+	if f.quoteAt == nil {
+		return ""
+	}
+	return f.quoteAt(start)
+}
+
+// aliased is an import of name in PHP, under alias unless that is empty.
+func aliased(name, alias string) string {
+	if alias == "" {
+		return name
+	}
+	return name + " as " + alias
+}
+
+// imported is aliased for an import of its own, at offset start: a Blade
+// directive takes the alias as a second argument.
+func (f *movedNames) imported(name, alias string, start uint32) string {
+	quote := f.directiveQuote(start)
+	if alias == "" || quote == "" {
+		return aliased(name, alias)
+	}
+	return name + quote + ", " + quote + alias
 }
 
 // importedName settles the short name code uses for the moved class fqn,
-// imported without an alias: its new one, or the old one through the alias
-// importedName returns when the block has another use for the new one.
+// imported without an alias: its new one, or, when the block has another use
+// for that, the old one, which it returns as the alias the import needs.
 func (f *movedNames) importedName(block *movedBlock, fqn, target string) string {
 	key, old, short := token.FoldName(fqn), shortName(fqn), shortName(target)
 	if block.claim(short, target) {
@@ -499,7 +553,7 @@ func (f *movedNames) importedName(block *movedBlock, fqn, target string) string 
 		return ""
 	}
 	block.imports[key] = old
-	return " as " + old
+	return old
 }
 
 // spelling is how ref is written after the moves, "" to leave it alone.

@@ -134,6 +134,37 @@ func TestUseMapsItsClassToTheTemplate(t *testing.T) {
 	}
 }
 
+func TestUseImportsAGroup(t *testing.T) {
+	for src, want := range map[string]string{
+		`@use('App\Models\{Post, Tag}')`:             `use App\Models\{Post, Tag};`,
+		`@use( "\App\Models\{Post as P,Sub\Tag,}" )`: `use App\Models\{Post as P,Sub\Tag,};`,
+		"@use('App\\Models\\{\n  Post,\n  Tag\n}')":  "use App\\Models\\{\n  Post,\n  Tag\n};",
+	} {
+		doc := Compile(src)
+		at := strings.Index(doc.PHP, want)
+		if at < 0 {
+			t.Errorf("%s: want %s in\n%s", src, want, doc.PHP)
+			continue
+		}
+		if file := parser.ParseFile(doc.PHP, token.Latest); len(file.Errors) > 0 {
+			t.Errorf("%s: syntax errors %v", src, file.Errors)
+		}
+		for _, name := range []string{`App\Models`, "Post", "Tag"} {
+			if off, ok := doc.TemplateOffset(at + strings.Index(want, name)); !ok || !strings.HasPrefix(src[off:], name) {
+				t.Errorf("%s: %s maps to %d (%v)", src, name, off, ok)
+			}
+		}
+	}
+	for _, src := range []string{
+		`@use('App\Models\{}')`, `@use('App\Models\{Post')`, `@use('App\Models{Post}')`, `@use('{Post}')`,
+		`@use('App\{A\{B}}')`, `@use('App\{A}', 'B')`, `@use('App\{A;B}')`, `@use('A\B', 'C', 'D')`, `@use('A B')`, `@use($a)`,
+	} {
+		if php := Compile(src).PHP; strings.Contains(php, "use ") {
+			t.Errorf("%s: imports something:\n%s", src, php)
+		}
+	}
+}
+
 func TestCompileUnbalancedIsFlat(t *testing.T) {
 	doc := Compile("@if($a)\n{{ $b }}\n@foreach($c as $d)\n@endif")
 	if doc.Structured {
@@ -195,6 +226,42 @@ func BenchmarkCompile(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		Compile(tpl)
+	}
+}
+
+func TestPHPRangeCoversTheTextCopiedFromATemplateRange(t *testing.T) {
+	tpl := "<p>\n  {{ $user->name }} é {{ $b }}\n</p>\n@if($a)\n@endif\n"
+	doc := Compile(tpl)
+	const past = 1 << 40
+	for name, c := range map[string]struct {
+		sl, sc, el, ec int
+		want           string
+	}{
+		"part of an echo":           {1, 6, 1, 10, "user"},
+		"several echoes":            {1, 7, 2, 0, "ser->name );echo ( $b "},
+		"from HTML into an echo":    {0, 0, 1, 10, " $user"},
+		"past the end of the line":  {1, 24, 1, past, " $b "},
+		"past the end of the file":  {3, 0, past, past, "$a"},
+		"a line before the first":   {-1, 0, 1, 10, " $user"},
+		"HTML":                      {2, 0, 3, 0, ""},
+		"between echoes":            {1, 19, 1, 20, ""},
+		"no columns":                {1, 6, 1, 6, ""},
+		"an end before the start":   {3, 0, 1, 0, ""},
+		"after the end of the file": {past, 0, past, 9, ""},
+	} {
+		sl, sc, el, ec, ok := doc.PHPRange(c.sl, c.sc, c.el, c.ec)
+		if ok != (c.want != "") {
+			t.Errorf("%s: ok = %v", name, ok)
+		}
+		if !ok {
+			continue
+		}
+		if got := doc.PHP[doc.phpLines[sl]+sc : doc.phpLines[el]+ec]; got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+	if _, _, _, _, ok := Compile("<p></p>").PHPRange(0, 0, 1, 0); ok {
+		t.Error("a template without PHP has a PHP range")
 	}
 }
 

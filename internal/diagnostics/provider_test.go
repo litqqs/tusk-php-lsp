@@ -355,9 +355,10 @@ $name = "unterminated;
 	p.mu.Unlock()
 
 	diags := p.Analyze(uri, source)
-	// 4 pre-existing diagnostics + 1 unused-variable for $name (assigned but not read)
-	if len(diags) != 5 {
-		t.Fatalf("expected 5 diagnostics, got %d: %#v", len(diags), diags)
+	// The syntax error and the 3 saved findings. $name is never read, but it is
+	// a top-level variable, which an including file may read.
+	if len(diags) != 4 {
+		t.Fatalf("expected 4 diagnostics, got %d: %#v", len(diags), diags)
 	}
 
 	syntax := filterByCode(diags, "syntax-error")
@@ -385,10 +386,15 @@ $name = "unterminated;
 func TestToolResultsCaching(t *testing.T) {
 	p := newTestProvider()
 	uri := "file:///test.php"
+	source := `<?php
+class Foo {
+    public function bar(): void {}
+}
+`
 
 	// Simulate cached tool results
 	p.mu.Lock()
-	p.toolResults[uri] = []Diagnostic{
+	p.toolResults[uri] = toolFindings{source: source, diags: []Diagnostic{
 		{
 			Range:    textpos.Range{Start: textpos.Position{Line: 5, Character: 0}},
 			Severity: rule.SeverityError,
@@ -396,14 +402,9 @@ func TestToolResultsCaching(t *testing.T) {
 			Message:  "Test error",
 			Code:     "test.error",
 		},
-	}
+	}}
 	p.mu.Unlock()
 
-	source := `<?php
-class Foo {
-    public function bar(): void {}
-}
-`
 	diags := p.Analyze(uri, source)
 	phpstanDiags := filterBySource(diags, "phpstan")
 	if len(phpstanDiags) != 1 {

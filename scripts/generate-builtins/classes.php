@@ -23,8 +23,8 @@ PHP;
 /**
  * PHP code, run in each build, that defines $type, the declared type of a
  * reflected parameter or return, $params, the parameters of a reflected
- * function or method (name, type, default, variadic and by reference), and
- * $returnType, its return type, tentative or not.
+ * function or method (name, type, default, variadic, by reference and
+ * optional), and $returnType, its return type, tentative or not.
  */
 function signatureDumpCode(): string
 {
@@ -45,11 +45,13 @@ $params = function ($f) use ($type) {
         $default = null;
         try {
             if ($p->isDefaultValueAvailable()) {
-                $default = $p->isDefaultValueConstant() ? ['constant' => $p->getDefaultValueConstantName()] : ['value' => $p->getDefaultValue()];
+                // Silenced: a deprecated constant warns into the dump.
+                $value = @$p->getDefaultValue();
+                $default = $p->isDefaultValueConstant() ? ['constant' => $p->getDefaultValueConstantName()] + (is_scalar($value) ? ['value' => $value] : []) : ['value' => $value];
             }
         } catch (ReflectionException $e) {
         }
-        $out[] = ['$' . $p->getName(), $type($p->getType()), $default, $p->isVariadic(), $p->isPassedByReference()];
+        $out[] = ['$' . $p->getName(), $type($p->getType()), $default, $p->isVariadic(), $p->isPassedByReference(), $p->isOptional()];
     }
     return $out;
 };
@@ -69,12 +71,31 @@ function classLikeDumpCode(): string
 $visibility = function ($m) {
     return $m->isProtected() ? 'protected' : 'public';
 };
+// PHP 8.4 gives builtins the attribute, with the version and what to do instead.
+$deprecation = function ($m) {
+    if (!method_exists($m, 'isDeprecated') || !$m->isDeprecated()) {
+        return null;
+    }
+    $attributes = method_exists($m, 'getAttributes') ? $m->getAttributes('Deprecated') : [];
+    return ($attributes === [] ? [] : $attributes[0]->getArguments()) + ['since' => '', 'message' => ''];
+};
+// A readonly property is protected(set) without declaring it.
+$setVisibility = function ($p) {
+    if (!method_exists($p, 'isPrivateSet') || $p->isReadOnly()) {
+        return '';
+    }
+    return $p->isPrivateSet() ? 'private' : ($p->isProtectedSet() ? 'protected' : '');
+};
 $names = array_merge(get_declared_classes(), get_declared_interfaces(), get_declared_traits());
 $out['classes'] = [];
+$out['constants'] = array_keys(get_defined_constants());
 foreach ($names as $name) {
     $c = new ReflectionClass($name);
     if (!$c->isInternal()) {
         continue;
+    }
+    foreach (array_keys($c->getConstants()) as $constant) {
+        $out['constants'][] = $name . '::' . $constant;
     }
     $kind = $c->isInterface() ? 'interface' : ($c->isTrait() ? 'trait' : (method_exists($c, 'isEnum') && $c->isEnum() ? 'enum' : 'class'));
     $parent = $c->getParentClass();
@@ -95,13 +116,13 @@ foreach ($names as $name) {
         if ($m->isPrivate() || $m->getDeclaringClass()->getName() !== $c->getName()) {
             continue;
         }
-        $entry['methods'][$m->getName()] = [$visibility($m), $m->isStatic(), $m->isAbstract(), $m->isFinal(), $params($m), $returnType($m)];
+        $entry['methods'][$m->getName()] = [$visibility($m), $m->isStatic(), $m->isAbstract(), $m->isFinal(), $params($m), $returnType($m), $deprecation($m)];
     }
     foreach ($c->getProperties() as $p) {
         if ($p->isPrivate() || $p->getDeclaringClass()->getName() !== $c->getName()) {
             continue;
         }
-        $entry['properties']['$' . $p->getName()] = [$visibility($p), $p->isStatic(), method_exists($p, 'isReadOnly') && $p->isReadOnly(), method_exists($p, 'getType') ? $type($p->getType()) : ''];
+        $entry['properties']['$' . $p->getName()] = [$visibility($p), $p->isStatic(), method_exists($p, 'isReadOnly') && $p->isReadOnly(), method_exists($p, 'getType') ? $type($p->getType()) : '', $setVisibility($p)];
     }
     $isCase = function ($rc) {
         return method_exists($rc, 'isEnumCase') && $rc->isEnumCase();
@@ -111,11 +132,11 @@ foreach ($names as $name) {
             continue;
         }
         if ($isCase($k)) {
-            $entry['cases'][$k->getName()] = true;
+            $entry['cases'][$k->getName()] = [$deprecation($k)];
             continue;
         }
         $v = $k->getValue();
-        $entry['constants'][$k->getName()] = [$visibility($k), gettype($v), is_scalar($v) || is_array($v) || $v === null ? ['value' => $v] : null];
+        $entry['constants'][$k->getName()] = [$visibility($k), gettype($v), is_scalar($v) || is_array($v) || $v === null ? ['value' => $v] : null, $deprecation($k)];
     }
     $out['classes'][$c->getName()] = $entry;
 }
@@ -589,7 +610,7 @@ function goStringOrNull(string $value): ?string
 }
 
 /**
- * @param array{0:string, 1:string, 2:?array{constant?:string, value?:mixed}, 3:bool, 4:bool} $param
+ * @param array{0:string, 1:string, 2:?array{constant?:string, value?:mixed}, 3:bool, 4:bool, 5:bool} $param
  */
 function renderGoParam(array $param): string
 {
@@ -622,7 +643,8 @@ return [
                 public and protected methods, properties and constants. A
                 class has the members any build gives it (an extension such
                 as pdo_mysql adds constants to PDO); each signature comes from
-                the newest PHP that has it, with the PHPDoc types PHPStan\'s
+                the newest PHP that has it (method-signatures mode has the
+                older ones), with the PHPDoc types PHPStan\'s
                 function map gives a method, checked as in signatures mode.
                 Each class, member and interface carries the version that
                 added it and the one that removed it, when a build that had

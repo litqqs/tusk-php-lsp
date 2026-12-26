@@ -50,6 +50,8 @@ go test -v -race -run TestHoverMethodChain ./internal/hover/   # one test
 php scripts/generate-builtins.php registry --output=internal/symbols/builtin_registry_generated.go
 php scripts/generate-builtins.php stubs --output=/tmp/php-builtins.generated.php
 php scripts/generate-builtins.php constants --php='docker run --rm php:7.4-cli php;docker run --rm php:8.0-cli php;…;docker run --rm php:8.6-cli php' --extensions-php='/path/to/php-with-extensions-8.4/bin/php;…'   # internal/symbols/builtin_constants_generated.go
+php scripts/generate-builtins.php method-signatures --php='…the same builds…' --extensions-php='docker run --rm php-ext:7.4 php;…'   # internal/symbols/builtin_method_signatures_generated.go; php-ext is php:7.4-cli and so on with mysqli, bcmath and pdo_mysql, which compile without more packages
+php scripts/generate-builtins.php member-flags --php='…the same builds…' --extensions-php='…the same builds…;php'   # internal/symbols/builtin_member_flags_generated.go; the last php is any 8.6 with intl, zip and PDO's other drivers, such as Homebrew's: 8.6 states the version it deprecated a member in
 php scripts/generate-builtins.php platform-constants --dumps=DIR --output=scripts/generate-builtins/platform-constants/darwin.json   # from dumps/constants.php run by macOS (or Windows) builds; the Platform constants workflow (Actions tab) writes both files
 ```
 
@@ -88,7 +90,7 @@ above it in this list**, never from a later one:
    closures, imports), `resolve` (types, PHPDoc, generics), `source` (what is under
    the cursor).
 4. **Project context:** `config`, `composer`, `coverage`, `framework/laravel`,
-   `framework/symfony`, `framework/livewire`, `framework/shopware`, `framework/magento`, `framework/drupal`, `framework/wordpress`, `container`, `models`,
+   `framework/symfony`, `framework/livewire`, `framework/shopware`, `framework/magento`, `framework/drupal`, `framework/wordpress`, `framework/pest`, `container`, `models`,
    `indexing` (which files are indexed and how they're read: PHP sources,
    `excludePaths`, the `maxIndexFiles` budget, the vendor file set, the files
    whose change re-indexes the Composer dependencies, and the worker pool that

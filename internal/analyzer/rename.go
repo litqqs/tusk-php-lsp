@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/protocol"
@@ -46,7 +47,7 @@ func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *pro
 
 	sym := a.resolveSymbolAt(r, ctx.Name(), source)
 
-	if sym != nil && !a.referenceTargetOf(sym).renamable() {
+	if sym != nil && (!a.referenceTargetOf(sym).renamable() || a.namesAlias(ctx.Name(), sym)) {
 		return nil
 	}
 
@@ -70,6 +71,9 @@ func (a *Analyzer) PrepareRename(uri, source string, pos protocol.Position) *pro
 	// return nil rather than allowing a rename that could affect wrong symbols.
 	if ctx.AccessKind != sourcectx.AccessNone || ctx.FunctionCall {
 		return nil
+	}
+	if _, constant := ctx.Constant(r); constant {
+		return nil // nor is it a class or function of the same name
 	}
 
 	// Allow rename for identifiers declared in the current file's AST
@@ -183,7 +187,7 @@ func (a *Analyzer) rename(ctx context.Context, uri, source string, pos protocol.
 	}
 
 	sym := a.resolveSymbolAt(r, at.Name(), source)
-	if sym != nil {
+	if sym != nil && !a.namesAlias(at.Name(), sym) {
 		return a.renameSymbol(ctx, r, sym, newName, readDocument, uri, source)
 	}
 
@@ -191,7 +195,8 @@ func (a *Analyzer) rename(ctx context.Context, uri, source string, pos protocol.
 }
 
 // renameVariable renames a variable within its enclosing function scope, and
-// a function's or method's parameter in the named arguments that pass it.
+// a function's or method's parameter in the named arguments that pass it and in
+// the methods that share it (parameterSharers).
 func (a *Analyzer) renameVariable(ctx context.Context, uri, source string, doc *scope.Document, pos protocol.Position, oldName, newName string, readDocument func(string) string) (*protocol.WorkspaceEdit, error) {
 	binding := doc.BindingAt(pos)
 	if binding == nil || binding.Name != oldName || binding.Implicit {
@@ -217,8 +222,21 @@ func (a *Analyzer) renameVariable(ctx context.Context, uri, source string, doc *
 	}
 	changes := map[string][]protocol.TextEdit{uri: edits}
 	if owner := a.parameterOwner(uri, binding); owner != nil {
-		mergeEdits(changes, a.namedArgumentEdits(ctx, owner, oldName, newName, readDocument, uri, source))
-		mergeEdits(changes, a.mountedParameterEdits(ctx, owner, oldName, newName, readDocument))
+		sharers := a.parameterSharers(owner, oldName)
+		shared, err := a.sharedParameterEdits(sharers[1:], oldName, newName, func(u string) string {
+			if u == uri {
+				return source
+			}
+			return indexedText(u, a.projectSource(u, readDocument))
+		})
+		if err != nil {
+			return nil, err
+		}
+		mergeEdits(changes, shared)
+		mergeEdits(changes, a.namedArgumentEdits(ctx, sharers, oldName, newName, readDocument, uri, source))
+		for _, method := range sharers {
+			mergeEdits(changes, a.mountedParameterEdits(ctx, method, oldName, newName, readDocument))
+		}
 	}
 	return &protocol.WorkspaceEdit{Changes: changes}, nil
 }
@@ -240,7 +258,8 @@ func (a *Analyzer) renameSymbol(ctx context.Context, r *resolve.Resolver, sym *s
 		return nil, err
 	}
 	refs := a.findMemberOccurrences(ctx, r, sym, readDocument, uri, source)
-	locs := refs.Locations
+	// An alias keeps its name.
+	locs := slices.DeleteFunc(refs.Locations, func(loc protocol.Location) bool { return slices.Contains(refs.aliased, loc) })
 	if len(locs) == 0 {
 		return nil, nil
 	}
@@ -278,7 +297,7 @@ func (a *Analyzer) renameSymbol(ctx context.Context, r *resolve.Resolver, sym *s
 		})
 	}
 	if ctor := a.promotedParameterOwner(sym, uri, source); ctor != nil {
-		mergeEdits(changes, a.namedArgumentEdits(ctx, ctor, sym.Name, newName, readDocument, uri, source))
+		mergeEdits(changes, a.namedArgumentEdits(ctx, []*symbols.Symbol{ctor}, sym.Name, newName, readDocument, uri, source))
 	}
 
 	return &protocol.WorkspaceEdit{Changes: changes}, nil

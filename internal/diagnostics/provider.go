@@ -36,6 +36,9 @@ type Provider struct {
 	// BuilderModelResolver resolves the Eloquent model FQN from a builder chain.
 	// Set by the LSP server after initialization.
 	BuilderModelResolver checks.ModelResolverFunc
+	// typesSeeing gives both over a file's view of the index
+	// (symbols.Index.In).
+	typesSeeing func(*symbols.Index) (checks.TypeResolver, checks.ModelResolverFunc)
 
 	// BuilderMemberChecker validates columns/relations on models.
 	// Set by the LSP server after initialization.
@@ -67,7 +70,7 @@ type Provider struct {
 	ValidationRules *frameworklaravel.ValidationRules
 
 	mu          sync.RWMutex
-	toolResults map[string][]Diagnostic
+	toolResults map[string]toolFindings
 	toolRuns    map[string]*toolRun
 	saveResults map[string]savedFindings
 	saveGen     uint64
@@ -76,6 +79,13 @@ type Provider struct {
 type toolRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+// toolFindings are what the external tools found in source, the file's text on
+// disk when they ran.
+type toolFindings struct {
+	source string
+	diags  []Diagnostic
 }
 
 type savedFindings struct {
@@ -91,7 +101,7 @@ func NewProvider(index *symbols.Index, framework, rootPath string, logger *log.L
 		framework:   framework,
 		rootPath:    rootPath,
 		logger:      logger,
-		toolResults: make(map[string][]Diagnostic),
+		toolResults: make(map[string]toolFindings),
 		toolRuns:    make(map[string]*toolRun),
 		saveResults: make(map[string]savedFindings),
 	}
@@ -135,8 +145,9 @@ func (p *Provider) setTools(cfg *config.Config) {
 	p.mu.Unlock()
 }
 
-// Analyze runs fast static checks and merges cached external tool results.
-// Called on every file change — only includes lightweight checks.
+// Analyze runs fast static checks and merges the findings of the last save,
+// the external tools' included, at the places their code has in source (see
+// placeIn). Called on every file change — only includes lightweight checks.
 func (p *Provider) Analyze(uri, source string) []Diagnostic {
 	return p.analyze(uri, source, false)
 }
@@ -164,15 +175,13 @@ func (p *Provider) analyze(uri, source string, withSaveRules bool) []Diagnostic 
 		diags = p.analyzeNative(cfg, uri, source, shared, nil, indexing.IsTemplate(uri))
 	}
 	p.mu.RLock()
-	if cached, ok := p.toolResults[uri]; ok {
-		diags = append(diags, cached...)
-	}
-	if cached, ok := p.saveResults[uri]; ok && !withSaveRules {
-		diags = append(diags, cached.diags...)
-	}
+	tools, saved := p.toolResults[uri], p.saveResults[uri]
 	p.mu.RUnlock()
+	diags = append(diags, placeIn(source, tools.source, tools.diags)...)
 	if withSaveRules {
 		diags = append(diags, p.saveDiagnostics(cfg, uri, source, shared)...)
+	} else {
+		diags = append(diags, placeIn(source, saved.source, saved.diags)...)
 	}
 
 	// Soft-mode the unknown-* rules until the workspace + composer index has
@@ -188,15 +197,19 @@ func (p *Provider) analyze(uri, source string, withSaveRules bool) []Diagnostic 
 }
 
 func (p *Provider) analyzeNative(cfg *config.Config, uri, source string, shared *checks.Shared, view *blade.Document, includedFile bool) []Diagnostic {
-	rules := EditRules(p.ruleOptions(view, includedFile), shared)
+	rules := EditRules(p.ruleOptions(cfg, uri, view, includedFile), shared)
 	return toDiagnostics(cfg, p.runRules(cfg, uri, rules, shared.ParseFile(source, p.index.GrammarOf(uri)), source))
 }
 
-func (p *Provider) ruleOptions(view *blade.Document, includedFile bool) NativeRulesOptions {
+func (p *Provider) ruleOptions(cfg *config.Config, uri string, view *blade.Document, includedFile bool) NativeRulesOptions {
+	typeResolver, modelResolver := p.TypeResolver, p.BuilderModelResolver
+	if index := p.index.In(uri); index != p.index && p.typesSeeing != nil {
+		typeResolver, modelResolver = p.typesSeeing(index)
+	}
 	return NativeRulesOptions{
-		TypeResolver:           p.TypeResolver,
-		BuiltinUnavailableRule: p.BuiltinUnavailableRule(),
-		BuilderModelResolver:   p.BuilderModelResolver,
+		TypeResolver:           typeResolver,
+		BuiltinUnavailableRule: p.builtinUnavailableRule(cfg),
+		BuilderModelResolver:   modelResolver,
 		BuilderMemberChecker:   p.BuilderMemberChecker,
 		ValidationRules:        p.ValidationRules,
 		Authorization:          p.Authorization,
@@ -209,25 +222,26 @@ func (p *Provider) ruleOptions(view *blade.Document, includedFile bool) NativeRu
 	}
 }
 
-func (p *Provider) BuiltinUnavailableRule() *checks.BuiltinUnavailableRule {
+func (p *Provider) builtinUnavailableRule(cfg *config.Config) *checks.BuiltinUnavailableRule {
 	if p.Profile == nil {
 		return nil
 	}
 	profile := p.Profile()
-	return &checks.BuiltinUnavailableRule{PHPVersion: profile.PHPVersion, Extensions: profile.Extensions}
+	return &checks.BuiltinUnavailableRule{PHPVersion: profile.PHPVersion, Extensions: profile.Extensions, SignatureDeltas: cfg.Checks.BuiltinUnavailable.SignatureDeltas}
 }
 
 func (p *Provider) runRules(cfg *config.Config, uri string, rules []checks.Rule, file *parser.FileNode, source string) []checks.Finding {
+	index := p.index.In(uri)
 	var findings []checks.Finding
 	for _, r := range rules {
 		if slices.ContainsFunc(r.Codes(), cfg.IsRuleEnabled) {
-			findings = append(findings, p.runRule(uri, r, file, source)...)
+			findings = append(findings, p.runRule(uri, r, file, source, index)...)
 		}
 	}
 	return findings
 }
 
-func (p *Provider) runRule(uri string, r checks.Rule, file *parser.FileNode, source string) (findings []checks.Finding) {
+func (p *Provider) runRule(uri string, r checks.Rule, file *parser.FileNode, source string, index *symbols.Index) (findings []checks.Finding) {
 	defer func() {
 		if v := recover(); v != nil {
 			p.logger.Printf("Panic in rule %v on %s: %v\n%s", r.Codes(), uri, v, debug.Stack())
@@ -237,7 +251,7 @@ func (p *Provider) runRule(uri string, r checks.Rule, file *parser.FileNode, sou
 			findings = nil
 		}
 	}()
-	return r.Check(file, source, p.index)
+	return r.Check(file, source, index)
 }
 
 func toDiagnostics(cfg *config.Config, findings []checks.Finding) []Diagnostic {
@@ -334,7 +348,7 @@ func (p *Provider) saveDiagnostics(cfg *config.Config, uri, source string, share
 		doc = blade.CompileWith(source, blade.CompileOptions{Vars: p.ViewTypes.For(uri).BladeVars(), Custom: p.bladeCustom()})
 		source = doc.PHP
 	}
-	diags := toDiagnostics(cfg, p.runRules(cfg, uri, SaveRules(p.ruleOptions(doc, false), shared), shared.ParseFile(source, p.index.GrammarOf(uri)), source))
+	diags := toDiagnostics(cfg, p.runRules(cfg, uri, SaveRules(p.ruleOptions(cfg, uri, doc, false), shared), shared.ParseFile(source, p.index.GrammarOf(uri)), source))
 	if doc != nil {
 		diags = toTemplate(doc, diags)
 	}
@@ -345,8 +359,10 @@ func (p *Provider) saveDiagnostics(cfg *config.Config, uri, source string, share
 // file and caches their findings for later Analyze calls. A file has at most
 // one run at a time: a new run stops the one in progress and waits for it to
 // end. Tool findings describe the file on disk, so the newest run keeps its
-// findings when it ends even if the editor's text changed meanwhile; a run
-// stopped by ClearCache, StopTools or new tool settings keeps none.
+// findings with that text when it ends, even if the editor's text changed
+// meanwhile. A run during which the file itself changed or couldn't be read
+// has none, as there is no telling which text they are about; one stopped by
+// ClearCache, StopTools or new tool settings leaves what was there.
 // RunTools reports false only when a newer run for the file took over, which
 // then sees the save through.
 func (p *Provider) RunTools(uri, filePath string) bool {
@@ -364,13 +380,7 @@ func (p *Provider) RunTools(uri, filePath string) bool {
 		<-prev.done
 	}
 
-	var toolDiags []Diagnostic
-	if tools.phpstan.available() && ctx.Err() == nil {
-		toolDiags = append(toolDiags, tools.phpstan.analyze(ctx, filePath)...)
-	}
-	if tools.pint.available() && ctx.Err() == nil {
-		toolDiags = append(toolDiags, tools.pint.analyze(ctx, filePath)...)
-	}
+	found := tools.run(ctx, filePath)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -379,9 +389,34 @@ func (p *Provider) RunTools(uri, filePath string) bool {
 	}
 	delete(p.toolRuns, uri)
 	if ctx.Err() == nil && p.settings.Load().sameTools(tools) {
-		p.toolResults[uri] = toolDiags
+		p.toolResults[uri] = found
 	}
 	return true
+}
+
+// run runs the available tools on the file at filePath.
+func (s *settings) run(ctx context.Context, filePath string) toolFindings {
+	if !s.phpstan.available() && !s.pint.available() {
+		return toolFindings{}
+	}
+	source, err := textpos.ReadText(filePath)
+	if err != nil {
+		return toolFindings{}
+	}
+	var diags []Diagnostic
+	if s.phpstan.available() && ctx.Err() == nil {
+		diags = append(diags, s.phpstan.analyze(ctx, filePath, source)...)
+	}
+	if s.pint.available() && ctx.Err() == nil {
+		diags = append(diags, s.pint.analyze(ctx, filePath)...)
+	}
+	if len(diags) == 0 {
+		return toolFindings{}
+	}
+	if now, err := textpos.ReadText(filePath); err != nil || now != source {
+		return toolFindings{}
+	}
+	return toolFindings{source: source, diags: diags}
 }
 
 // StopTools stops every external tool run in progress; their findings are
@@ -496,6 +531,6 @@ func findingToDiagnostic(f checks.Finding) Diagnostic {
 // findings introspection shows.
 func (p *Provider) NativeFindings(uri, source string) []checks.Finding {
 	shared := &checks.Shared{}
-	rules := NativeRules(p.ruleOptions(nil, false), shared)
-	return checks.CheckFile(shared.ParseFile(source, p.index.GrammarOf(uri)), source, p.index, rules)
+	rules := NativeRules(p.ruleOptions(p.settings.Load().cfg, uri, nil, false), shared)
+	return checks.CheckFile(shared.ParseFile(source, p.index.GrammarOf(uri)), source, p.index.In(uri), rules)
 }

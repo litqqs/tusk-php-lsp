@@ -12,8 +12,10 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/config"
 	frameworkdrupal "github.com/Tusk-PHP/lsp/internal/framework/drupal"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
+	"github.com/Tusk-PHP/lsp/internal/framework/pest"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
+	"github.com/Tusk-PHP/lsp/internal/framework/wordpress"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
@@ -67,6 +69,11 @@ type ContainerAnalyzer struct {
 
 	// templateVar types the variables a WordPress template gets (SetTemplateVar).
 	templateVar atomic.Pointer[func(r *resolve.Resolver, uri, name string) resolve.ResolvedType]
+	// hookTypes types the parameters of WordPress hooks' callbacks
+	// (SetHookTypes).
+	hookTypes atomic.Pointer[wordpress.HookTypes]
+	// pest knows what Pest binds its tests' closures to (SetPest).
+	pest atomic.Pointer[pest.Bindings]
 
 	// resourceDirs are the DependencyInjection folders of the app's
 	// bundles, whose Configuration.php declares Sylius resources

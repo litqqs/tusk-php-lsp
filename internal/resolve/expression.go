@@ -112,6 +112,7 @@ func (r *Resolver) typeOf(t *syntaxTree, e ast.Expr, expected *ResolvedType, ctx
 		case token.ConcatEqual:
 			return ResolvedType{FQN: "string"}
 		}
+		return compoundType(t, n, r.typeOf(t, n.Target, nil, ctx), r.typeOf(t, n.Value, nil, ctx))
 	case *ast.Ternary:
 		return r.ternaryType(t, n, ctx)
 	case *ast.Match:
@@ -345,7 +346,7 @@ func (r *Resolver) memberChainType(t *syntaxTree, e ast.Expr, ctx ExprContext) R
 		e = link.receiver
 	}
 	for i := len(links) - 1; i >= 0; i-- {
-		cur = r.linkType(t, links[i], cur, ctx)
+		cur = r.narrowProperty(t, links[i].node, r.linkType(t, links[i], cur, ctx), ctx)
 	}
 	return cur
 }

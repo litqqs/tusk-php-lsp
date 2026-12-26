@@ -28,6 +28,15 @@ func (ws *Bootstrapped) rereadAutoload() {
 	ws.autoloadRead = false
 }
 
+// readVendorDir reads which folder composer.json has the packages in, and
+// reports whether it is another one than before.
+func (ws *Bootstrapped) readVendorDir() (moved bool) {
+	dir := composer.VendorDir(ws.RootPath)
+	ws.Index.SetVendorDir(symbols.NewVendorDir(ws.RootPath, dir))
+	old := ws.vendorDir.Swap(&dir)
+	return old != nil && *old != dir
+}
+
 func (ws *Bootstrapped) ClassLoader() symbols.ClassLoader {
 	if ws == nil {
 		return nil

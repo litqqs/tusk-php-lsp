@@ -8,9 +8,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Tusk-PHP/lsp/internal/composer"
 	"github.com/Tusk-PHP/lsp/internal/config"
@@ -19,6 +21,7 @@ import (
 	frameworklaravel "github.com/Tusk-PHP/lsp/internal/framework/laravel"
 	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworkmagento "github.com/Tusk-PHP/lsp/internal/framework/magento"
+	"github.com/Tusk-PHP/lsp/internal/framework/pest"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
 	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
@@ -65,6 +68,17 @@ type Bootstrapped struct {
 	// WordPressTemplates indexes the data a WordPress site, theme or plugin
 	// passes to its templates.
 	WordPressTemplates *frameworkwordpress.TemplateData
+	// WordPressHooks indexes the calls that name the hooks of a WordPress
+	// project, its Composer dependencies' included; nil in any other.
+	WordPressHooks *frameworkwordpress.Hooks
+	// WordPressThemes knows the files of a WordPress project's themes. It is
+	// nil in other projects.
+	WordPressThemes *frameworkwordpress.Themes
+	// WordPressAssets indexes the scripts and styles a WordPress project
+	// registers. It is nil in other projects.
+	WordPressAssets *frameworkwordpress.Assets
+	// Pest indexes what the project's Pest tests are bound to.
+	Pest *pest.Bindings
 	// ValidationExtensions are the custom validation rules a Laravel app's
 	// files and packages register.
 	ValidationExtensions *frameworklaravel.ValidationExtensions
@@ -128,8 +142,10 @@ type Bootstrapped struct {
 	autoloadMu      sync.Mutex
 	autoloadRead    bool
 	autoloadEntries []composer.AutoloadEntry
-	projectFiles    *indexing.Budget
-	vendorFiles     indexing.VendorFiles
+	// vendorDir is composer.VendorDir, as composer.json last named it.
+	vendorDir    atomic.Pointer[string]
+	projectFiles *indexing.Budget
+	vendorFiles  indexing.VendorFiles
 	// filesIndexed counts the files the project and Composer passes have
 	// put in the index since the workspace was made; see FilesIndexed.
 	filesIndexed atomic.Int64
@@ -165,6 +181,7 @@ func New(opts Options) *Bootstrapped {
 	}
 
 	index := symbols.NewIndexFor(opts.BuiltinProfile.Grammars)
+	index.SetClassPaths(symbols.ClassPaths{Root: opts.RootPath})
 	index.RegisterBuiltinsForProfile(opts.BuiltinProfile)
 	index.SetOptionalNamespaces(composer.SuggestedNamespaces(opts.RootPath))
 	index.SetTemplateMappings(frameworklaravel.TemplateMappings())
@@ -180,9 +197,15 @@ func New(opts Options) *Bootstrapped {
 		drupalRoutes = frameworkdrupal.NewRoutes(drupalPlugins)
 	}
 	var wpTemplates *frameworkwordpress.TemplateData
+	var wpHooks *frameworkwordpress.Hooks
+	var wpThemes *frameworkwordpress.Themes
+	var wpAssets *frameworkwordpress.Assets
 	if opts.Framework == "wordpress" {
 		index.IndexFileWithSource(frameworkwordpress.WPCLIStubsURI, frameworkwordpress.WPCLIStubs, symbols.SourceBuiltin)
 		wpTemplates = frameworkwordpress.NewTemplateData()
+		wpHooks = frameworkwordpress.NewHooks()
+		wpThemes = frameworkwordpress.NewThemes(opts.RootPath)
+		wpAssets = frameworkwordpress.NewAssets()
 	}
 
 	var routeIndex *frameworklaravel.RouteIndex
@@ -245,6 +268,10 @@ func New(opts Options) *Bootstrapped {
 		ViewData:               viewData,
 		LivewireEvents:         livewireEvents,
 		WordPressTemplates:     wpTemplates,
+		WordPressHooks:         wpHooks,
+		WordPressThemes:        wpThemes,
+		WordPressAssets:        wpAssets,
+		Pest:                   pest.NewBindings(),
 		ValidationHelpers:      validationHelpers,
 		Aliases:                aliases,
 		SymfonyCommands:        commands,
@@ -264,6 +291,8 @@ func New(opts Options) *Bootstrapped {
 		EnvKeys:                frameworklaravel.NewEnvKeys(opts.RootPath),
 		projectFiles:           indexing.NewBudget(cfg.MaxIndexFiles),
 	}
+	ws.readVendorDir()
+	ws.Container.SetPest(ws.Pest)
 	if drupalPlugins != nil {
 		mappings := frameworklaravel.TemplateMappings()
 		maps.Copy(mappings, frameworkdrupal.StorageMappings())
@@ -273,20 +302,29 @@ func New(opts Options) *Bootstrapped {
 	if wpTemplates != nil {
 		types := &frameworkwordpress.TemplateTypes{Data: wpTemplates, Index: index}
 		ws.Container.SetTemplateVar(types.VarType)
+		ws.Container.SetHookTypes(&frameworkwordpress.HookTypes{Hooks: wpHooks, Index: index})
 	}
-	ws.current.Store(newSettings(cfg))
+	ws.current.Store(newSettings(opts.RootPath, *ws.vendorDir.Load(), cfg))
 	profile := opts.BuiltinProfile
 	ws.profile.Store(&profile)
 	return ws
 }
 
 type settings struct {
-	config  *config.Config
-	exclude indexing.Exclude
+	config    *config.Config
+	vendorDir string
+	exclude   indexing.Exclude
 }
 
-func newSettings(cfg *config.Config) *settings {
-	return &settings{config: cfg, exclude: indexing.NewExclude(cfg.ExcludePaths)}
+// newSettings is cfg for the project at root, whose packages are in
+// vendorDir. An excludePaths entry of vendor, as it has by default, excludes
+// that folder too when composer.json names another one.
+func newSettings(root, vendorDir string, cfg *config.Config) *settings {
+	exclude := indexing.NewExclude(cfg.ExcludePaths)
+	if rel, err := filepath.Rel(root, vendorDir); err == nil && filepath.IsLocal(rel) && exclude.Excludes("vendor") {
+		exclude = indexing.NewExclude(append(slices.Clone(cfg.ExcludePaths), "/"+filepath.ToSlash(rel)))
+	}
+	return &settings{config: cfg, vendorDir: vendorDir, exclude: exclude}
 }
 
 func (ws *Bootstrapped) Config() *config.Config {
@@ -410,6 +448,10 @@ func (ws *Bootstrapped) IndexWorkspace() IndexedFiles {
 				ws.ViewData.IndexFile(uri, content)
 				ws.LivewireEvents.IndexFile(uri, content)
 				ws.WordPressTemplates.IndexFile(uri, content)
+				ws.WordPressThemes.AddFile(uri)
+				ws.WordPressHooks.IndexFile(uri, content, prepared.File())
+				ws.WordPressAssets.IndexFile(uri, content, prepared.File())
+				ws.Pest.IndexFile(uri, content, prepared.File())
 				ws.TwigData.IndexFile(uri, content)
 				ws.ValidationExtensions.IndexFile(uri, content)
 				ws.ValidationHelpers.IndexFile(uri, content)
@@ -509,28 +551,23 @@ func (ws *Bootstrapped) indexComposerDependenciesCached(editorOwns func(path str
 // register Laravel validation rules: it is read again when it is read back.
 const mayRegisterValidation = 1
 
-// vendorCommitBatch is how many vendor files are committed to the index
-// under one lock.
-const vendorCommitBatch = 256
+// namesHooks flags one whose source names WordPress hooks, which is read
+// again too.
+const namesHooks = 2
+
+// registersAssets flags one whose source registers WordPress scripts or
+// styles, which is read again too.
+const registersAssets = 4
 
 func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) bool, cache *indexing.VendorCache) int {
-
+	ws.Index.SetClassPaths(composer.ClassPaths(ws.RootPath, ws.autoload()))
 	if ws.Aliases != nil {
 		ws.Aliases.Load()
 	}
 
 	vendorFiles := map[string]struct{}{}
 	cached := 0
-	// Files are committed in batches, in walk order: one lock per file
-	// keeps the workers, which read the index before parsing, waiting.
-	batch := make([]*symbols.PreparedFile, 0, vendorCommitBatch)
-	commit := func(p *symbols.PreparedFile) {
-		batch = append(batch, p)
-		if len(batch) == vendorCommitBatch {
-			ws.Index.CommitFiles(batch)
-			batch = batch[:0]
-		}
-	}
+	commits := newVendorCommits(ws.Index.CommitFiles, time.Now)
 	indexing.InOrder(indexing.Workers(), func(submit func(func() func())) {
 		indexVendorFile := func(path string) {
 			uri := symbols.PathToURI(path)
@@ -547,7 +584,7 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 					stamp, cacheable = indexing.StampOf(path)
 				}
 				if cacheable {
-					if read := ws.readCachedVendorFile(cache, path, uri, stamp, commit); read != nil {
+					if read := ws.readCachedVendorFile(cache, path, uri, stamp, commits.add); read != nil {
 						return func() {
 							read()
 							cached++
@@ -565,12 +602,18 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 				if ws.ValidationExtensions.IndexFile(uri, content) {
 					flags |= mayRegisterValidation
 				}
+				if ws.WordPressHooks.IndexFile(uri, content, nil) {
+					flags |= namesHooks
+				}
+				if ws.WordPressAssets.IndexFile(uri, content, nil) {
+					flags |= registersAssets
+				}
 				var payload []byte
 				if cacheable && int64(len(content)) == stamp.Size {
 					payload, cacheable = symbols.EncodePrepared(prepared)
 				}
 				return func() {
-					commit(prepared)
+					commits.add(prepared)
 					vendorFiles[uri] = struct{}{}
 					ws.filesIndexed.Add(1)
 					if cacheable {
@@ -595,8 +638,11 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 					prepared := ws.Index.PrepareFile(uri, content, symbols.SourceProject)
 					ws.ValidationExtensions.IndexFile(uri, content)
 					ws.ValidationHelpers.IndexFile(uri, content)
+					ws.WordPressHooks.IndexFile(uri, content, prepared.File())
+					ws.WordPressAssets.IndexFile(uri, content, prepared.File())
+					ws.Pest.IndexFile(uri, content, prepared.File())
 					return func() {
-						commit(prepared)
+						commits.add(prepared)
 						ws.filesIndexed.Add(1)
 					}
 				})
@@ -608,12 +654,19 @@ func (ws *Bootstrapped) indexComposerDependencies(editorOwns func(path string) b
 				})
 			}
 		}
+		if ws.Framework == "drupal" {
+			for _, path := range frameworkdrupal.DrushIncludes(*ws.vendorDir.Load()) {
+				indexVendorFile(path)
+			}
+		}
 	})
-	ws.Index.CommitFiles(batch)
+	commits.flush()
 	removed := ws.Index.RemoveVendorFilesExcept(vendorFiles)
 	for uri := range ws.vendorFiles.Replace(vendorFiles) {
 		if _, kept := vendorFiles[uri]; !kept {
 			ws.ValidationExtensions.IndexFile(uri, "")
+			ws.WordPressHooks.IndexFile(uri, "", nil)
+			ws.WordPressAssets.IndexFile(uri, "", nil)
 		}
 	}
 
@@ -632,12 +685,14 @@ func (ws *Bootstrapped) readCachedVendorFile(cache *indexing.VendorCache, path, 
 	if err != nil {
 		return nil
 	}
-	if cached.Flags&mayRegisterValidation != 0 && ws.ValidationExtensions != nil {
+	if cached.Flags&mayRegisterValidation != 0 && ws.ValidationExtensions != nil || cached.Flags&(namesHooks|registersAssets) != 0 {
 		content, err := textpos.ReadText(path)
 		if err != nil {
 			return nil
 		}
 		ws.ValidationExtensions.IndexFile(uri, content)
+		ws.WordPressHooks.IndexFile(uri, content, nil)
+		ws.WordPressAssets.IndexFile(uri, content, nil)
 	}
 	return func() {
 		commit(prepared)
@@ -814,7 +869,9 @@ func (ws *Bootstrapped) UpdateFile(uri, source string) {
 	if config.FeatureFramework(ws.Framework) == "laravel" {
 		livewire.AddMembers(ws.Index, uri)
 	}
-	ws.SymfonyCommands.UpdateFile(uri, source)
+	if !ws.Index.InVendorDir(uri) {
+		ws.SymfonyCommands.UpdateFile(uri, source)
+	}
 	ws.SymfonyMessageHandlers.UpdateFile(ws.Index, uri)
 	ws.SymfonyForms.UpdateFile(uri)
 	ws.DrupalHooks.UpdateFile(ws.Index, uri)

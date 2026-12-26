@@ -236,7 +236,9 @@ func (s *helperScan) statement(stmt ast.Stmt) {
 			s.members(n.Name.Text(s.src), n.Members)
 		}
 	case *ast.TraitDecl:
-		s.members(n.Name.Text(s.src), n.Members)
+		if n.Name != nil {
+			s.members(n.Name.Text(s.src), n.Members)
+		}
 	default:
 		s.calls(stmt)
 	}
@@ -251,7 +253,7 @@ func (s *helperScan) members(name string, members []ast.Member) {
 	for _, m := range members {
 		switch m := m.(type) {
 		case *ast.Method:
-			if m.Body == nil {
+			if m.Name == nil || m.Body == nil {
 				continue
 			}
 			s.params = s.paramClasses(m.Params)
@@ -519,26 +521,4 @@ func (s *helperScan) helperCall(e ast.Expr) (method, owner string, ok bool) {
 		}
 	}
 	return "", "", false
-}
-
-// containsFold reports whether s contains lower, an ASCII lower-case
-// string, ignoring the case of ASCII letters in s.
-func containsFold(s, lower string) bool {
-	n := len(lower)
-	for i := 0; i+n <= len(s); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := s[i+j]
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != lower[j] {
-				break
-			}
-		}
-		if j == n {
-			return true
-		}
-	}
-	return false
 }

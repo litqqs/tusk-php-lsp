@@ -2,11 +2,8 @@ package analyzer
 
 import (
 	"context"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
@@ -35,7 +32,13 @@ func (a *Analyzer) FindAllReferences(uri, source string, pos protocol.Position, 
 // returns no locations.
 func (a *Analyzer) References(ctx context.Context, uri, source string, pos protocol.Position, readDocument func(string) string) References {
 	r := a.engine.ResolverFor(uri, source)
-	name := sourcectx.IndexedDocument(a.index, uri, source).NameAt(pos)
+	doc := sourcectx.IndexedDocument(a.index, uri, source)
+	if a.wordpressHooks != nil {
+		if refs, ok := a.wordpressHookReferences(doc.At(pos)); ok {
+			return refs
+		}
+	}
+	name := doc.NameAt(pos)
 	if name == nil || name.SymbolText == "" {
 		return References{}
 	}
@@ -81,7 +84,7 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 			if trait != "" {
 				trait = r.ResolveClassName(trait, file)
 			}
-			return a.index.TraitRuleMethod(owner, trait, method)
+			return r.Index.TraitRuleMethod(owner, trait, method)
 		}
 	}
 
@@ -90,7 +93,7 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 	// the member, return nil — do not fall through to name-based lookups that
 	// would match unrelated symbols across the project.
 	if ctx.AccessKind != sourcectx.AccessNone {
-		owner := r.ReceiverTypeAt(source, pos, file)
+		owner := ctx.ReceiverType(r, source)
 		if owner.BaseFQN() == "" {
 			return nil
 		}
@@ -100,7 +103,11 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 		return r.CalledFunction(word, file.NamespaceAt(pos.Line, pos.Character))
 	}
 
-	if member := a.index.MemberDeclaredAt(ctx.URI, pos, word); member != nil {
+	if constant, ok := ctx.Constant(r); ok {
+		return constant
+	}
+
+	if member := r.Index.MemberDeclaredAt(ctx.URI, pos, word); member != nil {
 		return member
 	}
 
@@ -109,44 +116,34 @@ func (a *Analyzer) resolveSymbolAt(r *resolve.Resolver, ctx *sourcectx.NameConte
 		bare := strings.TrimPrefix(word, "$")
 		classFQN := resolve.FindEnclosingClass(file, pos)
 		if classFQN != "" {
-			if sym := a.index.Lookup(classFQN + "::" + word); sym != nil {
+			if sym := r.Index.Lookup(classFQN + "::" + word); sym != nil {
 				return sym
 			}
-			if sym := a.index.Lookup(classFQN + "::" + bare); sym != nil && sym.Kind == symbols.KindProperty {
+			if sym := r.Index.Lookup(classFQN + "::" + bare); sym != nil && sym.Kind == symbols.KindProperty {
 				return sym
 			}
 		}
 	}
 
 	// Check if we're on a member declaration inside the enclosing type.
-	if ctx.EnclosingFQN != "" {
-		if sym := a.index.Lookup(ctx.EnclosingFQN + "::" + word); sym != nil {
+	if ctx.EnclosingFQN != "" && !ctx.NamesClass() {
+		if sym := r.Index.Lookup(ctx.EnclosingFQN + "::" + word); sym != nil {
 			return sym
 		}
 		if strings.HasPrefix(word, "$") {
-			if sym := a.index.Lookup(ctx.EnclosingFQN + "::" + strings.TrimPrefix(word, "$")); sym != nil {
+			if sym := r.Index.Lookup(ctx.EnclosingFQN + "::" + strings.TrimPrefix(word, "$")); sym != nil {
 				return sym
 			}
-		} else if alias := a.traitAliasIn(ctx.EnclosingFQN, word); alias != nil {
+		} else if alias := traitAliasIn(r, ctx.EnclosingFQN, word); alias != nil {
 			return alias
 		}
 	}
 
-	// Try resolving as a class/interface/enum/trait name
-	if sym := a.index.Lookup(r.ResolveClassName(word, file)); sym != nil {
-		return sym
-	}
-
-	// Try direct lookup
-	if sym := a.index.Lookup(word); sym != nil {
-		return sym
-	}
-
-	return a.index.LookupStandalone(word, ctx.EnclosingFQN)
+	return ctx.StandaloneSymbol(r)
 }
 
-func (a *Analyzer) traitAliasIn(classFQN, name string) *symbols.Symbol {
-	for _, member := range a.index.TraitMembers(classFQN) {
+func traitAliasIn(r *resolve.Resolver, classFQN, name string) *symbols.Symbol {
+	for _, member := range r.Index.TraitMembers(classFQN) {
 		if member.AliasOf() != nil && token.EqualFold(member.Name, name) {
 			return member
 		}
@@ -202,7 +199,12 @@ func (a *Analyzer) declarationsAmong(locs []protocol.Location, sym *symbols.Symb
 // Once ctx is done it stops taking files and returns what it found so far:
 // the caller checks ctx before using the result.
 func (a *Analyzer) findSymbolOccurrences(ctx context.Context, r *resolve.Resolver, sym *symbols.Symbol, readDocument func(string) string, uri, source string) References {
-	return a.targetOccurrences(ctx, r, a.referenceTargetOf(sym), readDocument, uri, source)
+	target := a.referenceTargetOf(sym)
+	refs := a.targetOccurrences(ctx, r, target, readDocument, uri, source)
+	if target.written != "" {
+		a.joinAliased(ctx, r, target, &refs, readDocument, uri, source)
+	}
+	return refs
 }
 
 func (a *Analyzer) targetOccurrences(ctx context.Context, r *resolve.Resolver, target referenceTarget, readDocument func(string) string, uri, source string) References {
@@ -247,6 +249,8 @@ type References struct {
 	// linked are the Locations that declare a member named after the symbol
 	// (see livewire.Linked) that is the same one.
 	linked []protocol.Location
+	// aliased are the Locations that name a class by an alias of it.
+	aliased []protocol.Location
 	// request is set when the request was made on a view's virtual PHP.
 	request templateRequest
 }
@@ -268,37 +272,34 @@ type fileOccurrences struct {
 }
 
 // occurrencesInFiles finds target's occurrences in each file of uris. Each
-// file is read, filtered and checked on its own, so they run on one worker
-// per CPU, each with its own fork of r and lexing
-// into one buffer: most files the word filter lets through don't mention
-// target, and their tokens aren't kept. Once ctx is done the workers stop
-// taking files.
+// file is read, filtered and checked on its own, so they run on scanFiles'
+// workers, each with its own fork of r and lexing into one buffer: most files
+// the word filter lets through don't mention target, and their tokens aren't
+// kept. Once ctx is done it stops taking files.
 func (a *Analyzer) occurrencesInFiles(ctx context.Context, r *resolve.Resolver, uris []string, target referenceTarget, readDocument func(string) string) []fileOccurrences {
 	found := make([]fileOccurrences, len(uris))
-	next := atomic.Int64{}
-	var wg sync.WaitGroup
-	for range min(runtime.GOMAXPROCS(0), len(uris)) {
-		wg.Go(func() {
-			r := r.Fork()
-			var buf []lexer.Token
-			for i := int(next.Add(1) - 1); i < len(uris) && ctx.Err() == nil; i = int(next.Add(1) - 1) {
-				src := a.sourceOf(uris[i], target.sym, readDocument)
-				if !mayMention(src, target.sym) {
-					continue
-				}
-				src = indexedText(uris[i], src)
-				if target.livewire != nil && a.livewireViews.NamesItsMembers(uris[i]) {
-					found[i].uses = a.livewireViews.PHPUses(src, *target.livewire)
-				}
-				if buf = lexer.AppendLexSource(buf[:0], src, token.Latest); !mentionedIn(src, buf, target.sym) {
-					continue
-				}
-				doc := sourcectx.NewDocument(uris[i], src, a.index.GrammarOf(uris[i]))
-				found[i].locs, found[i].source, found[i].doc = locationsIn(uris[i], a.occurrencesInDocument(r, target, doc, src)), src, doc
+	a.scanFiles(ctx, len(uris), func(next func() (int, bool)) {
+		r := r.Fork()
+		var buf []lexer.Token
+		for i, ok := next(); ok; i, ok = next() {
+			src := a.sourceOf(uris[i], target.sym, readDocument)
+			if !mayMention(src, target.sym) {
+				continue
 			}
-		})
-	}
-	wg.Wait()
+			src = indexedText(uris[i], src)
+			if target.livewire != nil && a.livewireViews.NamesItsMembers(uris[i]) {
+				found[i].uses = a.livewireViews.PHPUses(src, *target.livewire)
+			}
+			if buf = lexer.AppendLexSource(buf[:0], src, token.Latest); !mentionedIn(src, buf, target.sym) {
+				continue
+			}
+			doc := sourcectx.NewDocument(uris[i], src, a.index.GrammarOf(uris[i]))
+			// What a framework says about a file goes by where it is.
+			back := r.InFile(uris[i], src)
+			found[i].locs, found[i].source, found[i].doc = locationsIn(uris[i], a.occurrencesInDocument(r, target, doc, src)), src, doc
+			back()
+		}
+	})
 	return found
 }
 

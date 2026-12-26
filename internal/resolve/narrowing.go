@@ -12,8 +12,9 @@ import (
 	"github.com/Tusk-PHP/parser/token"
 )
 
-// Narrowing: what calls between a variable's last assignment and the cursor
-// say about it, following PHPStan (https://phpstan.org/writing-php-code/narrowing-types):
+// Narrowing: what the calls and tests between a variable's last assignment and
+// the cursor say about it, following PHPStan
+// (https://phpstan.org/writing-php-code/narrowing-types):
 //
 //   - @phpstan-assert Type $param after a call that passes the variable:
 //     PHPUnit's assertInstanceOf() and webmozart/assert work this way;
@@ -22,7 +23,10 @@ import (
 //   - @param-out Type $param after a call that passes the variable by
 //     reference;
 //   - @phpstan-self-out and @phpstan-this-out on the object a method is
-//     called on.
+//     called on;
+//   - instanceof, strict comparisons, truthiness, isset(), empty() and PHP's
+//     type-checking functions (type_checks.go), wherever a condition holds or
+//     is known not to.
 //
 // `!Type` removes a type, `=Type` sets it exactly.
 
@@ -56,6 +60,10 @@ func (r *Resolver) narrowVariable(varName string, t ResolvedType, lines []string
 	}
 	defer exit()
 
+	return n.apply(t, path)
+}
+
+func (n narrowing) apply(t ResolvedType, path []ast.Node) ResolvedType {
 	for _, stmt := range n.statementsBefore(path) {
 		t = n.applyStatement(t, stmt)
 	}
@@ -75,19 +83,22 @@ func (r *Resolver) narrowingAt(varName string, lines []string, pos textpos.Posit
 	}
 	tree := r.syntaxTree(lines, file)
 	off := tree.offset(pos)
-	after, ok := r.lastWrite(varName, lines, tree, pos, off)
+	path := tree.path(off)
+	after, ok := r.lastWrite(varName, lines, tree, pos, path, off)
 	if !ok {
 		return narrowing{}, nil, false
 	}
-	path := tree.path(off)
 	n := narrowing{r: r, t: tree, varName: varName, file: file, lines: lines, after: after, off: off}
 	return n, path, n.mayNarrow(path)
 }
 
+// narrowing is what's read about one variable, or about one property when
+// prop is set (property_narrowing.go).
 type narrowing struct {
 	r       *Resolver
 	t       *syntaxTree
 	varName string
+	prop    propertyRef
 	file    *parser.FileNode
 	lines   []string
 	after   uint32
@@ -99,8 +110,11 @@ func (n narrowing) ctxAt(e ast.Node, known map[string]ResolvedType) ExprContext 
 	return ExprContext{Lines: n.lines, Pos: textpos.Position{Line: line, Character: col}, File: n.file, Locals: known}
 }
 
-func (r *Resolver) lastWrite(varName string, lines []string, t *syntaxTree, pos textpos.Position, off uint32) (uint32, bool) {
-	s := r.scopeDocument(lines).ScopeAt(pos)
+// lastWrite is where the variable last got its value before off: what tests
+// before it say no longer holds. ok is false when it has no value yet.
+func (r *Resolver) lastWrite(varName string, lines []string, t *syntaxTree, pos textpos.Position, path []ast.Node, off uint32) (uint32, bool) {
+	doc := r.scopeDocument(lines)
+	s := doc.ScopeAt(pos)
 	for ; s != nil; s = s.Parent {
 		for _, b := range s.Bindings {
 			if b.Name != varName {
@@ -110,12 +124,19 @@ func (r *Resolver) lastWrite(varName string, lines []string, t *syntaxTree, pos 
 			if b.Kind == scope.BindingParameter {
 				last = t.offset(s.Range.Start)
 			}
-			for _, w := range b.Writes {
-				at := t.offset(w.Start)
+			later := false
+			for i := range b.Rebinds {
+				at := t.offset(b.Rebinds[i].At)
+				if at >= off {
+					later = true
+				}
 				if at >= off || at <= last || t.writeHolds(at, off) {
 					continue
 				}
 				last = at
+			}
+			if later {
+				last = max(last, t.loopWrittenAfter(path, off, b, doc, pos))
 			}
 			if last > off {
 				return 0, false
@@ -127,6 +148,33 @@ func (r *Resolver) lastWrite(varName string, lines []string, t *syntaxTree, pos 
 		}
 	}
 	return 0, false
+}
+
+// loopWrittenAfter is the start of the innermost loop around off with a write
+// of b after off that reaches it through the next turn, or 0: a test before
+// that loop said nothing about the value written in it.
+func (t *syntaxTree) loopWrittenAfter(path []ast.Node, off uint32, b *scope.Binding, doc *scope.Document, pos textpos.Position) uint32 {
+	var reach scope.Reach
+	looked := false
+	for i := len(path) - 1; i >= 0; i-- {
+		if !isLoop(path[i]) {
+			continue
+		}
+		if !looked {
+			reach, looked = doc.ReachingWrites(b, pos), true
+		}
+		loop := path[i].Bounds()
+		inLoop := func(at textpos.Position) bool {
+			o := t.offset(at)
+			return o >= off && o < loop.End
+		}
+		// With too many writes to follow, any of them may reach.
+		if reach.TooMany && slices.ContainsFunc(b.Rebinds, func(w scope.Rebind) bool { return inLoop(w.At) }) ||
+			slices.ContainsFunc(reach.Writes, func(w int) bool { return inLoop(b.Site(w).At) }) {
+			return loop.Start
+		}
+	}
+	return 0
 }
 
 func (t *syntaxTree) writeHolds(at, off uint32) bool {
@@ -209,9 +257,14 @@ func (n narrowing) mayNarrow(path []ast.Node) bool {
 			found = n.isVar(node.Cond)
 		case *ast.Case:
 			found = node.Cond != nil && n.isVar(node.Cond)
+		case *ast.Isset:
+			found = slices.ContainsFunc(node.Vars, n.isVar)
+		case *ast.Empty:
+			found = n.isVar(node.Operand)
 		case *ast.Call:
-			if name, ok := node.Callee.(*ast.ConstFetch); ok && n.narrowsByName(n.t.text(name)) {
-				found = true
+			if name, ok := node.Callee.(*ast.ConstFetch); ok {
+				_, checked := n.typeCheckOf(node)
+				found = checked || n.narrowsByName(n.t.text(name))
 			}
 		case *ast.MethodCall:
 			found = n.narrowsByName(n.t.text(node.Name))
@@ -317,7 +370,16 @@ func alwaysLeaves(body ast.Stmt) bool {
 	return false
 }
 
+// isVar reports whether e is the variable or property being narrowed, or an
+// assignment to it.
 func (n narrowing) isVar(e ast.Expr) bool {
+	if n.prop.name != "" {
+		if a, ok := e.(*ast.Assign); ok && a.Op == token.Equals {
+			e = a.Target
+		}
+		ref, ok := n.t.propertyRefOf(e)
+		return ok && ref == n.prop
+	}
 	switch e := e.(type) {
 	case *ast.Variable:
 		return n.t.text(e) == n.varName
@@ -462,7 +524,19 @@ func (n narrowing) applyCondition(t ResolvedType, cond ast.Expr, value, instance
 		if ok && n.isVar(c.Operand) {
 			return n.r.narrowInstanceof(t, n.t.text(class), value, n.file)
 		}
+	case *ast.Isset:
+		return n.applyIsset(t, c, value)
+	case *ast.Empty:
+		// Where it's empty, it can still be '', 0 or [].
+		if !value && n.isVar(c.Operand) {
+			return n.r.truthy(t)
+		}
 	case *ast.Call, *ast.MethodCall, *ast.StaticCall:
+		if call, ok := c.(*ast.Call); ok {
+			if check, ok := n.typeCheckOf(call); ok {
+				return n.r.narrowTypeCheck(t, check, value)
+			}
+		}
 		if !instanceofOnly {
 			return n.applyAssertingCall(t, c, value)
 		}
@@ -595,7 +669,7 @@ func (n narrowing) switchCase(t ResolvedType, path []ast.Node) ResolvedType {
 				return t
 			}
 			narrowed := n.applyCondition(t, cond, true, true)
-			if narrowed.IsEmpty() {
+			if narrowed.IsEmpty() && !narrowed.Nullable {
 				return narrowed
 			}
 			parts = append(parts, narrowed)
@@ -610,6 +684,11 @@ func (n narrowing) testsVar(cond ast.Expr) bool {
 		return true
 	}
 	switch c := cond.(type) {
+	case *ast.Isset:
+		return slices.ContainsFunc(c.Vars, n.isVar)
+	case *ast.Call:
+		_, ok := n.typeCheckOf(c)
+		return ok
 	case *ast.InstanceOf:
 		_, named := c.Class.(*ast.ConstFetch)
 		return named && n.isVar(c.Operand)

@@ -174,18 +174,32 @@ func (s *Server) handleRename(msg *jsonRPCMessage) {
 			return
 		}
 	}
-	s.answerInBackground(msg, req, func(ctx context.Context) any {
-		var edit *protocol.WorkspaceEdit
-		var err error
+	s.answerRename(msg, req, p, func(ctx context.Context, read func(string) string) (*protocol.WorkspaceEdit, error) {
 		if inView {
-			edit, err = req.folder.session.Analyzer().RenameMember(ctx, member, params.NewName, s.openDocumentReader())
-		} else {
-			edit, err = req.folder.session.Analyzer().Rename(ctx, req.uri, req.source, req.pos, params.NewName, s.openDocumentReader())
+			return req.folder.session.Analyzer().RenameMember(ctx, member, params.NewName, read)
 		}
+		return req.folder.session.Analyzer().Rename(ctx, req.uri, req.source, req.pos, params.NewName, read)
+	})
+}
+
+// answerRename answers a request to rename or move something with the edit
+// rename returns. rename
+// is given the open documents as they are now to read, and its edit is sent
+// only if every file it edits still has the text it was worked out from:
+// otherwise the client is told the content changed.
+func (s *Server) answerRename(msg *jsonRPCMessage, req bladeRequest, p *positions, rename func(ctx context.Context, read func(string) string) (*protocol.WorkspaceEdit, error)) {
+	opened := s.openTexts()
+	p.known = opened
+	s.answerInBackground(msg, req, func(ctx context.Context) any {
+		edit, err := rename(ctx, opened.read)
 		if err != nil {
 			return &rpcError{Code: codeRequestFailed, Message: err.Error()}
 		}
-		return p.workspaceEditOut(req.workspaceEdit(edit))
+		out := p.workspaceEditOut(req.workspaceEdit(edit))
+		if uri, changed := s.changedSince(opened, out); changed {
+			return contentModified(msg, uri)
+		}
+		return out
 	})
 }
 
@@ -212,14 +226,12 @@ func (s *Server) handleInlayHint(msg *jsonRPCMessage) {
 		return
 	}
 	uri := params.TextDocument.URI
+	p := s.positionsOf(uri, s.getDocument(uri))
 	req := s.phpDocument(uri)
-	hints := s.positionsOf(uri, s.getDocument(uri)).inlayHintsOut(uri, req.inlayHints(req.folder.session.InlayHints().GetInlayHints(req.uri, req.source, &req.folder.config().InlayHints)))
-	// Filter to the requested line range.
-	filtered := hints[:0]
-	for _, h := range hints {
-		if h.Position.Line >= params.Range.Start.Line && h.Position.Line <= params.Range.End.Line {
-			filtered = append(filtered, h)
-		}
+	hints := []protocol.InlayHint{}
+	if within, ok := req.fromView(p.rangeIn(uri, params.Range)); ok {
+		found := req.folder.session.InlayHints().GetInlayHintsIn(req.uri, req.source, within, &req.folder.config().InlayHints)
+		hints = append(hints, p.inlayHintsOut(uri, req.inlayHints(found))...)
 	}
-	s.sendResponse(msg.ID, filtered)
+	s.sendResponse(msg.ID, hints)
 }

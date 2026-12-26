@@ -46,7 +46,11 @@ function total(array $items) {
 Code that parses but that PHP refuses to compile on your project's PHP version, with
 PHP's own message: nested ternaries without parentheses, `$a{0}`, `(unset)`, `break`
 outside a loop, assigning to `$this`, duplicate parameters or members, `return;` in a
-typed function and the like. In Blade, `@break(2)` and `@continue` are checked as Laravel
+typed function, a `readonly` property without a type, `?void`, `int|mixed`, `self`
+outside a class, a promoted parameter outside a constructor, a property hook without a
+body, `f() = 1`, `isset(f())`, `try` without `catch` or `finally`, a variable or a call in a
+constant or a default value, `int|int`, a class named `self`, `__get()` without its
+parameter and the like. In Blade, `@break(2)` and `@continue` are checked as Laravel
 compiles them. *Error.*
 
 ```php
@@ -163,7 +167,8 @@ A method, property or constant that the receiver's class doesn't have. *Warning.
 
 A PHP function, class or constant that exists, but not in your project's PHP version
 (from `composer.json`) or installed extensions. Uses behind `function_exists()`, a
-version check or a polyfill aren't reported. *Warning.*
+version check or a polyfill aren't reported. *Warning.* One of PHP's own attributes is only
+a *Hint*, as PHP ignores an attribute it doesn't have yet.
 
 ```php
 // Reported when composer.json requires "php": "^8.4": clamp() is new in PHP 8.6
@@ -174,6 +179,35 @@ $value = clamp($input, 0, 10);
 // Fine
 $value = max(0, min($input, 10));
 ```
+
+It can also report calls to a method of one of PHP's own classes with arguments that
+only a newer PHP version takes. This is off by default; turn it on in `.tusk-php.json`:
+
+```json
+{
+  "checks": {
+    "builtin-unavailable": { "signatureDeltas": true }
+  }
+}
+```
+
+```php
+// Reported when composer.json requires "php": "^8.0": execute() takes parameters since PHP 8.1
+$statement->execute([$id]);
+```
+
+```php
+// Fine
+$statement->bind_param('i', $id);
+$statement->execute();
+```
+
+It compares how many arguments a call passes and, from PHP 8.0 on, the names of its named
+arguments, never their types. It skips calls that unpack arguments, calls on a value of
+unknown type, methods your class overrides, and every call in a file that checks PHP's
+version; a `method_exists()` check doesn't count, as it says nothing about arguments.
+Functions aren't covered, nor are the classes of `intl`, `zip`, `soap`, `xsl`, `tidy`,
+`snmp` and `ffi`.
 
 ## Variables and calls
 
@@ -197,7 +231,7 @@ function greet(string $name): string {
 
 ### `unused-variable`
 
-A variable assigned and never read. *Hint.*
+A variable that a function, method or closure assigns and never reads. *Hint.*
 
 ```php
 // Reported: $currency is never read
@@ -214,6 +248,23 @@ function price(int $cents): string {
     return number_format($cents / 100, 2) . " $currency";
 }
 ```
+
+```php
+// Fine: the file that includes this one can read $settings
+$settings = ['currency' => 'EUR'];
+```
+
+Not reported:
+
+- variables assigned at the top level of a file, also inside an `if`, a loop, a
+  `try` or a namespace block there. A file that `include`s it can read them;
+- parameters, `foreach` and `catch` variables, and variables set by `list()` or
+  `[…] =`;
+- names that start with an underscore, such as `$_unused`;
+- variables bound by reference, or declared with `global` or `static`;
+- functions that reach their variables by name, as with `compact()`,
+  `extract()`, `$$name` or `include`;
+- Blade views.
 
 ### `argument-count-mismatch`
 
@@ -319,16 +370,17 @@ function find(array $rows, int $id): ?array {
 
 ### `redundant-union-member`
 
-A union type with a duplicate member, or one another member already covers. *Info.*
+A class in a union type beside one it extends. Members PHP refuses, such as `int|int` or
+`iterable|array`, are reported by `compile-error`. *Info.*
 
 ```php
-// Reported: mixed already covers int
-function parse(int|mixed $value): string { /* ... */ }
+// Reported: Exception already covers RuntimeException
+function describe(Exception|RuntimeException $e): string { /* ... */ }
 ```
 
 ```php
 // Fine
-function parse(mixed $value): string { /* ... */ }
+function describe(Exception $e): string { /* ... */ }
 ```
 
 ### `redundant-nullsafe`
@@ -351,8 +403,8 @@ function year(?DateTimeImmutable $date): ?string {
 
 ### `deprecated`
 
-Use of a function, constant, argument or construct deprecated in your PHP version, or of
-anything marked `#[\Deprecated]`. *Warning.*
+Use of a function, method, constant, argument or construct deprecated in your PHP
+version, or of anything marked `#[\Deprecated]`. *Warning.*
 
 ```php
 // Reported on PHP 8.2 and later

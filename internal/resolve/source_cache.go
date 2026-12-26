@@ -39,7 +39,7 @@ type fileState struct {
 	tree   *syntaxTree
 
 	mu           sync.Mutex
-	closureMemos generationMemo[*scope.Scope, closureMemo]
+	closureMemos generationMemo[closureMemoKey, closureMemo]
 	varMemos     generationMemo[varMemoKey, ResolvedType]
 }
 
@@ -217,6 +217,32 @@ func (r *Resolver) fileOfSource(source string) *fileState {
 		r.lines = r.file.lines
 	}
 	return r.file
+}
+
+// uriOf is the URI of f when the request knows it (ResolverFor) and a
+// framework's answers depend on it, or "".
+func (r *Resolver) uriOf(f *fileState) string {
+	if r.uri == "" || r.TemplateVar == nil && r.ClosureThis == nil {
+		return ""
+	}
+	if r.uriFile != f {
+		r.uriFile, r.uriIsFile = f, f.source == r.uriSource
+	}
+	if !r.uriIsFile {
+		return ""
+	}
+	return r.uri
+}
+
+// memoURI is what answers remembered for f are kept under: the file whose view
+// of the index they were worked out with, if it isn't the whole index, and
+// uriOf.
+func (r *Resolver) memoURI(f *fileState) string {
+	uri := r.uriOf(f)
+	if r.Index == nil || r.Index.File() == "" {
+		return uri
+	}
+	return r.Index.File() + "\n" + uri
 }
 
 func (r *Resolver) generation() uint64 {

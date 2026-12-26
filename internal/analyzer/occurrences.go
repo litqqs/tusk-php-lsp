@@ -17,13 +17,20 @@ import (
 type referenceTarget struct {
 	sym    *symbols.Symbol
 	family []*symbols.Symbol
+	// written is set for a class with aliases: the one of its names whose
+	// uses are looked for, fully qualified.
+	written string
 	// livewire is set for a member of a Livewire component, whose views and
 	// class name it in more ways than PHP does.
 	livewire *livewire.Member
 }
 
 func (a *Analyzer) referenceTargetOf(sym *symbols.Symbol) referenceTarget {
-	return referenceTarget{sym: sym, family: a.index.MemberFamily(sym)}
+	target := referenceTarget{sym: sym, family: a.index.MemberFamily(sym)}
+	if sym.IsClassLike() && len(a.index.ClassAliases(sym.FQN)) > 0 {
+		target.written = sym.FQN
+	}
+	return target
 }
 
 func (t referenceTarget) is(sym *symbols.Symbol) bool {
@@ -163,7 +170,7 @@ func (a *Analyzer) occurrencesInDocument(r *resolve.Resolver, target referenceTa
 			if target.sym.Kind.IsClassLike() {
 				text := tok.Text(source)
 				symbols.ForEachDocClassName(text, func(start, end int, written string) {
-					if docNameSpelledLike(text, start, end, written, target.sym.Name) && token.EqualFold(r.ResolveClassName(written, doc.File()), target.sym.FQN) {
+					if docNameSpelledLike(text, start, end, written, target.sym.Name) && target.isClass(doc, tok.Start, written) {
 						ranges = append(ranges, rangeOf(tok.Start+uint32(docNameStart(start, written)), tok.Start+uint32(end)))
 					}
 				})
@@ -199,7 +206,7 @@ func (a *Analyzer) occurrencesInDocument(r *resolve.Resolver, target referenceTa
 				}
 				return true
 			}
-		} else if !target.is(a.resolveSymbolAt(r, doc.NameAt(rng.Start), source)) {
+		} else if !target.is(a.resolveSymbolAt(r, doc.NameAt(rng.Start), source)) || !target.writtenAt(doc, tok.Start, tok.Text(source)) {
 			return true
 		}
 		ranges = append(ranges, rng)

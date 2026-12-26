@@ -31,6 +31,7 @@ type rpcError struct {
 }
 
 const (
+	codeInvalidRequest       = -32600
 	codeMethodNotFound       = -32601
 	codeInvalidParams        = -32602
 	codeServerNotInitialized = -32002
@@ -128,6 +129,7 @@ func (s *Server) sendResponse(id *json.RawMessage, result interface{}) {
 		ID:      id,
 		Result:  result,
 	})
+	s.unanswered.CompareAndSwap(id, nil)
 }
 
 func (s *Server) sendError(id *json.RawMessage, code int, message string) {
@@ -135,6 +137,7 @@ func (s *Server) sendError(id *json.RawMessage, code int, message string) {
 		return
 	}
 	s.writeMessage(jsonRPCResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: message}})
+	s.unanswered.CompareAndSwap(id, nil)
 }
 
 func (s *Server) sendNotification(method string, params interface{}) {

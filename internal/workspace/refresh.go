@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Tusk-PHP/lsp/internal/composer"
 	"github.com/Tusk-PHP/lsp/internal/indexing"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
 
@@ -52,24 +53,20 @@ func (e *ConfigError) Unwrap() error {
 }
 
 func (ws *Bootstrapped) ComposerStatePaths() []string {
-	return ws.rootPaths(indexing.ComposerStateFiles)
+	return append([]string{filepath.Join(ws.RootPath, indexing.ComposerManifest)}, ws.VendorStatePaths()...)
 }
 
+// VendorStatePaths are the files that change when Composer installs, updates
+// or removes a package.
 func (ws *Bootstrapped) VendorStatePaths() []string {
-	return ws.rootPaths(indexing.VendorStateFiles)
+	return []string{filepath.Join(ws.RootPath, indexing.ComposerLock), ws.InstalledPackagesPath()}
 }
 
-// InstalledPackagesPath is the path of indexing.InstalledPackagesFile.
+// InstalledPackagesPath is the path of the file Composer writes once it has
+// installed, updated or removed packages: a change to it indexes the Composer
+// dependencies again. composer.lock is written before that, so it doesn't.
 func (ws *Bootstrapped) InstalledPackagesPath() string {
-	return filepath.Join(ws.RootPath, filepath.FromSlash(indexing.InstalledPackagesFile))
-}
-
-func (ws *Bootstrapped) rootPaths(names []string) []string {
-	paths := make([]string, len(names))
-	for i, name := range names {
-		paths[i] = filepath.Join(ws.RootPath, filepath.FromSlash(name))
-	}
-	return paths
+	return filepath.Join(*ws.vendorDir.Load(), "composer", "installed.json")
 }
 
 func (ws *Bootstrapped) ConfigPath() string {
@@ -80,12 +77,17 @@ func (ws *Bootstrapped) WatchGlobs() []string {
 	containerGlobs := ws.Container.WatchGlobs()
 	laravelGlobs := frameworklaravel.WatchGlobs()
 	exts := ws.Sources.Extensions()
-	globs := make([]string, 0, len(exts)+len(indexing.ComposerStateFiles)+1+len(containerGlobs)+len(laravelGlobs))
+	named := append(ws.ComposerStatePaths(), ws.ConfigPath())
+	globs := make([]string, 0, len(exts)+len(named)+len(containerGlobs)+len(laravelGlobs))
 	for _, ext := range exts {
 		globs = append(globs, "**/*"+ext)
 	}
-	for _, name := range append(slices.Clone(indexing.ComposerStateFiles), config.FileName) {
-		globs = append(globs, "**/"+name)
+	for _, path := range named {
+		// A client watches the folder only: packages installed outside it
+		// have no glob.
+		if name, err := filepath.Rel(ws.RootPath, path); err == nil && filepath.IsLocal(name) {
+			globs = append(globs, "**/"+filepath.ToSlash(name))
+		}
 	}
 	globs = append(globs, containerGlobs...)
 	if ws.SymfonyBundles != nil {
@@ -103,14 +105,19 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 	var errs []error
 	manifest := filepath.Join(ws.RootPath, indexing.ComposerManifest)
 	configPath := ws.ConfigPath()
-	composerState := ws.ComposerStatePaths()
-	installed := ws.InstalledPackagesPath()
 	paths := make([]string, len(r.Paths))
 	profile := r.Profile
 	for i, path := range r.Paths {
 		paths[i] = filepath.Clean(path)
 		profile = profile || paths[i] == configPath || paths[i] == manifest
 	}
+	if slices.Contains(paths, manifest) && ws.readVendorDir() {
+		// Until Composer has run, the packages are where they were.
+		_, err := os.Stat(ws.InstalledPackagesPath())
+		out.Vendor = err == nil
+	}
+	composerState := ws.ComposerStatePaths()
+	installed := ws.InstalledPackagesPath()
 	if profile {
 		cfg, err := r.Config()
 		if err != nil {
@@ -174,6 +181,7 @@ func (ws *Bootstrapped) Refresh(r Refresh) (Refreshed, error) {
 	ws.NamesChanged(r.Paths)
 	if out.Composer {
 		ws.rereadAutoload()
+		ws.Index.SetClassPaths(composer.ClassPaths(ws.RootPath, ws.autoload()))
 		if ws.Authorization != nil {
 			ws.Authorization.ComposerChanged(ws.autoload())
 		}
@@ -228,9 +236,9 @@ func (ws *Bootstrapped) NamesChanged(paths []string) {
 }
 
 func (ws *Bootstrapped) applyConfig(cfg *config.Config, editorOwns func(path string) bool, out *Refreshed) error {
-	next := newSettings(cfg)
+	next := newSettings(ws.RootPath, *ws.vendorDir.Load(), cfg)
 	out.Config = cfg
-	if old := ws.current.Swap(next); indexing.ScopeChanged(old.config, next.config) {
+	if old := ws.current.Swap(next); indexing.ScopeChanged(old.config, next.config) || old.vendorDir != next.vendorDir {
 		return ws.rescope(old, next, editorOwns, out)
 	}
 	return nil
@@ -305,6 +313,8 @@ func (ws *Bootstrapped) refreshFile(path, uri string) (changed bool, castDepende
 		ws.Index.IndexFileWithSource(uri, content, symbols.SourceVendor)
 		ws.ValidationExtensions.IndexFile(uri, content)
 		ws.forgetProjectFile(uri)
+		ws.WordPressHooks.IndexFile(uri, content, nil)
+		ws.WordPressAssets.IndexFile(uri, content, nil)
 		return true, nil, nil
 	}
 	if !ws.Index.HasFile(uri) && !ws.projectFiles.AdmitCreated(path) {

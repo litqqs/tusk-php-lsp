@@ -471,10 +471,17 @@ func (c *compiler) flatDirective(n Node) {
 	}
 }
 
-// use writes `@use('App\Models\User')` or `@use('App\Models\User', 'Alias')`
-// as an import, at the top level only, where PHP allows one.
+// use writes `@use('App\Models\User')`, `@use('App\Models\User', 'Alias')` or
+// `@use('App\Models\{User, Post as P}')` as an import, at the top level only,
+// where PHP allows one.
 func (c *compiler) use(n Node) {
 	if !n.HasArgs || len(c.stack) > 0 {
+		return
+	}
+	if group, ok := c.useGroup(n.Args); ok {
+		c.emit("use ")
+		c.copy(group)
+		c.emit(";")
 		return
 	}
 	var parts []string
@@ -497,6 +504,23 @@ func (c *compiler) use(n Node) {
 		c.emit(" as " + parts[1])
 	}
 	c.emit(";")
+}
+
+// useGroup is the text of a group import, when that is all args holds.
+func (c *compiler) useGroup(args Span) (Span, bool) {
+	written := strings.TrimSpace(c.tpl[args.Start:args.End])
+	if len(written) < 2 || written[0] != '\'' && written[0] != '"' || written[len(written)-1] != written[0] {
+		return Span{}, false
+	}
+	group := strings.TrimPrefix(written[1:len(written)-1], `\`)
+	prefix, items, ok := strings.Cut(group, "{")
+	items, closed := strings.CutSuffix(items, "}")
+	if !ok || !closed || len(prefix) < 2 || prefix[len(prefix)-1] != '\\' ||
+		strings.ContainsAny(prefix, "{}()'\", ") || strings.TrimSpace(items) == "" || strings.ContainsAny(items, "{}()'\";$") {
+		return Span{}, false
+	}
+	start := args.Start + strings.Index(c.tpl[args.Start:args.End], group)
+	return Span{Start: start, End: start + len(group)}, true
 }
 
 // injected returns the variables `@inject('name', Service::class)` defines.
@@ -572,6 +596,38 @@ func (d *Document) TemplateRange(startLine, startCol, endLine, endCol int) (sl, 
 	sl, sc, _ = d.templateLineCol(seg.template + start - seg.php)
 	el, ec, _ = d.templateLineCol(seg.template + end - seg.php)
 	return sl, sc, el, ec, true
+}
+
+// PHPRange maps a range in the template to the PHP: from the first text copied
+// from it to the last. ok is false when none was. A column past the end of its
+// line stands for that end, with the line break.
+func (d *Document) PHPRange(startLine, startCol, endLine, endCol int) (sl, sc, el, ec int, ok bool) {
+	start, end := d.templateOffset(startLine, startCol), d.templateOffset(endLine, endCol)
+	first := sort.Search(len(d.segments), func(i int) bool { return d.segments[i].template+d.segments[i].length > start })
+	last := sort.Search(len(d.segments), func(i int) bool { return d.segments[i].template >= end }) - 1
+	if start >= end || first > last {
+		return 0, 0, 0, 0, false
+	}
+	from, to := d.segments[first], d.segments[last]
+	sl, sc = Lines(d.phpLines).Position(from.php + max(start-from.template, 0))
+	el, ec = Lines(d.phpLines).Position(to.php + min(end-to.template, to.length))
+	return sl, sc, el, ec, true
+}
+
+// templateOffset is the offset of a line and column in the template, the
+// nearest one when it has no such position.
+func (d *Document) templateOffset(line, col int) int {
+	if line < 0 {
+		return 0
+	}
+	if line >= len(d.tplLines) {
+		return len(d.template)
+	}
+	next := len(d.template)
+	if line+1 < len(d.tplLines) {
+		next = d.tplLines[line+1]
+	}
+	return d.tplLines[line] + min(max(col, 0), next-d.tplLines[line])
 }
 
 func (d *Document) templateLineCol(off int) (int, int, bool) {

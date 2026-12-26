@@ -1,6 +1,7 @@
 package hover
 
 import (
+	"cmp"
 	"fmt"
 	"github.com/Tusk-PHP/parser/token"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/framework/livewire"
 	frameworkshopware "github.com/Tusk-PHP/lsp/internal/framework/shopware"
 	frameworksymfony "github.com/Tusk-PHP/lsp/internal/framework/symfony"
+	frameworkwordpress "github.com/Tusk-PHP/lsp/internal/framework/wordpress"
 	"github.com/Tusk-PHP/lsp/internal/models"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/protocol"
@@ -40,6 +42,7 @@ type Provider struct {
 	shopwareConfig *frameworkshopware.ConfigKeys
 	livewireViews  *livewire.Views
 	drupalHooks    *frameworkdrupal.Hooks
+	wordpressHooks *frameworkwordpress.Hooks
 	drupalPlugins  *frameworkdrupal.Plugins
 	twigTypes      *frameworksymfony.TwigTypes
 }
@@ -129,6 +132,9 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	if h := p.drupalHookNameHover(r, ctx); h != nil {
 		return h
 	}
+	if h := p.wordpressHookHover(ctx); h != nil {
+		return h
+	}
 	if h := p.drupalPluginHover(r, ctx); h != nil {
 		return h
 	}
@@ -176,7 +182,7 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 			if word == "parent" {
 				enclosing := ctx.EnclosingFQN
 				if enclosing != "" {
-					chain := p.index.GetInheritanceChain(enclosing)
+					chain := r.Index.GetInheritanceChain(enclosing)
 					if len(chain) > 0 {
 						classFQN = chain[0]
 					}
@@ -185,7 +191,7 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 				classFQN = ctx.EnclosingFQN
 			}
 			if classFQN != "" {
-				if sym := p.index.Lookup(classFQN); sym != nil {
+				if sym := r.Index.Lookup(classFQN); sym != nil {
 					content := p.formatHover(sym)
 					if content != "" {
 						return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: content}}
@@ -197,7 +203,7 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 
 	// Check for -> or :: access context
 	if ctx.AccessKind != sourcectx.AccessNone {
-		owner := r.ReceiverTypeAt(source, pos, file)
+		owner := ctx.ReceiverType(r, source)
 		classFQN := owner.BaseFQN()
 		if classFQN == "" {
 			return nil
@@ -213,11 +219,15 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 			content := p.formatHover(sym)
 
 			// A property read shows the type arguments the chain gives it:
-			// its PHPDoc's, or those of the service the container injects.
-			if sym.Kind == symbols.KindProperty && ctx.AccessKind != sourcectx.AccessStatic {
-				if rt := r.PropertyTypeAt(source, pos, file); rt.IsGeneric() {
+			// its PHPDoc's, or those of the service the container injects;
+			// and what a test before it leaves of its type.
+			if sym.Kind == symbols.KindProperty {
+				if rt, narrowed := r.PropertyTypeAt(source, pos, file); narrowed && (!rt.IsEmpty() || rt.Nullable) || rt.IsGeneric() && ctx.AccessKind != sourcectx.AccessStatic {
 					typed := *sym
 					typed.Type = rt.String()
+					if narrowed {
+						typed.Type = cmp.Or(rt.FullString(), "null")
+					}
 					content = p.formatHover(&typed)
 				}
 			}
@@ -247,45 +257,17 @@ func (p *Provider) GetHover(uri, source string, pos protocol.Position) *protocol
 	}
 
 	if ctx.Declared {
-		declared := p.index.Lookup(declaredFQN(ctx))
+		declared := r.Index.Lookup(declaredFQN(ctx))
 		if declared == nil {
 			return nil
 		}
 		return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: p.formatHover(declared) + p.drupalHookDoc(declared)}}
 	}
 
-	// Resolve the word via use statements
-	if file != nil {
-		for _, u := range file.Uses {
-			if u.Alias == word {
-				if sym := p.index.Lookup(u.FullName); sym != nil {
-					content := p.formatHover(sym)
-					if content != "" {
-						return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: content}}
-					}
-				}
-			}
-		}
-		// Try resolving as a class name in the current namespace context
-		if sym := p.index.Lookup(r.ResolveClassName(word, file)); sym != nil {
-			content := p.formatHover(sym)
-			if content != "" {
-				return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: content}}
-			}
-		}
+	best, ok := ctx.Constant(r)
+	if !ok {
+		best = ctx.MentionedSymbol(r)
 	}
-
-	// If the word contains backslashes (FQN like Monolog\Logger), try direct FQN lookup
-	if strings.Contains(word, "\\") {
-		if sym := p.index.Lookup(word); sym != nil {
-			content := p.formatHover(sym)
-			if content != "" {
-				return &protocol.Hover{Contents: protocol.MarkupContent{Kind: "markdown", Value: content}}
-			}
-		}
-	}
-
-	best := p.index.LookupStandalone(word, ctx.EnclosingFQN)
 	if best == nil {
 		return nil
 	}
@@ -363,7 +345,7 @@ func (p *Provider) hoverVariable(r *resolve.Resolver, lines []string, pos protoc
 		sb.WriteString(fmt.Sprintf("**%s**\n", varName))
 		if summary := resolve.ParamDocSummary(file, pos, varName); summary != "" {
 			sb.WriteString("\n" + summary + "\n")
-		} else if sym := p.index.Lookup(typeName); sym != nil {
+		} else if sym := r.Index.Lookup(typeName); sym != nil {
 			if sym.DocComment != "" {
 				if doc := parser.ParseDocBlock(sym.DocComment); doc.Summary != "" {
 					sb.WriteString("\n" + doc.Summary + "\n")
@@ -453,9 +435,10 @@ func (p *Provider) appendContainerBinding(sb *strings.Builder, fqn string) {
 // appendMethodOrigin detects if a method overrides a parent method or implements an interface method.
 func (p *Provider) appendMethodOrigin(sb *strings.Builder, sym *symbols.Symbol) {
 	// Check interfaces
-	ifaces := p.index.GetImplementedInterfaces(sym.ParentFQN)
+	index := p.index.In(sym.URI)
+	ifaces := index.GetImplementedInterfaces(sym.ParentFQN)
 	for _, ifaceFQN := range ifaces {
-		ifaceSym := p.index.Lookup(ifaceFQN)
+		ifaceSym := index.Lookup(ifaceFQN)
 		if ifaceSym == nil {
 			continue
 		}
@@ -467,9 +450,9 @@ func (p *Provider) appendMethodOrigin(sb *strings.Builder, sym *symbols.Symbol) 
 		}
 	}
 	// Check parent chain
-	chain := p.index.GetInheritanceChain(sym.ParentFQN)
+	chain := index.GetInheritanceChain(sym.ParentFQN)
 	for _, parentFQN := range chain {
-		parentSym := p.index.Lookup(parentFQN)
+		parentSym := index.Lookup(parentFQN)
 		if parentSym == nil {
 			continue
 		}
@@ -520,8 +503,9 @@ func (p *Provider) getEffectiveDocBlock(sym *symbols.Symbol) *parser.DocBlock {
 	if !own.IsEmpty() || sym.Kind != symbols.KindMethod || sym.ParentFQN == "" {
 		return own
 	}
-	for _, ownerFQN := range slices.Concat(p.index.GetImplementedInterfaces(sym.ParentFQN), p.index.GetInheritanceChain(sym.ParentFQN)) {
-		owner := p.index.Lookup(ownerFQN)
+	index := p.index.In(sym.URI)
+	for _, ownerFQN := range slices.Concat(index.GetImplementedInterfaces(sym.ParentFQN), index.GetInheritanceChain(sym.ParentFQN)) {
+		owner := index.Lookup(ownerFQN)
 		if owner == nil {
 			continue
 		}

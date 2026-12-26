@@ -21,6 +21,10 @@ the server waits 200 ms of no typing, then checks the open file only, so their
 cost grows with the size of that file, not with the project. A few rules need
 types or Eloquent models, so they run when you save the file instead.
 
+What a save finds, PHPStan's and Pint's findings included, stays with its code
+while you type. It moves with its lines, goes away once you edit or delete them,
+and comes back if you undo.
+
 While the project is still being indexed, the server holds back the rules that
 need to know every class in the project (`unknown-class`, `unknown-function`,
 `unknown-member`, `invalid-override`), so you don't see warnings that would
@@ -51,7 +55,8 @@ configuration. It never runs while you type.
   `phpstan.dist.neon` in the project root. Set `phpstanConfig` to use another file.
 - **Level:** your configuration decides. `phpstanLevel` overrides it.
 
-PHPStan's findings are shown as errors and stay until the next save of that file.
+PHPStan's findings are shown as errors and stay until you change their lines or
+save the file again.
 A run is stopped after a minute (`phpstanTimeoutMs`), or when you save the file
 again before it ends; see [PHPStan and Pint runs](configuration.md#phpstan-and-pint-runs).
 
@@ -134,7 +139,7 @@ $value = $row->total; // @tusk-ignore unknown-member, undefined-variable (set by
 
 Codes are separated by commas, and each may be followed by a reason in
 parentheses; anything after the list is ignored, as is punctuation right after a
-code (`unused-variable: read by an include`). A bare `@tusk-ignore` ignores every
+code (`unused-variable: kept for debugging`). A bare `@tusk-ignore` ignores every
 finding on that line, and so does `@tusk-ignore: reason`. In a Blade view, use
 a Blade comment: `{{-- @tusk-ignore unknown-view --}}`; inside
 `@php … @endphp`, use a PHP comment. A directive or `{{ … }}` echo that spans

@@ -50,8 +50,10 @@ type Scope struct {
 }
 
 type NameContext struct {
-	URI          string
-	Position     protocol.Position
+	URI      string
+	Position protocol.Position
+	// SymbolText is the word at the cursor. In a string its separators are
+	// unescaped, so it may be shorter than WordRange.
 	SymbolText   string
 	SymbolKind   ContextSymbolKind
 	AccessKind   AccessKind
@@ -68,6 +70,13 @@ type NameContext struct {
 	// InString says whether the cursor is inside a string literal, between
 	// its quotes.
 	InString bool
+
+	// constant is the constant's name the cursor is on, as resolve.Constant
+	// reads it, role what PHP takes the name there for, and name that name
+	// where the role has one (see nameRole).
+	constant string
+	role     nameRole
+	name     string
 }
 
 type CursorContext struct {
@@ -260,6 +269,16 @@ func (d *Document) nameAt(pos protocol.Position) (*NameContext, cursorDeclaratio
 	accessKind, member := memberAt(d.tree, d.source, off)
 	var called, declared bool
 	var callback *Callback
+	inString := d.inString(off)
+	role, name := at.role, at.name
+	if role == roleUnread {
+		if role, name = d.textRole(off); inString {
+			role = roleText
+		}
+	}
+	if inString {
+		word = strings.ReplaceAll(word, `\\`, `\`) // as PHP reads it
+	}
 	if word != "" {
 		tokens, start, end := d.codeTokens(), d.offset(wordRange.Start), d.offset(wordRange.End)
 		called, declared = isCalled(tokens, end), isDeclared(tokens, end)
@@ -281,7 +300,10 @@ func (d *Document) nameAt(pos protocol.Position) (*NameContext, cursorDeclaratio
 		FunctionCall: called && accessKind == AccessNone,
 		Callback:     callback,
 		Declared:     declared,
-		InString:     d.inString(off),
+		InString:     inString,
+		constant:     at.constant,
+		role:         role,
+		name:         name,
 	}, at
 }
 
@@ -481,6 +503,12 @@ type cursorDeclarations struct {
 	classFQN string
 	scoped   ast.Node
 	scopeFQN string
+	constant string
+	role     nameRole
+	name     string
+	// notConstant is the class or function part of the innermost expression
+	// around the cursor that has one: a name there isn't a constant's.
+	notConstant ast.Expr
 }
 
 func (d *Document) declarationsAt(pos protocol.Position) cursorDeclarations {
@@ -506,6 +534,8 @@ func (at *cursorDeclarations) enclose(n ast.Node) {
 			at.enterClass(n.Name)
 		}
 		at.encloseAttributes(n.Attrs)
+		at.encloseNames(n.Name, n.Extends)
+		at.encloseNames(nil, n.Implements...)
 		if n.Args != nil {
 			at.enclose(n.Args)
 		}
@@ -513,21 +543,30 @@ func (at *cursorDeclarations) enclose(n ast.Node) {
 		return
 	case *ast.InterfaceDecl:
 		at.enterClass(n.Name)
+		at.encloseNames(n.Name, n.Extends...)
 		at.encloseAttributes(n.Attrs)
 		at.encloseMembers(n.Members)
 		return
 	case *ast.TraitDecl:
 		at.enterClass(n.Name)
+		at.encloseNames(n.Name)
 		at.encloseAttributes(n.Attrs)
 		at.encloseMembers(n.Members)
 		return
 	case *ast.EnumDecl:
 		at.enterClass(n.Name)
+		at.encloseNames(n.Name, n.Implements...)
 		at.encloseAttributes(n.Attrs)
 		at.encloseMembers(n.Members)
 		return
-	case *ast.Method, *ast.FunctionDecl, *ast.Closure, *ast.ArrowFunction:
+	case *ast.FunctionDecl:
 		at.scoped, at.scopeFQN = n, at.classFQN
+		at.declareFunction(n.Name)
+	case *ast.Method, *ast.Closure, *ast.ArrowFunction:
+		at.scoped, at.scopeFQN = n, at.classFQN
+	default:
+		at.readConstant(n)
+		at.readRole(n)
 	}
 	ast.Children(n, at.enclose)
 }

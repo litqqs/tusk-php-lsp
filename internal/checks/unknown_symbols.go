@@ -9,6 +9,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/rule"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
 	"github.com/Tusk-PHP/lsp/internal/types"
 )
 
@@ -131,6 +132,13 @@ func (r *UnknownMemberRule) Check(file *parser.FileNode, source string, index *s
 		}
 		lineNum, nameCol := syntax.lines.Position(ref.name.Start)
 		ownerExpr := recv.text
+		// Outside any class, `$this` is whatever object the closure is bound
+		// to, of which a docblock names a base class at most: Pest makes a
+		// class for each test file, with the traits its plugins add and any
+		// property a test sets.
+		if ownerExpr == "$this" && syntax.inClosure(ref.owner) && resolve.FindEnclosingClass(file, textpos.Position{Line: recv.line, Character: recv.col}) == "" {
+			continue
+		}
 		// method_exists(), property_exists() and is_callable() are how code
 		// asks whether an object has a member before using it.
 		if guards.covers(ownerExpr, member, ref.call(), ref.static, lineNum, nameCol) {
@@ -310,7 +318,9 @@ func collectClassLikes(expr types.TypeExpr, file *parser.FileNode, index *symbol
 		return true
 	case types.TypeKindLiteral:
 		return true
-	case types.TypeKindNamed, types.TypeKindGeneric:
+	// A callable type is named for what it is: `Closure(int): T` is the class
+	// Closure, and `callable(int): T` can be anything PHP can call.
+	case types.TypeKindNamed, types.TypeKindGeneric, types.TypeKindCallable:
 	default:
 		return false
 	}
@@ -366,8 +376,9 @@ func classLikeExists(name string, line, col int, file *parser.FileNode, index *s
 		return true
 	}
 	// A class from an optional package the project suggests but doesn't
-	// have installed is missing by design.
-	return index != nil && index.IsOptionalClass(fqn)
+	// have installed is missing by design, and class_alias() declares a name
+	// whether or not the class it gives it to is known.
+	return index != nil && (index.IsOptionalClass(fqn) || index.IsClassAlias(fqn))
 }
 
 // canonicalClassLike finds a class-like the way PHP does, ignoring case, and
@@ -505,9 +516,18 @@ func (h *memberHierarchy) walk(fqn string, index *symbols.Index) {
 		h.open = true
 		return
 	}
+	// Code may run with another file's declaration of the class just as well,
+	// so what only that one has isn't missing.
+	for _, rival := range index.Rivals(sym.FQN) {
+		h.walkDeclaration(rival, index)
+	}
+	h.walkDeclaration(sym, index)
+}
+
+func (h *memberHierarchy) walkDeclaration(sym *symbols.Symbol, index *symbols.Index) {
 	// A class declared inside a block is a placeholder or polyfill: the class
 	// code runs with may be another one, with more members.
-	if sym.IsConditional() && fqn != h.subclass {
+	if sym.IsConditional() && sym.FQN != h.subclass {
 		h.open = true
 		return
 	}
@@ -536,14 +556,42 @@ func (h *memberHierarchy) walk(fqn string, index *symbols.Index) {
 	if sym.Extends() != "" {
 		h.walk(sym.Extends(), index)
 	}
-	for _, tr := range index.TraitsOf(fqn) {
-		if !index.Lookup(tr).IsClassLike() {
-			h.open = true
-		}
-	}
-	h.members = append(h.members, index.TraitMembers(fqn)...)
+	h.walkTraits(sym, index)
 	for _, iface := range sym.Implements() {
 		h.walk(iface, index)
+	}
+}
+
+// walkTraits adds what sym gets from its traits, as its own declaration uses
+// them, and what a rival of one of them has.
+func (h *memberHierarchy) walkTraits(sym *symbols.Symbol, index *symbols.Index) {
+	if len(sym.Traits()) == 0 {
+		return
+	}
+	h.members = append(h.members, index.DeclaredTraitMembers(sym)...)
+	for _, name := range sym.Traits() {
+		trait := index.Lookup(name)
+		if !trait.IsClassLike() {
+			h.open = true
+			continue
+		}
+		h.addTraitRivals(trait, index)
+	}
+}
+
+func (h *memberHierarchy) addTraitRivals(trait *symbols.Symbol, index *symbols.Index) {
+	if h.visited[trait.FQN] {
+		return
+	}
+	h.visited[trait.FQN] = true
+	for _, rival := range index.Rivals(trait.FQN) {
+		h.members = append(h.members, rival.Children...)
+		h.walkTraits(rival, index)
+	}
+	for _, name := range trait.Traits() {
+		if used := index.Lookup(name); used.IsClassLike() {
+			h.addTraitRivals(used, index)
+		}
 	}
 }
 
