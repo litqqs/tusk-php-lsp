@@ -9,6 +9,7 @@ import (
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel/blade"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
+	"github.com/Tusk-PHP/lsp/internal/types"
 )
 
 // Sources are the places an app's components come from: its config, and what
@@ -410,7 +411,8 @@ func (v *Views) viewOf(class *symbols.Symbol) string {
 type parameter struct {
 	name      string // the PHP name, without `$`
 	attribute string // as written on the tag
-	typ, def  string
+	typ       *types.Shared
+	def       string
 	// property is the public property it sets, or nil for a parameter of
 	// mount alone.
 	property *symbols.Symbol
@@ -419,8 +421,8 @@ type parameter struct {
 
 func (p parameter) describe() string {
 	text := ""
-	if p.typ != "" {
-		text = " " + p.typ
+	if p.typ != nil {
+		text = " " + p.typ.Text()
 	}
 	if p.def != "" {
 		text += " = `" + p.def + "`"

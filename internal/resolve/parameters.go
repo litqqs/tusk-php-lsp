@@ -35,8 +35,8 @@ func (r *Resolver) resolveMethodParamTypeTyped(method *parser.MethodNode, varNam
 			continue
 		}
 		if docType := paramDocType(param, parser.ParseDocBlock(method.DocComment), varName); docType != "" {
-			docType = r.expandTypeAliases(docType, FindEnclosingClass(file, textpos.Position{Line: method.StartLine}), file)
-			if rt := r.resolveDocType(docType, file); !rt.IsEmpty() {
+			owner := FindEnclosingClass(file, textpos.Position{Line: method.StartLine})
+			if rt := r.resolveWritten(r.expandTypeAliases(r.parseType(docType), owner), file); !rt.IsEmpty() {
 				return rt
 			}
 		}
@@ -58,20 +58,6 @@ func (r *Resolver) resolveFunctionParamTypeTyped(fn *parser.FunctionNode, varNam
 		return r.resolveDocType(paramTypeName(param), file)
 	}
 	return ResolvedType{}
-}
-
-func (r *Resolver) resolveMethodParamType(method *parser.MethodNode, varName string, file *parser.FileNode) string {
-	if rt := r.resolveMethodParamTypeTyped(method, varName, file); !rt.IsEmpty() {
-		return rt.BaseFQN()
-	}
-	return ""
-}
-
-func (r *Resolver) resolveFunctionParamType(fn *parser.FunctionNode, varName string, file *parser.FileNode) string {
-	if rt := r.resolveFunctionParamTypeTyped(fn, varName, file); !rt.IsEmpty() {
-		return rt.BaseFQN()
-	}
-	return ""
 }
 
 // ParamDocSummary returns the summary of the doc comment written on the

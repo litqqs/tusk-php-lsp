@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tusk-PHP/lsp/internal/types"
+
 	"github.com/Tusk-PHP/lsp/internal/parser"
 )
 
@@ -35,6 +37,8 @@ func TestBuiltinFunctionsCarryPHPDocTypesByVersion(t *testing.T) {
 		{"8.1", "str_split", "non-empty-list<string>", map[string]string{"$length": "positive-int"}},
 		{"8.2", "str_split", "list<string>", map[string]string{"$length": "positive-int"}},
 		{"8.0", "strcmp", "", nil},
+		{"7.4", "array_map", "($callback is null ? array : array<TKey, TReturn>)", map[string]string{"$callback": "(callable(TValue): TReturn)|null", "$array": "array<TKey, TValue>"}},
+		{"8.6", "array_map", "($callback is null ? array : array<TKey, TReturn>)", map[string]string{"$callback": "(callable(TValue): TReturn)|null", "$array": "array<TKey, TValue>"}},
 	}
 	for _, c := range cases {
 		doc := builtinDocFor(t, c.version, c.name)
@@ -80,7 +84,7 @@ func TestBuiltinFunctionsHaveTheirNativeSignatures(t *testing.T) {
 	idx := NewIndex()
 	idx.RegisterBuiltinsForProfile(BuiltinProfile{PHPVersion: "8.4"})
 	sym := idx.Lookup("array_chunk")
-	if sym == nil || sym.ReturnType != "array" || len(sym.Params) != 3 || sym.Params[0].Name != "$array" || sym.Params[2].DefaultValue != "false" {
+	if sym == nil || sym.ReturnType.Text() != "array" || len(sym.Params) != 3 || sym.Params[0].Name != "$array" || sym.Params[2].DefaultValue != "false" {
 		t.Fatalf("array_chunk should have its reflected signature, got %+v", sym)
 	}
 }
@@ -97,7 +101,7 @@ func TestGeneratedBuiltinDocsParse(t *testing.T) {
 	}
 }
 
-func checkGeneratedDocs(t *testing.T, name string, params []ParamInfo, docs builtinDocs) {
+func checkGeneratedDocs(t *testing.T, name string, params []builtinParam, docs builtinDocs) {
 	t.Helper()
 	names := map[string]bool{}
 	for _, p := range params {
@@ -112,12 +116,12 @@ func checkGeneratedDocs(t *testing.T, name string, params []ParamInfo, docs buil
 		read := len(doc.Params)
 		if doc.Return.Type != "" {
 			read++
-			if doc.Return.ParsedType == nil || doc.Return.Description != "" {
+			if types.Share(doc.Return.Type).Expr().IsEmpty() || doc.Return.Description != "" {
 				t.Errorf("%s: @return %q isn't read whole", name, doc.Return.Type)
 			}
 		}
 		for _, p := range doc.Params {
-			if !names[p.Name] || p.ParsedType == nil || p.Description != "" {
+			if !names[p.Name] || types.Share(p.Type).Expr().IsEmpty() || p.Description != "" {
 				t.Errorf("%s: @param %q %s isn't read whole or names no parameter", name, p.Type, p.Name)
 			}
 		}

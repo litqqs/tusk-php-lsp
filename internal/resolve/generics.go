@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"cmp"
 	"github.com/Tusk-PHP/parser/token"
 	"strings"
 
@@ -114,13 +115,13 @@ func shapeString(fqn, previous string, fields []ShapeEntry) string {
 			sb.WriteString(", ")
 		}
 		if f.Key != "" {
-			sb.WriteString(f.Key)
+			sb.WriteString(types.ShapeKey(f.Key))
 			if f.Optional {
 				sb.WriteByte('?')
 			}
 			sb.WriteString(": ")
 		}
-		sb.WriteString(f.Type.String())
+		sb.WriteString(f.Type.FullString())
 	}
 	sb.WriteByte('}')
 	return sb.String()
@@ -394,15 +395,16 @@ func (r *Resolver) ancestorArgs(classFQN string, args []ResolvedType, ancestor s
 			}
 			if own == nil {
 				own = r.withDefaults(r.zipTemplates(sym.Templates(), args), sym.Templates(), classFQN)
+				if depth > 0 {
+					// A class that extends this one without type arguments
+					// knows nothing by its templates' names.
+					own = r.fillUnbound(own, sym.Templates(), classFQN, nil)
+				}
 			}
 			parentArgs = make([]ResolvedType, len(st.Args))
 			env := typeEnv{subst: own, owner: classFQN}
-			aliases := len(sym.TypeAliases()) > 0
-			for i, raw := range st.Args {
-				if aliases {
-					raw = r.expandTypeAliases(raw, classFQN, nil)
-				}
-				parentArgs[i] = r.applyEnv(r.parseType(raw), env)
+			for i, written := range st.Args {
+				parentArgs[i] = r.applyEnv(r.expandTypeAliases(r.readShared(written), classFQN), env)
 			}
 			break
 		}
@@ -468,11 +470,8 @@ func (r *Resolver) fillUnbound(subst map[string]ResolvedType, tmpls []symbols.Te
 			subst = make(map[string]ResolvedType, len(tmpls))
 		}
 		fallback := ResolvedType{FQN: "mixed"}
-		switch {
-		case t.Default != "":
-			fallback = r.applyEnv(r.parseType(t.Default), typeEnv{subst: subst, owner: owner, file: file})
-		case t.Bound != "":
-			fallback = r.applyEnv(r.parseType(t.Bound), typeEnv{subst: subst, owner: owner, file: file})
+		if declared := cmp.Or(t.Default, t.Bound); declared != nil {
+			fallback = r.templateFallback(declared, t.Name, typeEnv{subst: subst, owner: owner, file: file})
 		}
 		subst[t.Name] = fallback
 	}
@@ -724,6 +723,16 @@ func (r *Resolver) IterableTypes(rt ResolvedType) (key, value ResolvedType, ok b
 	}
 	if rt.FQN == "" || IsBuiltinTypeName(rt.FQN) {
 		return ResolvedType{}, ResolvedType{}, false
+	}
+	if len(rt.Params) == 0 {
+		// `new ArrayIterator($rows)` typed without arguments gives what its
+		// templates are bounded by, not their names.
+		if tmpls := r.templatesOf(rt.FQN); len(tmpls) > 0 {
+			subst := r.fillUnbound(nil, tmpls, rt.FQN, nil)
+			for _, t := range tmpls {
+				rt.Params = append(rt.Params, subst[t.Name])
+			}
+		}
 	}
 	for _, iface := range []string{"Iterator", "IteratorAggregate", "Traversable"} {
 		args, found := r.AncestorTypeArgs(rt.FQN, rt.Params, iface)

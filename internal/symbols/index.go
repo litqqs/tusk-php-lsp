@@ -10,6 +10,7 @@ import (
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/lsp/internal/types"
 	phpparser "github.com/Tusk-PHP/parser/parser"
 	"github.com/Tusk-PHP/parser/token"
 )
@@ -49,10 +50,10 @@ type Symbol struct {
 	Name       string
 	FQN        string
 	URI        string
-	Type       string
+	Type       *types.Shared
 	DocComment string
 	ParentFQN  string
-	ReturnType string
+	ReturnType *types.Shared
 	Range      textpos.Range
 	Params     []ParamInfo
 	Children   []*Symbol
@@ -93,8 +94,8 @@ func (s *Symbol) Attribute(fqn string) *Attribute {
 // function: @template T of Model = User.
 type TemplateParam struct {
 	Name    string
-	Bound   string
-	Default string
+	Bound   *types.Shared
+	Default *types.Shared
 }
 
 // Supertype is a parent class, interface or trait together with the type
@@ -104,14 +105,14 @@ type TemplateParam struct {
 // qualified; they may name the class's own templates.
 type Supertype struct {
 	FQN  string
-	Args []string
+	Args []*types.Shared
 }
 
 // TypeAlias represents a structured PHPDoc alias declared on a symbol owner.
-// Imported aliases keep Import populated and Type empty until resolved lazily.
+// Imported aliases keep Import populated and Type nil until resolved lazily.
 type TypeAlias struct {
 	Name   string
-	Type   string
+	Type   *types.Shared
 	Import *ImportedTypeAlias
 }
 
@@ -123,9 +124,9 @@ type ImportedTypeAlias struct {
 
 type ParamInfo struct {
 	Name         string
-	Type         string
+	Type         *types.Shared
 	DefaultValue string
-	DefaultType  string
+	DefaultType  *types.Shared
 	IsVariadic   bool
 	IsReference  bool
 }
@@ -333,10 +334,11 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 						Kind:       KindProperty,
 						URI:        uri,
 						Visibility: VisibilityPublic,
-						Type:       resolveDocTypeString(prop.Type, resolve, templates),
+						Type:       resolveDocType(prop.Type, resolve, templates),
 						ParentFQN:  fqn,
 						Flags:      FlagVirtual,
 						DocComment: prop.Description,
+						Range:      docMemberRange(c.DocMembers, propName),
 					}
 					added = append(added, ps)
 				}
@@ -345,7 +347,7 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 						continue
 					}
 					seen[method.Name] = true
-					added = append(added, docMethodSymbol(fqn, uri, method, resolve, templates))
+					added = append(added, docMethodSymbol(fqn, uri, method, c.DocMembers, resolve, templates))
 				}
 				idx.republishLocked(existing, func(class *Symbol) {
 					class.SetTypeAliases(maps.Clone(class.TypeAliases()))
@@ -367,7 +369,7 @@ func (idx *Index) indexIDEHelperParsedLocked(uri, source string, file *parser.Fi
 			}
 			addProperties(uri, sym, c.Properties, resolve, uses)
 			addMethods(uri, sym, c.Methods, resolve, uses)
-			addVirtualMembers(uri, sym, resolve)
+			addVirtualMembers(uri, sym, c.DocMembers, resolve)
 			idx.addDeclarationLocked(uri, sym, SourceProject)
 		}
 	}
@@ -993,11 +995,11 @@ func inheritNativeTypes(method, earlier *Symbol) {
 	if method.Kind != KindMethod || earlier.Kind != KindMethod {
 		return
 	}
-	if method.ReturnType == "" {
+	if method.ReturnType == nil {
 		method.ReturnType = earlier.ReturnType
 	}
 	for i := range min(len(method.Params), len(earlier.Params)) {
-		if p := &method.Params[i]; p.Type == "" && p.Name == earlier.Params[i].Name {
+		if p := &method.Params[i]; p.Type == nil && p.Name == earlier.Params[i].Name {
 			p.Type = earlier.Params[i].Type
 		}
 	}
@@ -1014,24 +1016,25 @@ func indexAttributes(attrs []parser.AttributeDef, resolve func(string) string) [
 	return out
 }
 
-func docMethodSymbol(classFQN, uri string, method parser.DocMethod, resolve func(string) string, templates map[string]bool) *Symbol {
+func docMethodSymbol(classFQN, uri string, method parser.DocMethod, written []parser.DocMember, resolve func(string) string, templates map[string]bool) *Symbol {
 	sym := &Symbol{
 		Name:       method.Name,
 		FQN:        classFQN + "::" + method.Name,
 		Kind:       KindMethod,
 		URI:        uri,
 		Visibility: VisibilityPublic,
-		ReturnType: resolveDocTypeString(method.ReturnType, resolve, templates),
+		ReturnType: resolveDocType(method.ReturnType, resolve, templates),
 		ParentFQN:  classFQN,
 		Flags:      FlagVirtual | FlagIf(FlagStatic, method.IsStatic),
 		DocComment: method.Description,
+		Range:      docMemberRange(written, method.Name),
 	}
 	if len(method.Params) > 0 {
 		sym.Params = make([]ParamInfo, len(method.Params))
 		for i, p := range method.Params {
 			sym.Params[i] = ParamInfo{
 				Name:         p.Name,
-				Type:         resolveDocTypeString(p.Type, resolve, templates),
+				Type:         resolveDocType(p.Type, resolve, templates),
 				DefaultValue: p.Default,
 				IsVariadic:   p.IsVariadic,
 				IsReference:  p.IsReference,
@@ -1298,6 +1301,14 @@ func (idx *Index) WarmSearchIndexes() {
 	idx.updateSortedFQNsLocked()
 }
 
+// IsIDEHelper reports whether uri is a file an IDE helper generated, which
+// describes classes declared elsewhere (see IndexIDEHelperFile).
+func (idx *Index) IsIDEHelper(uri string) bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.fileSource[uri].ideHelper
+}
+
 // GetFileSymbols returns the symbols uri declares, as a new slice.
 func (idx *Index) GetFileSymbols(uri string) []*Symbol {
 	idx.mu.RLock()
@@ -1306,10 +1317,24 @@ func (idx *Index) GetFileSymbols(uri string) []*Symbol {
 }
 
 func (idx *Index) GetClassMembers(classFQN string) []*Symbol {
-	idx.ensureClass(classFQN)
+	return idx.MembersOfClasses([]string{classFQN})
+}
+
+// MembersOfClasses returns the members of each of classes, in order: those of
+// a value that is one of them or all of them. A class they share, such as a
+// parent, gives its members once.
+func (idx *Index) MembersOfClasses(classes []string) []*Symbol {
+	for _, class := range classes {
+		idx.ensureClass(class)
+	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	return idx.getClassMembersRecursive(classFQN, make(map[string]bool))
+	var members []*Symbol
+	visited := make(map[string]bool)
+	for _, class := range classes {
+		members = append(members, idx.getClassMembersRecursive(class, visited)...)
+	}
+	return members
 }
 
 func (idx *Index) TraitMembers(fqn string) []*Symbol {
@@ -1345,7 +1370,25 @@ func (idx *Index) appendTraitMembersLocked(members []*Symbol, traits []string, r
 		}
 	}
 	members = append(members, aliases...)
+	realMembersFirst(members[start:])
 	return members[:start+len(withoutAbstractsImplemented(members[start:]))]
+}
+
+// realMembersFirst puts the members of a class's traits that one of them
+// declares before those only a PHPDoc tag or a framework gives: callers take
+// the first of a name, and a tag only describes a member.
+func realMembersFirst(members []*Symbol) {
+	if slices.ContainsFunc(members, (*Symbol).IsVirtual) {
+		slices.SortStableFunc(members, func(a, b *Symbol) int {
+			switch {
+			case a.IsVirtual() == b.IsVirtual():
+				return 0
+			case b.IsVirtual():
+				return -1
+			}
+			return 1
+		})
+	}
 }
 
 func withoutAbstractsImplemented(members []*Symbol) []*Symbol {
@@ -1371,14 +1414,6 @@ func isAbstractMethod(m *Symbol) bool {
 }
 
 func (idx *Index) getClassMembersRecursive(fqn string, visited map[string]bool) []*Symbol {
-	// A union, intersection or DNF type has the members of each class in it.
-	if strings.ContainsAny(fqn, "|&(") {
-		var members []*Symbol
-		for _, part := range strings.FieldsFunc(fqn, func(r rune) bool { return strings.ContainsRune("|&()", r) }) {
-			members = append(members, idx.getClassMembersRecursive(strings.TrimPrefix(strings.TrimPrefix(part, "?"), "\\"), visited)...)
-		}
-		return members
-	}
 	fqn = idx.classNameLocked(fqn)
 	if visited[fqn] {
 		return nil
@@ -1545,6 +1580,18 @@ func (idx *Index) IsSubtypeOf(child, parent string) bool {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return idx.isSubtypeOfLocked(child, parent)
+}
+
+// AnySubtypeOf reports whether one of classes, which a value may be, is one of
+// parents or a subtype of it. Names may start with a backslash. Without an
+// index only the names themselves are compared.
+func (idx *Index) AnySubtypeOf(classes []string, parents ...string) bool {
+	return slices.ContainsFunc(classes, func(class string) bool {
+		class = strings.TrimPrefix(class, `\`)
+		return class != "" && slices.ContainsFunc(parents, func(parent string) bool {
+			return token.EqualFold(class, parent) || idx != nil && idx.IsSubtypeOf(class, parent)
+		})
+	})
 }
 
 func (idx *Index) isSubtypeOfLocked(child, parent string) bool {
@@ -1721,8 +1768,8 @@ func (idx *Index) RefineProperty(fqn, fallbackType string, readonly bool) bool {
 		return false
 	}
 	refined := *existing
-	if refined.Type == "" || refined.Type == "mixed" || strings.HasPrefix(fallbackType, refined.Type+"<") {
-		refined.Type = fallbackType
+	if refined.Type == nil || refined.Type.Text() == "mixed" || strings.HasPrefix(fallbackType, refined.Type.Text()+"<") {
+		refined.Type = types.Share(fallbackType)
 	}
 	refined.Flags.Set(FlagReadonly, refined.IsReadonly() || readonly)
 	if refined.Type != existing.Type || refined.IsReadonly() != existing.IsReadonly() {
@@ -1736,11 +1783,11 @@ func (idx *Index) SetPropertyType(fqn, typ string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	existing := idx.symbols[fqn]
-	if existing == nil || existing.Kind != KindProperty || existing.Type == typ {
+	if existing == nil || existing.Kind != KindProperty || existing.Type.Text() == typ {
 		return
 	}
 	refined := *existing
-	refined.Type = typ
+	refined.Type = types.Share(typ)
 	idx.replaceSymbolLocked(existing, &refined)
 }
 
@@ -1753,14 +1800,14 @@ func (idx *Index) RefineMethodReturnType(fqn, returnType string) {
 	if existing == nil || existing.Kind != KindMethod {
 		return
 	}
-	if existing.ReturnType != "" {
+	if existing.ReturnType != nil {
 		class, _, _ := strings.Cut(returnType, "<")
-		if !idx.isDescendantOf(class, strings.TrimPrefix(existing.ReturnType, "\\"), map[string]bool{}) {
+		if !idx.isDescendantOf(class, strings.TrimPrefix(existing.ReturnType.Text(), "\\"), map[string]bool{}) {
 			return
 		}
 	}
 	refined := *existing
-	refined.ReturnType = returnType
+	refined.ReturnType = types.Share(returnType)
 	idx.replaceSymbolLocked(existing, &refined)
 }
 

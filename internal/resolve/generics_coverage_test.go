@@ -180,7 +180,7 @@ func TestGenericResolverHelperCoverage(t *testing.T) {
 	})
 
 	t.Run("misc helpers cover raw member return type", func(t *testing.T) {
-		if got := r.rawMemberReturnType(repoAll); got != "Collection<int, TModel>|null" {
+		if got := r.declaredType(repoAll).FullString(); got != "?Collection<int, TModel>" {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -288,7 +288,7 @@ class Category {}
 		t.Fatalf("got %q", rt.String())
 	}
 
-	if got := r.ResolveVariableType("$response", SplitLines(source), pos, file); got != "OpenSoutheners\\LaravelApiable\\Http\\JsonApiResponse" {
+	if got := variableTypeNames(r, "$response", SplitLines(source), pos, file); got != "OpenSoutheners\\LaravelApiable\\Http\\JsonApiResponse" {
 		t.Fatalf("plain type got %q", got)
 	}
 }

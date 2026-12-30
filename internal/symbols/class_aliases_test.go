@@ -277,7 +277,7 @@ func TestAReturnTypeNarrowsToASubclassOfAnAlias(t *testing.T) {
 class Repo { function find(): \Lib\Base {} function old(): \Core\Yaml {} }`)
 	for _, method := range []string{"Repo::find", "Repo::old"} {
 		idx.RefineMethodReturnType(method, "Mine")
-		if got := idx.Lookup(method).ReturnType; got != "Mine" {
+		if got := idx.Lookup(method).ReturnType.Text(); got != "Mine" {
 			t.Errorf("%s returns %s, want Mine", method, got)
 		}
 	}
@@ -365,7 +365,7 @@ func TestLoadingAnAliasLoadsItsClass(t *testing.T) {
 
 func TestTypeAliasesThroughAClassAlias(t *testing.T) {
 	idx := aliasIndex("/** @phpstan-type Row array<string> */\nclass Table {}", `class_alias('Table', 'OldTable');`)
-	if alias, ok := idx.LookupTypeAlias("OldTable", "Row"); !ok || alias.Type != "array<string>" {
+	if alias, ok := idx.LookupTypeAlias("OldTable", "Row"); !ok || alias.Type.Text() != "array<string>" {
 		t.Errorf("LookupTypeAlias = %+v, %v", alias, ok)
 	}
 	if got := idx.TraitsOf("OldTable"); len(got) != 0 {

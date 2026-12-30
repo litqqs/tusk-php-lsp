@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"github.com/Tusk-PHP/lsp/internal/types"
 	"reflect"
 	"testing"
 	"unsafe"
@@ -53,6 +54,9 @@ func TestPreparedVendorFileReadsBackAsItWasParsed(t *testing.T) {
 	}
 	if got.uri != p.uri || got.indexed.from != SourceVendor || got.indexed.grammar != p.indexed.grammar || got.indexed.clean != p.indexed.clean {
 		t.Errorf("read back as %+v", got.indexed)
+	}
+	if got.decls[0].Children[0].Type != p.decls[0].Children[0].Type || got.decls[0].Children[0].Type.Text() != "int" {
+		t.Errorf("a type read back isn't the one everybody has: %q", got.decls[0].Children[0].Type.Text())
 	}
 	if a, b := symbolsUnder(got.decls), symbolsUnder(p.decls); a != b {
 		t.Errorf("symbols shared between declarations are shared again: %d distinct, parsed %d", a, b)
@@ -148,7 +152,7 @@ func TestPreparedVendorFileKeepsSharedValuesShared(t *testing.T) {
 	member := &Symbol{Name: "run", FQN: `A::run`, Kind: KindMethod}
 	alias := &Symbol{Name: "walk", FQN: `A::walk`, Kind: KindMethod}
 	alias.SetAliasOf(member)
-	aliases := map[string]TypeAlias{"Row": {Name: "Row", Type: "array"}}
+	aliases := map[string]TypeAlias{"Row": {Name: "Row", Type: types.Share("array")}}
 	class := &Symbol{Name: "A", FQN: "A", Kind: KindClass, Children: []*Symbol{member, alias}}
 	class.SetTypeAliases(aliases)
 	other := &Symbol{Name: "B", FQN: "B", Kind: KindClass}

@@ -1,15 +1,18 @@
 package container
 
 import (
-	"github.com/Tusk-PHP/lsp/internal/framework/drupal"
-	"github.com/Tusk-PHP/lsp/internal/framework/pest"
-	"github.com/Tusk-PHP/lsp/internal/framework/wordpress"
-	"github.com/Tusk-PHP/parser/token"
 	"slices"
 	"strings"
 
+	"github.com/Tusk-PHP/lsp/internal/framework/drupal"
+	"github.com/Tusk-PHP/lsp/internal/framework/pest"
+	"github.com/Tusk-PHP/lsp/internal/framework/wordpress"
+	"github.com/Tusk-PHP/lsp/internal/types"
+	"github.com/Tusk-PHP/parser/token"
+
 	"github.com/Tusk-PHP/lsp/internal/config"
 	"github.com/Tusk-PHP/lsp/internal/framework/laravel"
+	"github.com/Tusk-PHP/lsp/internal/framework/magento"
 	"github.com/Tusk-PHP/lsp/internal/parser"
 	"github.com/Tusk-PHP/lsp/internal/resolve"
 	"github.com/Tusk-PHP/lsp/internal/symbols"
@@ -34,6 +37,7 @@ var containerTypes = []string{
 	`Illuminate\Foundation\Application`,
 	`Psr\Container\ContainerInterface`,
 	`Symfony\Component\DependencyInjection\ContainerInterface`,
+	magento.ObjectManager,
 }
 
 type Abstract struct {
@@ -83,7 +87,7 @@ func (ca *ContainerAnalyzer) CallType(r *resolve.Resolver, src string, file *par
 	if !ca.ResolvesFromContainer(r, src, file, call) {
 		return resolve.ResolvedType{}, false
 	}
-	args := ResolvingArgs(src, call)
+	args := resolvingArgs(src, call)
 	abstract, ok := AbstractOf(r, src, file, args.Args[0].Value)
 	if !ok {
 		return resolve.ResolvedType{}, false
@@ -133,7 +137,7 @@ func (ca *ContainerAnalyzer) ForwardedType(owner resolve.ResolvedType, name, id 
 func bindingType(binding *ServiceBinding) resolve.ResolvedType {
 	rt := resolve.ResolvedType{FQN: binding.Concrete}
 	for _, arg := range binding.TypeArgs {
-		rt.Params = append(rt.Params, resolve.ParseGenericType(arg))
+		rt.Params = append(rt.Params, resolve.TypeOf(types.Share(arg)))
 	}
 	return rt
 }
@@ -159,16 +163,33 @@ func ResolvingArgs(src string, call ast.Expr) *ast.ArgList {
 	return nil
 }
 
+// resolvingArgs is ResolvingArgs, and gives the arguments of a create() too:
+// only on Magento's object manager does that resolve from the container.
+func resolvingArgs(src string, call ast.Expr) *ast.ArgList {
+	if m, ok := call.(*ast.MethodCall); ok && ast.MethodName(src, m) == magento.CreateMethod {
+		return m.Args
+	}
+	return ResolvingArgs(src, call)
+}
+
 // ResolvesFromContainer reports whether call resolves a service from the
-// container: ResolvingArgs gives its arguments, it has one, and a get() or
-// make() is called on what may be the container.
+// container: resolvingArgs gives its arguments, it has one, and a get() or
+// make() is called on what may be the container, or a create() on Magento's
+// object manager.
 func (ca *ContainerAnalyzer) ResolvesFromContainer(r *resolve.Resolver, src string, file *parser.FileNode, call ast.Expr) bool {
-	args := ResolvingArgs(src, call)
+	args := resolvingArgs(src, call)
 	if args == nil || len(args.Args) == 0 {
 		return false
 	}
 	m, ok := call.(*ast.MethodCall)
-	return !ok || ca.mayBeContainer(r.ReceiverNodeType(file, m.Object))
+	if !ok {
+		return true
+	}
+	receiver := r.ReceiverNodeType(file, m.Object)
+	if ast.MethodName(src, m) == magento.CreateMethod {
+		return ca.isObjectManager(receiver)
+	}
+	return ca.mayBeContainer(receiver)
 }
 
 // mayBeContainer reports whether a receiver of type rt may be the
@@ -220,6 +241,13 @@ func (ca *ContainerAnalyzer) isContainerType(rt resolve.ResolvedType) bool {
 		}
 	}
 	return false
+}
+
+// isObjectManager reports whether a part of rt is Magento's object manager.
+func (ca *ContainerAnalyzer) isObjectManager(rt resolve.ResolvedType) bool {
+	return slices.ContainsFunc(rt.Parts(), func(part resolve.ResolvedType) bool {
+		return ca.index.IsSubtypeOf(part.BaseFQN(), magento.ObjectManager)
+	})
 }
 
 func (ca *ContainerAnalyzer) isClass(name string) bool {

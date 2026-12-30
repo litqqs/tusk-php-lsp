@@ -1,8 +1,9 @@
 package resolve
 
 import (
-	"github.com/Tusk-PHP/parser/token"
 	"strings"
+
+	"github.com/Tusk-PHP/parser/token"
 
 	"github.com/Tusk-PHP/lsp/internal/types"
 )
@@ -62,27 +63,18 @@ func (rt ResolvedType) BaseFQN() string {
 	return rt.FQN
 }
 
-// MemberOwner is what to look members up on: the class, or for a union or
-// intersection of classes every one of them, as "A|B" or "A&B" (which the
-// symbol index reads as the members of each).
-func (rt ResolvedType) MemberOwner() string {
-	sep := ""
-	switch {
-	case len(rt.Intersection) > 0:
-		sep = "&"
-	case len(rt.Union) > 0:
-		sep = "|"
-	default:
-		return rt.FQN
+// Owners are the classes to look members up on: the type's own, or for a union
+// or intersection every class in it. It is empty for an empty type.
+func (rt ResolvedType) Owners() []string {
+	if len(rt.Union) > 0 || len(rt.Intersection) > 0 {
+		if classes := rt.ClassNames(); len(classes) > 0 {
+			return classes
+		}
 	}
-	names := rt.ClassNames()
-	switch len(names) {
-	case 0:
-		return rt.FQN
-	case 1:
-		return names[0]
+	if rt.FQN == "" {
+		return nil
 	}
-	return strings.Join(names, sep)
+	return []string{rt.FQN}
 }
 
 // IsGeneric returns true if the type has generic parameters.
@@ -103,6 +95,15 @@ func (rt ResolvedType) String() string {
 	single := rt
 	single.Union, single.Intersection = nil, nil
 	return single.FullString()
+}
+
+// Text is FullString, with null written too: the type as it is shown to
+// someone, or written into source. It is "" for no type at all.
+func (rt ResolvedType) Text() string {
+	if text := rt.FullString(); text != "" || !rt.Nullable {
+		return text
+	}
+	return "null"
 }
 
 // writeCompoundPart writes one part of a union or intersection, in
@@ -228,7 +229,7 @@ func (rt ResolvedType) FullString() string {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			sb.WriteString(p.String())
+			sb.WriteString(p.FullString())
 		}
 		sb.WriteByte('>')
 	}
@@ -254,27 +255,14 @@ func (rt ResolvedType) generalized() ResolvedType {
 }
 
 // ParseGenericType parses a type string like "Collection<int, Category>" into
-// a ResolvedType. Handles nested generics and nullable prefix.
+// a ResolvedType. Handles nested generics and nullable prefix. A type the index
+// or a PHPDoc comment holds is read with TypeOf instead.
 func ParseGenericType(raw string) ResolvedType {
-	return resolvedTypeFromDocType(types.ParseTypeExpr(raw))
-}
-
-// attachShapeFields fills in the structured fields of shapes that were built
-// as strings, here and in the type's arguments.
-func attachShapeFields(rt ResolvedType) ResolvedType {
-	if rt.Shape != "" && len(rt.Fields) == 0 {
-		if parsed := ParseGenericType(rt.Shape); len(parsed.Fields) > 0 {
-			rt.Fields = parsed.Fields
-		}
-	}
-	for i := range rt.Params {
-		rt.Params[i] = attachShapeFields(rt.Params[i])
-	}
-	return rt
+	return TypeOf(types.Share(raw))
 }
 
 func resolvedTypeFromDocType(t types.TypeExpr) ResolvedType {
-	if t.String() == "" {
+	if t.IsEmpty() {
 		return ResolvedType{}
 	}
 
@@ -300,10 +288,7 @@ func resolvedTypeFromDocType(t types.TypeExpr) ResolvedType {
 		}
 		return rt
 	case types.TypeKindShape:
-		fields := make([]ShapeEntry, 0, len(t.ShapeFields))
-		for _, f := range t.ShapeFields {
-			fields = append(fields, ShapeEntry{Key: f.Key, Type: resolvedTypeFromDocType(f.Type), Optional: f.Optional})
-		}
+		fields := ShapeEntries(t.ShapeFields)
 		if t.Name == "array" || t.Name == "list" {
 			return ResolvedType{FQN: "array", Shape: t.String(), Nullable: t.Nullable, Fields: fields}
 		}
@@ -363,13 +348,8 @@ func resolvedTypeFromDocType(t types.TypeExpr) ResolvedType {
 		if t.Condition == nil {
 			return ResolvedType{}
 		}
-		cond := &ConditionalType{Subject: t.Condition.Subject}
-		target := t.Condition.Target
-		if target.Kind == types.TypeKindNamed && strings.HasPrefix(target.Name, "not ") {
-			cond.Negated = true
-			target = types.ParseTypeExpr(strings.TrimSpace(target.Name[4:]))
-		}
-		cond.Target = resolvedTypeFromDocType(target)
+		cond := &ConditionalType{Subject: t.Condition.Subject, Negated: t.Condition.Negated}
+		cond.Target = resolvedTypeFromDocType(t.Condition.Target)
 		cond.IfTrue = resolvedTypeFromDocType(t.Condition.IfTrue)
 		cond.IfFalse = resolvedTypeFromDocType(t.Condition.IfFalse)
 		rt := MakeUnion([]ResolvedType{cond.IfTrue, cond.IfFalse}, t.Nullable)

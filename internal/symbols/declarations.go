@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/Tusk-PHP/lsp/internal/parser"
+	"github.com/Tusk-PHP/lsp/internal/textpos"
+	"github.com/Tusk-PHP/lsp/internal/types"
 	"github.com/Tusk-PHP/parser/token"
 )
 
@@ -48,7 +50,7 @@ func classSymbol(uri string, c *parser.ClassNode) *Symbol {
 	addProperties(uri, sym, c.Properties, resolve, uses)
 	addMethods(uri, sym, c.Methods, resolve, uses)
 	addClassConstants(uri, sym, c.Constants, resolve, uses)
-	addVirtualMembers(uri, sym, resolve)
+	addVirtualMembers(uri, sym, c.DocMembers, resolve)
 	sym.SetSupertypes(append(sym.Supertypes(), traitUseSupertypes(c.TraitUseDoc, uses, resolve)...))
 	return sym
 }
@@ -61,7 +63,7 @@ func interfaceSymbol(uri string, iface *parser.InterfaceNode) *Symbol {
 	addProperties(uri, sym, iface.Properties, resolve, uses)
 	addMethods(uri, sym, iface.Methods, resolve, uses)
 	addClassConstants(uri, sym, iface.Constants, resolve, uses)
-	addVirtualMembers(uri, sym, resolve)
+	addVirtualMembers(uri, sym, iface.DocMembers, resolve)
 	return sym
 }
 
@@ -74,7 +76,7 @@ func traitSymbol(uri string, tr *parser.TraitNode) *Symbol {
 	addProperties(uri, sym, tr.Properties, resolve, uses)
 	addMethods(uri, sym, tr.Methods, resolve, uses)
 	addClassConstants(uri, sym, tr.Constants, resolve, uses)
-	addVirtualMembers(uri, sym, resolve)
+	addVirtualMembers(uri, sym, tr.DocMembers, resolve)
 	sym.SetSupertypes(append(sym.Supertypes(), traitUseSupertypes(tr.TraitUseDoc, uses, resolve)...))
 	return sym
 }
@@ -104,7 +106,7 @@ func enumSymbol(uri string, en *parser.EnumNode) *Symbol {
 // file, with its names resolved against that file's namespace and imports.
 func FunctionSymbol(uri string, fn *parser.FunctionNode) *Symbol {
 	resolve := namespaceResolver(fn.Namespace)
-	sym := &Symbol{Name: fn.Name, FQN: fn.FullName, Kind: KindFunction, URI: uri, ReturnType: resolve(fn.ReturnType.Name), Flags: FlagIf(FlagReturnsByRef, fn.ByRef),
+	sym := &Symbol{Name: fn.Name, FQN: fn.FullName, Kind: KindFunction, URI: uri, ReturnType: types.Share(resolve(fn.ReturnType.Name)), Flags: FlagIf(FlagReturnsByRef, fn.ByRef),
 		DocComment: qualifyDocTypes(fn.DocComment, fn.Namespace.Uses), Range: symRange(fn.StartLine, fn.StartCol, len(fn.Name))}
 	sym.more = moreOf(symbolMore{Attributes: indexAttributes(fn.Attributes, resolve), Templates: docTemplates(sym.DocComment, resolve), Forward: paramForward(fn.Forward, resolve, fn.Namespace.Uses)})
 	sym.Params = paramInfos(fn.Params, resolve)
@@ -117,7 +119,7 @@ func paramInfos(params []parser.ParamNode, resolve func(string) string) []ParamI
 	}
 	out := make([]ParamInfo, len(params))
 	for i, p := range params {
-		out[i] = ParamInfo{Name: p.Name, Type: resolve(p.Type.Name), DefaultValue: p.DefaultValue, DefaultType: p.DefaultType, IsVariadic: p.IsVariadic, IsReference: p.IsReference}
+		out[i] = ParamInfo{Name: p.Name, Type: types.Share(resolve(p.Type.Name)), DefaultValue: p.DefaultValue, DefaultType: types.Share(p.DefaultType), IsVariadic: p.IsVariadic, IsReference: p.IsReference}
 	}
 	return out
 }
@@ -163,7 +165,7 @@ func addMethods(uri string, parent *Symbol, methods []parser.MethodNode, resolve
 			URI:        uri,
 			Visibility: VisibilityOf(m.Visibility),
 			Flags:      FlagIf(FlagStatic, m.IsStatic) | FlagIf(FlagAbstract, m.IsAbstract) | FlagIf(FlagFinal, m.IsFinal) | FlagIf(FlagReturnsByRef, m.ByRef),
-			ReturnType: resolve(m.ReturnType.Name),
+			ReturnType: types.Share(resolve(m.ReturnType.Name)),
 			DocComment: qualifyDocTypes(m.DocComment, uses),
 			ParentFQN:  parent.FQN,
 			Range:      symRange(m.StartLine, m.StartCol, len(m.Name)),
@@ -178,7 +180,7 @@ func addProperties(uri string, parent *Symbol, props []parser.PropertyNode, reso
 	for _, prop := range props {
 		parent.Children = append(parent.Children, &Symbol{Name: prop.Name, FQN: parent.FQN + "::" + prop.Name, Kind: KindProperty, URI: uri,
 			Visibility: VisibilityOf(prop.Visibility), SetVisibility: VisibilityOf(prop.SetVisibility),
-			Flags: FlagIf(FlagStatic, prop.IsStatic) | FlagIf(FlagReadonly, prop.IsReadonly), Type: resolve(prop.Type.Name),
+			Flags: FlagIf(FlagStatic, prop.IsStatic) | FlagIf(FlagReadonly, prop.IsReadonly), Type: types.Share(resolve(prop.Type.Name)),
 			DocComment: qualifyDocTypes(prop.DocComment, uses), ParentFQN: parent.FQN,
 			more: moreOf(symbolMore{Value: prop.DefaultValue, Attributes: indexAttributes(prop.Attributes, resolve),
 				Hooks: append([]parser.PropertyHook(nil), prop.Hooks...)}),
@@ -197,21 +199,23 @@ func addEnumMembers(uri string, enum *Symbol) {
 		member.Range = enum.Range
 		enum.Children = append(enum.Children, member)
 	}
-	add(&Symbol{Name: "$name", Kind: KindProperty, Type: "string", Flags: FlagReadonly})
-	add(&Symbol{Name: "cases", Kind: KindMethod, Flags: FlagStatic, ReturnType: "array",
+	add(&Symbol{Name: "$name", Kind: KindProperty, Type: types.Share("string"), Flags: FlagReadonly})
+	add(&Symbol{Name: "cases", Kind: KindMethod, Flags: FlagStatic, ReturnType: types.Share("array"),
 		DocComment: "/** @return " + enum.FQN + "[] */"})
 	if enum.BackedType() == "" {
 		return
 	}
-	value := []ParamInfo{{Name: "$value", Type: "int|string"}}
-	add(&Symbol{Name: "$value", Kind: KindProperty, Type: enum.BackedType(), Flags: FlagReadonly})
-	add(&Symbol{Name: "from", Kind: KindMethod, Flags: FlagStatic, ReturnType: enum.FQN, Params: value})
-	add(&Symbol{Name: "tryFrom", Kind: KindMethod, Flags: FlagStatic, ReturnType: "?" + enum.FQN, Params: value})
+	value := []ParamInfo{{Name: "$value", Type: types.Share("int|string")}}
+	add(&Symbol{Name: "$value", Kind: KindProperty, Type: types.Share(enum.BackedType()), Flags: FlagReadonly})
+	add(&Symbol{Name: "from", Kind: KindMethod, Flags: FlagStatic, ReturnType: types.Share(enum.FQN), Params: value})
+	add(&Symbol{Name: "tryFrom", Kind: KindMethod, Flags: FlagStatic, ReturnType: types.Share("?" + enum.FQN), Params: value})
 }
 
 // addVirtualMembers parses @property/@method docblock tags on a class-level
 // symbol and injects them as virtual children so they appear in completion/hover.
-func addVirtualMembers(uri string, parent *Symbol, resolve func(string) string) {
+// written says where the file has the tags: the symbol's own comment is longer
+// than the file's where it names imported classes in full.
+func addVirtualMembers(uri string, parent *Symbol, written []parser.DocMember, resolve func(string) string) {
 	doc := parser.ParseDocBlock(parent.DocComment)
 	fqn := parent.FQN
 
@@ -231,14 +235,25 @@ func addVirtualMembers(uri string, parent *Symbol, resolve func(string) string) 
 			Kind:       KindProperty,
 			URI:        uri,
 			Visibility: VisibilityPublic,
-			Type:       resolveDocTypeString(prop.Type, resolve, templates),
+			Type:       resolveDocType(prop.Type, resolve, templates),
 			ParentFQN:  fqn,
 			Flags:      FlagVirtual,
 			DocComment: prop.Description,
+			Range:      docMemberRange(written, propName),
 		})
 	}
 
 	for _, method := range doc.Methods {
-		parent.Children = append(parent.Children, docMethodSymbol(fqn, uri, method, resolve, templates))
+		parent.Children = append(parent.Children, docMethodSymbol(fqn, uri, method, written, resolve, templates))
 	}
+}
+
+// docMemberRange is where the first tag that declares the member name has it.
+func docMemberRange(written []parser.DocMember, name string) textpos.Range {
+	for _, m := range written {
+		if m.Name == name {
+			return symRange(m.Line, m.Col, len(name))
+		}
+	}
+	return textpos.Range{}
 }

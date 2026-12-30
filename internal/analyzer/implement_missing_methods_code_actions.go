@@ -242,9 +242,9 @@ func implementMissingMethodSignatureKey(member *symbols.Symbol) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%t|%s|%t|%s", token.FoldName(member.Name), member.IsStatic(), member.Visibility, member.ReturnsByRef(), member.ReturnType)
+	fmt.Fprintf(&b, "%s|%t|%s|%t|%s", token.FoldName(member.Name), member.IsStatic(), member.Visibility, member.ReturnsByRef(), member.ReturnType.Text())
 	for _, param := range member.Params {
-		fmt.Fprintf(&b, "|%s:%s:%t:%t:%s", param.Name, param.Type, param.IsVariadic, param.IsReference, param.DefaultValue)
+		fmt.Fprintf(&b, "|%s:%s:%t:%t:%s", param.Name, param.Type.Text(), param.IsVariadic, param.IsReference, param.DefaultValue)
 	}
 	return b.String()
 }
@@ -317,11 +317,11 @@ func declarableOn(member *symbols.Symbol, oldest token.Version) token.Version {
 	return oldest
 }
 
-func declarableType(raw string, file *parser.FileNode, php token.Version, self string) (string, bool) {
-	if raw == "" {
+func declarableType(declared *types.Shared, file *parser.FileNode, php token.Version, self string) (string, bool) {
+	if declared == nil {
 		return "", true
 	}
-	expr := types.ParseTypeExpr(raw)
+	expr := *declared.Expr()
 	typ, ok := nativeTypeDeclaration(expr, file, self)
 	if !ok {
 		return "", false

@@ -74,7 +74,7 @@ func (p *Provider) completeBuilderProperties(modelFQN, partial, quote string, is
 		items = append(items, protocol.CompletionItem{
 			Label:      colName,
 			Kind:       protocol.CompletionItemKindProperty,
-			Detail:     m.Type,
+			Detail:     m.Type.Text(),
 			InsertText: insertText,
 			SortText:   "0" + colName,
 		})
@@ -99,11 +99,7 @@ func (p *Provider) completeBuilderRelations(modelFQN, partial, quote string) []p
 		}
 
 		// Check if the return type is a relation class
-		retType, _, _ := strings.Cut(m.ReturnType, "<")
-		if retType == "" {
-			continue
-		}
-		shortRet := shortClassName(retType)
+		shortRet := shortClassName(m.ReturnType.Expr().Name)
 		if !frameworklaravel.IsRelationType(shortRet) {
 			continue
 		}
